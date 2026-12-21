@@ -1,0 +1,415 @@
+import { api, fetchVoiceTest } from './api'
+import { formatMs, timingsBreakdown } from './format'
+import type {
+  AuthStatus,
+  AutostartStatus,
+  Config,
+  Device,
+  FallbackSettings,
+  Job,
+  JobTimings,
+  LocalVoiceOption,
+  LogItem,
+  ProviderInfo,
+  ProvidersResponse,
+  Status,
+  UserEntry,
+  Voice,
+} from './types'
+
+export type PageId = 'overview' | 'voices' | 'users' | 'queue' | 'logs' | 'settings'
+
+export interface Toast {
+  id: number
+  kind: 'info' | 'success' | 'error'
+  message: string
+}
+
+let toastSeq = 0
+
+class AppState {
+  status = $state<Status | null>(null)
+  jobs = $state<Job[]>([])
+  logs = $state<LogItem[]>([])
+  config = $state<Config | null>(null)
+  voices = $state<Voice[]>([])
+  users = $state<UserEntry[]>([])
+  devices = $state<Device[]>([])
+  autostart = $state<AutostartStatus | null>(null)
+  auth = $state<AuthStatus | null>(null)
+  providers = $state<ProviderInfo[]>([])
+  fallback = $state<FallbackSettings>({ to_local: true, voice: '' })
+  localVoices = $state<LocalVoiceOption[]>([])
+  page = $state<PageId>('overview')
+  sseConnected = $state(false)
+  toasts = $state<Toast[]>([])
+  busyAction = $state<string | null>(null)
+  voiceTestLoading = $state<string | null>(null)
+  private source: EventSource | null = null
+  private audio: HTMLAudioElement | null = null
+
+  async init(): Promise<void> {
+    await Promise.allSettled([
+      this.refreshStatus(),
+      this.refreshJobs(),
+      this.refreshConfig(),
+      this.refreshVoices(),
+      this.refreshUsers(),
+      this.refreshDevices(),
+      this.refreshAutostart(),
+      this.refreshAuth(),
+      this.refreshProviders(),
+      this.refreshLogs(),
+    ])
+    this.connectEvents()
+    this.watchHash()
+  }
+
+  private watchHash(): void {
+    const apply = () => {
+      const hash = window.location.hash.replace('#', '')
+      const pages: PageId[] = ['overview', 'voices', 'users', 'queue', 'logs', 'settings']
+      if (pages.includes(hash as PageId)) this.page = hash as PageId
+    }
+    window.addEventListener('hashchange', apply)
+    apply()
+  }
+
+  navigate(page: PageId): void {
+    this.page = page
+    if (window.location.hash !== `#${page}`) {
+      history.replaceState(null, '', `#${page}`)
+    }
+  }
+
+  connectEvents(): void {
+    if (this.source) this.source.close()
+    const source = new EventSource('/api/events')
+    this.source = source
+    source.onopen = () => {
+      this.sseConnected = true
+    }
+    source.onerror = () => {
+      this.sseConnected = false
+    }
+    source.addEventListener('status', (event) => {
+      this.status = JSON.parse((event as MessageEvent).data) as Status
+    })
+    source.addEventListener('jobs', (event) => {
+      this.jobs = JSON.parse((event as MessageEvent).data) as Job[]
+    })
+    source.addEventListener('log', (event) => {
+      const item = JSON.parse((event as MessageEvent).data) as LogItem
+      this.logs = [...this.logs.slice(-499), item]
+    })
+    source.addEventListener('auth', (event) => {
+      this.auth = JSON.parse((event as MessageEvent).data) as AuthStatus
+    })
+    source.addEventListener('config', (event) => {
+      this.config = JSON.parse((event as MessageEvent).data) as Config
+    })
+    source.addEventListener('users', () => {
+      void this.refreshUsers()
+    })
+    source.addEventListener('latency', (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as {
+          job_id?: string
+          nick?: string
+          voice?: string
+          engine?: string
+          engine_label?: string
+          timings?: JobTimings
+        }
+        const cfg = this.config?.latency
+        const timings = data?.timings
+        if (!cfg || !timings) return
+        const total = timings.total_ms ?? 0
+        const slow = cfg.warn_enabled && total >= cfg.warn_ms
+        if (!slow && !cfg.show_after_each) return
+        const who =
+          (data.nick ? `${data.nick} → ` : '') + (data.engine_label || data.engine || '—')
+        this.toast(
+          `Задержка ${formatMs(total)} · ${who}: ${timingsBreakdown(timings)}`,
+          slow ? 'error' : 'info',
+        )
+      } catch {
+        /* некорректное событие — игнорируем */
+      }
+    })
+  }
+
+  toast(message: string, kind: Toast['kind'] = 'info'): void {
+    const id = ++toastSeq
+    this.toasts = [...this.toasts, { id, kind, message }]
+    window.setTimeout(() => this.dismissToast(id), 4200)
+  }
+
+  dismissToast(id: number): void {
+    this.toasts = this.toasts.filter((toast) => toast.id !== id)
+  }
+
+  async refreshStatus(): Promise<void> {
+    try {
+      this.status = await api<Status>('/api/status')
+    } catch {
+      /* сервер ещё поднимается */
+    }
+  }
+
+  async refreshJobs(): Promise<void> {
+    try {
+      const data = await api<{ jobs: Job[] }>('/api/jobs')
+      this.jobs = data.jobs
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshConfig(): Promise<void> {
+    try {
+      this.config = await api<Config>('/api/config')
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshVoices(): Promise<void> {
+    try {
+      const data = await api<{ default: string; voices: Voice[] }>('/api/voices')
+      this.voices = data.voices
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshUsers(): Promise<void> {
+    try {
+      const data = await api<{ users: UserEntry[] }>('/api/users')
+      this.users = data.users
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshDevices(): Promise<void> {
+    try {
+      const data = await api<{ devices: Device[] }>('/api/audio/devices')
+      this.devices = data.devices
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshAutostart(): Promise<void> {
+    try {
+      this.autostart = await api<AutostartStatus>('/api/autostart')
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshAuth(): Promise<void> {
+    try {
+      this.auth = await api<AuthStatus>('/api/auth/status')
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshLogs(): Promise<void> {
+    try {
+      const data = await api<{ logs: LogItem[] }>('/api/logs?limit=300')
+      this.logs = data.logs
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshProviders(): Promise<void> {
+    try {
+      const data = await api<ProvidersResponse>('/api/tts/providers')
+      this.providers = data.providers
+      this.fallback = data.fallback
+      this.localVoices = data.local_voices
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private replaceProvider(provider: ProviderInfo): void {
+    this.providers = this.providers.map((item) => (item.id === provider.id ? provider : item))
+  }
+
+  async updateProvider(id: string, patch: Record<string, unknown>): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    this.replaceProvider(provider)
+    await Promise.all([this.refreshVoices(), this.refreshStatus()])
+    return provider
+  }
+
+  async checkProvider(id: string): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}/check`, { method: 'POST' })
+    this.replaceProvider(provider)
+    return provider
+  }
+
+  async refreshProviderVoices(id: string): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}/refresh-voices`, {
+      method: 'POST',
+    })
+    this.replaceProvider(provider)
+    await this.refreshVoices()
+    return provider
+  }
+
+  async updateFallback(patch: Partial<FallbackSettings>): Promise<void> {
+    this.fallback = await api<FallbackSettings>('/api/tts/fallback', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+  }
+
+  async addFishVoice(name: string, voiceId: string): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>('/api/tts/providers/fish/voices', {
+      method: 'POST',
+      body: JSON.stringify({ name, voice_id: voiceId }),
+    })
+    this.replaceProvider(provider)
+    await Promise.all([this.refreshVoices(), this.refreshStatus()])
+    return provider
+  }
+
+  async removeFishVoice(alias: string): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(
+      `/api/tts/providers/fish/voices/${encodeURIComponent(alias)}`,
+      { method: 'DELETE' },
+    )
+    this.replaceProvider(provider)
+    await Promise.all([this.refreshVoices(), this.refreshStatus()])
+    return provider
+  }
+
+  async updateFishVoice(alias: string, patch: Record<string, unknown>): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(
+      `/api/tts/providers/fish/voices/${encodeURIComponent(alias)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    )
+    this.replaceProvider(provider)
+    return provider
+  }
+
+  async patchConfig(patch: Record<string, unknown>): Promise<Config> {
+    const cfg = await api<Config>('/api/config', { method: 'PATCH', body: JSON.stringify(patch) })
+    this.config = cfg
+    return cfg
+  }
+
+  async startBot(): Promise<void> {
+    this.busyAction = 'start'
+    try {
+      this.status = await api<Status>('/api/bot/start', { method: 'POST' })
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      this.busyAction = null
+    }
+  }
+
+  async stopBot(): Promise<void> {
+    this.busyAction = 'stop'
+    try {
+      this.status = await api<Status>('/api/bot/stop', { method: 'POST' })
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      this.busyAction = null
+    }
+  }
+
+  async skip(): Promise<void> {
+    try {
+      await api('/api/skip', { method: 'POST' })
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async startAuth(): Promise<void> {
+    try {
+      await api<{ url: string }>('/api/auth/start', { method: 'POST' })
+      await this.refreshAuth()
+      this.toast('Открыл страницу авторизации Twitch в браузере — подтвердите доступ', 'info')
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async logout(): Promise<void> {
+    try {
+      this.auth = await api<AuthStatus>('/api/auth/logout', { method: 'POST' })
+      await this.refreshStatus()
+      this.toast('Авторизация сброшена', 'info')
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async testVoice(voice: string, text: string, bypassProcessing = false): Promise<void> {
+    if (this.voiceTestLoading) return
+    this.voiceTestLoading = voice
+    try {
+      const blob = await fetchVoiceTest(voice, text || 'Привет! Это проверка голоса.', bypassProcessing)
+      if (this.audio) {
+        this.audio.pause()
+        this.audio = null
+      }
+      const url = URL.createObjectURL(blob)
+      const audio = new Audio(url)
+      this.audio = audio
+      audio.onended = () => URL.revokeObjectURL(url)
+      audio.onerror = () => URL.revokeObjectURL(url)
+      await audio.play()
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      this.voiceTestLoading = null
+    }
+  }
+
+  async setDefaultVoice(voice: string): Promise<void> {
+    try {
+      await this.patchConfig({ default_voice: voice })
+      this.toast('Голос по умолчанию изменён', 'success')
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async saveUser(user: UserEntry): Promise<void> {
+    await api('/api/users', { method: 'POST', body: JSON.stringify(user) })
+    await this.refreshUsers()
+  }
+
+  async deleteUser(nick: string): Promise<void> {
+    await api(`/api/users/${encodeURIComponent(nick)}`, { method: 'DELETE' })
+    await this.refreshUsers()
+  }
+
+  async setAutostart(enabled: boolean): Promise<void> {
+    try {
+      this.autostart = await api<AutostartStatus>('/api/autostart', {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      })
+      this.toast(enabled ? 'Автозапуск включён' : 'Автозапуск выключен', 'success')
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+}
+
+export const app = new AppState()

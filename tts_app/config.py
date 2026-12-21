@@ -1,0 +1,281 @@
+"""Настройки приложения: Pydantic-модель, миграция старого config.json,
+атомарное сохранение."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from . import paths
+from .secrets import decrypt_secret, encrypt_secret, is_encrypted
+from .voice_aliases import normalize_voice_alias
+
+LEVELS = ["all", "subscriber", "vip", "mod", "broadcaster", "whitelist"]
+DEFAULT_COOLDOWN = {"all": 15, "subscriber": 10, "vip": 8, "mod": 0, "broadcaster": 0, "whitelist": 5}
+DEFAULT_MAX_CHARS = {"all": 80, "subscriber": 150, "vip": 150, "mod": 300, "broadcaster": 500, "whitelist": 200}
+
+
+class AllowRoles(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    all: bool = False
+    subscriber: bool = False
+    vip: bool = False
+    mod: bool = False
+
+
+class AudioConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    output: Literal["device", "overlay"] = "device"
+    device: str | None = None
+
+
+class AudioFxConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = False
+    preset: Literal["level", "clean", "broadcast"] = "level"
+
+
+class LatencyConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    warn_enabled: bool = True
+    warn_ms: int = Field(default=3000, ge=100, le=60000)
+    show_after_each: bool = False
+
+
+class HotkeysConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = False
+    start: str = ""
+    stop: str = ""
+    skip: str = ""
+
+
+class SpecialRules(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    first_msg_without_command: bool = False
+    first_msg_voice: str = ""
+
+
+def _normalize_level_map(values: dict[str, Any], defaults: dict[str, int]) -> dict[str, int]:
+    out = dict(defaults)
+    for level in LEVELS:
+        if level in values:
+            try:
+                out[level] = max(0, int(values[level]))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    version: int = 2
+    channel: str = ""
+    command: str = "!tts"
+    default_voice: str = "f1"
+
+    server_port: int = 52741
+    oauth_port: int = 3001
+
+    twitch_client_id: str = ""
+    twitch_client_secret: str = ""
+    auto_start: bool = True
+
+    allow_roles: AllowRoles = Field(default_factory=AllowRoles)
+    cooldown: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_COOLDOWN))
+    max_chars: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_MAX_CHARS))
+    speak_nick_prefix: bool = True
+
+    audio: AudioConfig = Field(default_factory=AudioConfig)
+    audio_fx: AudioFxConfig = Field(default_factory=AudioFxConfig)
+    latency: LatencyConfig = Field(default_factory=LatencyConfig)
+    special_rules: SpecialRules = Field(default_factory=SpecialRules)
+    hotkeys: HotkeysConfig = Field(default_factory=HotkeysConfig)
+
+    max_queue: int = 30
+
+    @field_validator("channel")
+    @classmethod
+    def _clean_channel(cls, value: str) -> str:
+        return str(value or "").strip().lstrip("#").lower()
+
+    @field_validator("command")
+    @classmethod
+    def _clean_command(cls, value: str) -> str:
+        value = str(value or "").strip() or "!tts"
+        return value
+
+    @field_validator("default_voice")
+    @classmethod
+    def _clean_voice(cls, value: str) -> str:
+        return normalize_voice_alias(value) or "f1"
+
+    @field_validator("cooldown")
+    @classmethod
+    def _clean_cooldown(cls, value: dict[str, Any]) -> dict[str, int]:
+        return _normalize_level_map(value or {}, DEFAULT_COOLDOWN)
+
+    @field_validator("max_chars")
+    @classmethod
+    def _clean_max_chars(cls, value: dict[str, Any]) -> dict[str, int]:
+        return _normalize_level_map(value or {}, DEFAULT_MAX_CHARS)
+
+    @field_validator("server_port", "oauth_port")
+    @classmethod
+    def _clean_port(cls, value: int) -> int:
+        value = int(value)
+        if not 1 <= value <= 65535:
+            raise ValueError("port out of range")
+        return value
+
+    @field_validator("max_queue")
+    @classmethod
+    def _clean_max_queue(cls, value: int) -> int:
+        return max(1, min(int(value), 500))
+
+
+def deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    result = dict(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
+    """Превратить старый config.json (v1) в актуальную структуру."""
+    defaults = Config().model_dump(mode="json")
+    out = json.loads(json.dumps(defaults))
+
+    if "channel" in data:
+        out["channel"] = str(data.get("channel") or "").strip().lstrip("#").lower()
+    if "command" in data:
+        out["command"] = data.get("command") or "!tts"
+    if "server_port" in data:
+        try:
+            out["server_port"] = int(data["server_port"])
+        except (TypeError, ValueError):
+            pass
+
+    voice = normalize_voice_alias(data.get("default_voice"))
+    if voice:
+        out["default_voice"] = voice
+
+    if isinstance(data.get("cooldown"), dict):
+        out["cooldown"] = _normalize_level_map(data["cooldown"], DEFAULT_COOLDOWN)
+    if isinstance(data.get("max_chars"), dict):
+        out["max_chars"] = _normalize_level_map(data["max_chars"], DEFAULT_MAX_CHARS)
+
+    if isinstance(data.get("allow_roles"), dict):
+        for role in ("all", "subscriber", "vip", "mod"):
+            if role in data["allow_roles"]:
+                out["allow_roles"][role] = bool(data["allow_roles"][role])
+
+    if "speak_nick_prefix" in data:
+        out["speak_nick_prefix"] = bool(data.get("speak_nick_prefix"))
+
+    if isinstance(data.get("hotkeys"), dict):
+        for key in ("enabled", "start", "stop", "skip"):
+            if key in data["hotkeys"]:
+                out["hotkeys"][key] = data["hotkeys"][key]
+
+    if isinstance(data.get("special_rules"), dict):
+        rules = data["special_rules"]
+        if "first_msg_without_command" in rules:
+            out["special_rules"]["first_msg_without_command"] = bool(rules["first_msg_without_command"])
+        if "first_msg_voice" in rules:
+            out["special_rules"]["first_msg_voice"] = normalize_voice_alias(rules["first_msg_voice"])
+
+    mode = str(data.get("audio_output_mode") or "").strip().lower()
+    if mode in ("localhost", "overlay"):
+        out["audio"] = {"output": "overlay", "device": None}
+    elif mode == "vb_cable":
+        out["audio"] = {"output": "device", "device": "CABLE INPUT"}
+    else:
+        # app_capture, app_capture_winsound и всё остальное — системное устройство
+        out["audio"] = {"output": "device", "device": None}
+
+    out["version"] = 2
+    return out
+
+
+def _config_disk_payload(cfg: "Config") -> dict[str, Any]:
+    payload = cfg.model_dump(mode="json")
+    secret = payload.get("twitch_client_secret")
+    if secret:
+        payload["twitch_client_secret"] = encrypt_secret(str(secret))
+    return payload
+
+
+def public_config_dict(cfg: "Config") -> dict[str, Any]:
+    """Конфиг для API/SSE: Twitch Client Secret никогда не возвращается."""
+    payload = cfg.model_dump(mode="json")
+    secret = str(payload.get("twitch_client_secret") or "")
+    payload["twitch_client_secret"] = ""
+    payload["twitch_client_secret_set"] = bool(secret)
+    return payload
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+class ConfigStore:
+    """Потокобезопасное хранилище настроек."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = Path(path) if path else paths.CONFIG_FILE
+        self._lock = threading.RLock()
+        self._cfg = self._load_initial()
+
+    def _load_initial(self) -> Config:
+        if not self.path.exists():
+            return Config()
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raw = {}
+        migrated = raw.get("version") != 2
+        if migrated:
+            raw = migrate_legacy_config(raw)
+        secret_raw = raw.get("twitch_client_secret")
+        if isinstance(secret_raw, str) and secret_raw:
+            raw["twitch_client_secret"] = decrypt_secret(secret_raw)
+        cfg = Config.model_validate(raw)
+        plaintext_secret = (
+            isinstance(secret_raw, str) and bool(secret_raw) and not is_encrypted(secret_raw)
+        )
+        if migrated or cfg.version != 2 or plaintext_secret:
+            _atomic_write_json(self.path, _config_disk_payload(cfg))
+        return cfg
+
+    def get(self) -> Config:
+        with self._lock:
+            return self._cfg.model_copy(deep=True)
+
+    def save(self, cfg: Config) -> Config:
+        with self._lock:
+            clean = Config.model_validate(cfg.model_dump(mode="json"))
+            _atomic_write_json(self.path, _config_disk_payload(clean))
+            self._cfg = clean
+            return clean.model_copy(deep=True)
+
+    def update(self, patch: dict[str, Any]) -> Config:
+        with self._lock:
+            merged = deep_merge(self._cfg.model_dump(mode="json"), patch or {})
+            merged["version"] = 2
+            return self.save(Config.model_validate(merged))

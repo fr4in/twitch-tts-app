@@ -1,0 +1,796 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import time
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+
+from tts_app.tts.audio_utils import OUTPUT_RATE, pcm16_duration, pcm16_resample, wav_to_pcm16
+from tts_app.tts.providers import (
+    AzureProvider,
+    CloudTtsSettings,
+    CloudTtsStore,
+    EdgeProvider,
+    ElevenLabsProvider,
+    FishProvider,
+    GoogleProvider,
+    OpenAIProvider,
+    ProviderError,
+    ProviderSettings,
+    YandexProvider,
+)
+from tts_app.tts.providers.fish import DEFAULT_SETTINGS
+from tts_app.tts.registry import VoiceRegistry
+
+FISH_ID = "7f92f8afb8ec43bf81429cc1c9199cb1"
+
+
+def make_pcm(seconds: float = 0.2, rate: int = OUTPUT_RATE) -> bytes:
+    t = np.linspace(0, seconds, int(rate * seconds), endpoint=False)
+    samples = (np.sin(2 * np.pi * 440 * t) * 0.4 * 32767).astype("<i2")
+    return samples.tobytes()
+
+
+def make_wav(pcm: bytes, rate: int = OUTPUT_RATE) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def make_transport(handler):
+    return httpx.MockTransport(handler)
+
+
+def enabled(**extra) -> ProviderSettings:
+    data = {"enabled": True, "api_key": "sk-test-secret-123"}
+    data.update(extra)
+    return ProviderSettings(**data)
+
+
+def test_audio_helpers_resample_and_wav() -> None:
+    pcm48 = make_pcm(0.2, 48000)
+    pcm24 = pcm16_resample(pcm48, 48000, OUTPUT_RATE)
+    assert abs(pcm16_duration(pcm24) - 0.2) < 0.01
+    wav = make_wav(pcm24)
+    assert wav_to_pcm16(wav) == pcm24
+
+
+# --------------------------------------------------------------------------- Fish
+
+
+def test_fish_library_add_update_persist_and_remove(tmp_path: Path) -> None:
+    provider = FishProvider(tmp_path)
+    provider.configure(enabled())
+    entry = provider.add_voice("Стример Вася", FISH_ID)
+    assert entry["alias"] == "fish_strimer_vasya"
+    assert entry["voice_id"] == FISH_ID
+    assert entry["settings"] == DEFAULT_SETTINGS
+
+    with pytest.raises(ValueError):
+        provider.add_voice("Дубль", FISH_ID)
+    with pytest.raises(ValueError):
+        provider.add_voice("Плохой id", "not-a-voice")
+
+    updated = provider.update_voice("fish_strimer_vasya", {"speed": 1.5, "volume": -3, "latency": "low"})
+    assert updated["settings"] == {"speed": 1.5, "volume": -3.0, "latency": "low"}
+    with pytest.raises(ValueError):
+        provider.update_voice("fish_strimer_vasya", {"speed": 3})
+    with pytest.raises(ValueError):
+        provider.update_voice("fish_strimer_vasya", {"latency": "fast"})
+
+    again = FishProvider(tmp_path)
+    again.configure(enabled())
+    entries = dict(again.catalog_entries())
+    assert "fish_strimer_vasya" in entries
+    assert entries["fish_strimer_vasya"].voice_id == FISH_ID
+    assert again.describe()["library"][0]["settings"]["speed"] == 1.5
+    assert "sk-test-secret-123" not in json.dumps(again.describe(), ensure_ascii=False)
+
+    removed = again.remove_voice("fish_strimer_vasya")
+    assert removed["alias"] == "fish_strimer_vasya"
+    assert again.catalog_entries() == []
+    with pytest.raises(ValueError):
+        again.remove_voice("fish_strimer_vasya")
+
+
+def test_fish_synthesize_request_and_pcm(tmp_path: Path) -> None:
+    pcm = make_pcm(0.25)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["path"] = request.url.path
+        seen["headers"] = dict(request.headers)
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(model="s3-pro"))
+    provider.add_voice("Вася", FISH_ID)
+    provider.update_voice("fish_vasya", {"speed": 1.2, "volume": 2, "latency": "balanced"})
+
+    chunks = list(provider.synthesize("Привет, чат!", FISH_ID, __import__("threading").Event()))
+    assert b"".join(chunks) == pcm
+    assert provider.stats == {"spoken": 1, "failed": 0}
+
+    assert seen["method"] == "POST"
+    assert seen["path"] == "/v1/tts"
+    assert seen["headers"]["authorization"] == "Bearer sk-test-secret-123"
+    assert seen["headers"]["model"] == "s3-pro"
+    assert seen["body"]["text"] == "Привет, чат!"
+    assert seen["body"]["reference_id"] == FISH_ID
+    assert seen["body"]["format"] == "pcm"
+    assert seen["body"]["sample_rate"] == 24000
+    assert seen["body"]["prosody"] == {"speed": 1.2, "volume": 2.0}
+    assert seen["body"]["latency"] == "balanced"
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "expected"),
+    [
+        (401, {"message": "Invalid Token"}, "401"),
+        (402, {"message": "No credit"}, "кредит"),
+        (404, {"message": "Reference not found"}, "больше нет модели"),
+        (400, {"message": "reference not found"}, "больше нет модели"),
+        (500, {"message": "boom sk-test-secret-123"}, "boom"),
+    ],
+)
+def test_fish_synthesize_errors(tmp_path: Path, status: int, payload: dict, expected: str) -> None:
+    provider = FishProvider(tmp_path, make_transport(lambda request: httpx.Response(status, json=payload)))
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    with pytest.raises(ProviderError) as excinfo:
+        list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+    message = str(excinfo.value)
+    assert expected in message
+    assert "sk-test-secret-123" not in message
+    assert "Вася" in message
+    assert provider.stats["failed"] == 1
+
+
+class _SlowStream(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b"\x00\x00" * 200
+        time.sleep(0.4)
+        yield b"\x00\x00" * 200
+
+
+def test_fish_stream_stall_and_empty(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_SlowStream())
+
+    provider = FishProvider(tmp_path, make_transport(handler), stall_timeout=0.05)
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    started = time.time()
+    with pytest.raises(ProviderError, match="замолчал"):
+        list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+    assert time.time() - started < 0.35
+
+    provider2 = FishProvider(tmp_path, make_transport(lambda request: httpx.Response(200, content=b"")))
+    provider2.configure(enabled())
+    with pytest.raises(ProviderError, match="пустой звук"):
+        list(provider2.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+
+
+def test_fish_health_and_refresh_own_models(tmp_path: Path) -> None:
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if request.url.path == "/wallet/self/api-credit":
+            return httpx.Response(200, json={"credit": 3.5, "has_free_credit": True})
+        if request.url.path == "/model":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"type": "tts", "_id": "abcdefabcdefabcdefabcdefabcdefab", "title": "Мой голос"},
+                        {"type": "asr", "_id": "ffffffffffffffffffffffffffffffff", "title": "Не голос"},
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    health = provider.check_health(force=True)
+    assert health["ok"] is True
+    assert health["credit"] == 3.5
+    assert "3.5" in health["message"]
+
+    result = provider.refresh_voices()
+    assert result["ok"] is True
+    assert "1" in result["message"]
+    entries = provider.catalog_entries()
+    assert len(entries) == 1
+    alias, voice = entries[0]
+    assert alias == "fish_moy_golos"
+    assert voice.voice_id == "abcdefabcdefabcdefabcdefabcdefab"
+    assert provider.describe()["library"][0]["own"] is True
+
+    provider.refresh_voices()
+    assert len(provider.catalog_entries()) == 1
+
+    assert requests_seen[0].url.params.get("check_free_credit") == "true"
+    assert requests_seen[1].url.params.get("self") == "true"
+    assert all(r.headers["authorization"] == "Bearer sk-test-secret-123" for r in requests_seen)
+
+
+# --------------------------------------------------------------------------- ElevenLabs
+
+
+def test_elevenlabs_synthesize_request_and_errors(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["format"] = request.url.params.get("output_format")
+        seen["key"] = request.headers.get("xi-api-key")
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, content=pcm)
+
+    provider = ElevenLabsProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(model="eleven_v4"))
+    voice_id = "JBFqnCBsd6RMkjVDRZzb"
+    out = list(provider.synthesize("Привет", voice_id, __import__("threading").Event()))
+    assert b"".join(out) == pcm
+    assert seen["path"] == f"/v1/text-to-speech/{voice_id}"
+    assert seen["format"] == "pcm_24000"
+    assert seen["key"] == "sk-test-secret-123"
+    assert seen["body"]["model_id"] == "eleven_v4"
+    assert seen["body"]["text"] == "Привет"
+    assert seen["body"]["voice_settings"]["similarity_boost"] == 0.75
+    assert provider.stats["spoken"] == 1
+
+    provider401 = ElevenLabsProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(401, json={"detail": {"message": "bad key sk-test-secret-123"}})),
+    )
+    provider401.configure(enabled())
+    with pytest.raises(ProviderError) as excinfo:
+        list(provider401.synthesize("Привет", voice_id, __import__("threading").Event()))
+    assert "401" in str(excinfo.value) and "sk-test-secret-123" not in str(excinfo.value)
+
+    provider402 = ElevenLabsProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(402, json={"detail": {"message": "paid_plan_required"}}))
+    )
+    provider402.configure(enabled())
+    with pytest.raises(ProviderError, match="402"):
+        list(provider402.synthesize("Привет", voice_id, __import__("threading").Event()))
+
+
+def test_elevenlabs_refresh_health_and_cache(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["xi-api-key"] == "sk-test-secret-123"
+        if request.url.path == "/v2/voices":
+            return httpx.Response(
+                200,
+                json={
+                    "voices": [
+                        {"voice_id": "voice-1", "name": "Алиса", "category": "premade"},
+                        {"voice_id": "voice-2", "name": "Борис", "category": "cloned"},
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404)
+
+    provider = ElevenLabsProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    result = provider.refresh_voices()
+    assert result["ok"] and "2" in result["message"]
+    assert {v.voice_id for v in provider.catalog_voices()} == {"voice-1", "voice-2"}
+    assert provider.check_health(force=True)["ok"] is True
+
+    again = ElevenLabsProvider(tmp_path, make_transport(handler))
+    assert {v.voice_id for v in again.catalog_voices()} == {"voice-1", "voice-2"}
+    aliases = [alias for alias, _ in again.catalog_entries()]
+    assert "elevenlabs_alisa" in aliases
+
+
+# --------------------------------------------------------------------------- OpenAI
+
+
+def test_openai_chat_audio_synthesize_and_errors(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"audio": {"data": base64.b64encode(pcm).decode()}}}]},
+        )
+
+    provider = OpenAIProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    out = list(provider.synthesize("Привет", "alloy", __import__("threading").Event()))
+    assert b"".join(out) == pcm
+    assert seen["path"] == "/v1/chat/completions"
+    assert seen["auth"] == "Bearer sk-test-secret-123"
+    body = seen["body"]
+    assert body["model"] == "gpt-audio-1.5"
+    assert body["modalities"] == ["text", "audio"]
+    assert body["audio"] == {"voice": "alloy", "format": "pcm16"}
+    assert body["messages"][-1] == {"role": "user", "content": "Привет"}
+    assert provider.stats["spoken"] == 1
+
+    empty = OpenAIProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "ой"}}]}))
+    )
+    empty.configure(enabled())
+    with pytest.raises(ProviderError, match="без звука"):
+        list(empty.synthesize("Привет", "alloy", __import__("threading").Event()))
+
+    bad = OpenAIProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(401, json={"error": {"message": "bad key sk-test-secret-123"}})),
+    )
+    bad.configure(enabled())
+    with pytest.raises(ProviderError) as excinfo:
+        list(bad.synthesize("Привет", "alloy", __import__("threading").Event()))
+    assert "401" in str(excinfo.value) and "sk-test-secret-123" not in str(excinfo.value)
+
+    health_provider = OpenAIProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(200, json={"id": "gpt-audio-1.5"})),
+    )
+    health_provider.configure(enabled())
+    assert health_provider.check_health(force=True)["ok"] is True
+
+
+# --------------------------------------------------------------------------- Google
+
+
+def test_google_synthesize_refresh_and_errors(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["key"] = request.headers.get("x-goog-api-key")
+        if request.url.path == "/v1/text:synthesize":
+            seen["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"audioContent": base64.b64encode(make_wav(pcm)).decode()}
+            )
+        if request.url.path == "/v1/voices":
+            return httpx.Response(
+                200, json={"voices": [{"name": "ru-RU-Wavenet-A"}, {"name": "ru-RU-Standard-B"}]}
+            )
+        return httpx.Response(404)
+
+    provider = GoogleProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    out = list(provider.synthesize("Привет", "ru-RU-Wavenet-A", __import__("threading").Event()))
+    assert b"".join(out) == pcm
+    assert seen["key"] == "sk-test-secret-123"
+    assert seen["body"]["audioConfig"] == {"encoding": "LINEAR16", "sampleRateHertz": 24000}
+    assert seen["body"]["voice"] == {"languageCode": "ru-RU", "name": "ru-RU-Wavenet-A"}
+    assert seen["body"]["input"] == {"text": "Привет"}
+    assert provider.stats["spoken"] == 1
+
+    refreshed = provider.refresh_voices()
+    assert refreshed["ok"] and "2" in refreshed["message"]
+    assert [v.voice_id for v in provider.catalog_voices()] == ["ru-RU-Standard-B", "ru-RU-Wavenet-A"] or {
+        v.voice_id for v in provider.catalog_voices()
+    } == {"ru-RU-Wavenet-A", "ru-RU-Standard-B"}
+    assert provider.check_health(force=True)["ok"] is True
+
+    denied = GoogleProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(403, json={"error": {"message": "API disabled sk-test-secret-123"}}))
+    )
+    denied.configure(enabled())
+    with pytest.raises(ProviderError) as excinfo:
+        list(denied.synthesize("Привет", "ru-RU-Wavenet-A", __import__("threading").Event()))
+    message = str(excinfo.value)
+    assert "403" in message and "Text-to-Speech API" in message and "sk-test-secret-123" not in message
+
+
+# --------------------------------------------------------------------------- Azure
+
+
+def test_azure_synthesize_refresh_and_region(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["host"] = request.url.host
+        seen["path"] = request.url.path
+        seen["key"] = request.headers.get("ocp-apim-subscription-key")
+        seen["format"] = request.headers.get("x-microsoft-outputformat")
+        if request.url.path == "/cognitiveservices/v1":
+            seen["body"] = request.content.decode("utf-8")
+            return httpx.Response(200, content=make_wav(pcm))
+        if request.url.path == "/cognitiveservices/voices/list":
+            return httpx.Response(
+                200,
+                json=[
+                    {"ShortName": "ru-RU-SvetlanaNeural", "Locale": "ru-RU", "Gender": "Female"},
+                    {"ShortName": "en-US-JennyNeural", "Locale": "en-US", "Gender": "Female"},
+                ],
+            )
+        return httpx.Response(404)
+
+    provider = AzureProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(region="westeurope"))
+    assert provider.is_configured() is True
+    out = list(provider.synthesize("Привет <чат>", "ru-RU-SvetlanaNeural", __import__("threading").Event()))
+    assert b"".join(out) == pcm
+    assert seen["host"] == "westeurope.tts.speech.microsoft.com"
+    assert seen["key"] == "sk-test-secret-123"
+    assert seen["format"] == "riff-24khz-16bit-mono-pcm"
+    assert 'xml:lang="ru-RU"' in seen["body"]
+    assert "Привет &lt;чат&gt;" in seen["body"]
+
+    refreshed = provider.refresh_voices()
+    assert refreshed["ok"] and "1" in refreshed["message"]
+    assert [v.voice_id for v in provider.catalog_voices()] == ["ru-RU-SvetlanaNeural"]
+    assert provider.check_health(force=True)["ok"] is True
+
+    no_region = AzureProvider(tmp_path, make_transport(handler))
+    no_region.configure(enabled(region=""))
+    assert no_region.is_configured() is False
+    assert no_region.describe()["status"] == "needs_setup"
+    with pytest.raises(ProviderError, match="регион"):
+        list(no_region.synthesize("Привет", "ru-RU-SvetlanaNeural", __import__("threading").Event()))
+
+
+# --------------------------------------------------------------------------- Yandex
+
+
+def test_yandex_synthesize_resamples_and_health(tmp_path: Path) -> None:
+    pcm48 = make_pcm(0.2, 48000)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "path": request.url.path,
+                "auth": request.headers.get("authorization"),
+                "form": dict(httpx.QueryParams(request.content.decode("utf-8"))),
+            }
+        )
+        return httpx.Response(200, content=pcm48)
+
+    provider = YandexProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(folder_id="b1gtestfolder"))
+    out = list(provider.synthesize("Привет", "alena", __import__("threading").Event()))
+    pcm = b"".join(out)
+    assert abs(pcm16_duration(pcm) - 0.2) < 0.01
+    assert seen[0]["path"] == "/speech/v1/tts:synthesize"
+    assert seen[0]["auth"] == "Api-Key sk-test-secret-123"
+    assert seen[0]["form"]["voice"] == "alena"
+    assert seen[0]["form"]["format"] == "lpcm"
+    assert seen[0]["form"]["sampleRateHertz"] == "48000"
+    assert seen[0]["form"]["folderId"] == "b1gtestfolder"
+    assert seen[0]["form"]["lang"] == "ru-RU"
+    assert provider.stats["spoken"] == 1
+
+    health = provider.check_health(force=True)
+    assert health["ok"] is True
+    assert seen[-1]["form"]["text"] == "Проверка связи"
+
+    bad = YandexProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(401, json={"message": "bad key sk-test-secret-123"}))
+    )
+    bad.configure(enabled())
+    with pytest.raises(ProviderError) as excinfo:
+        list(bad.synthesize("Привет", "alena", __import__("threading").Event()))
+    assert "401" in str(excinfo.value) and "sk-test-secret-123" not in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- Edge
+
+
+def test_edge_refresh_and_mp3_decode_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import soundfile as sf
+
+    pcm = make_pcm(0.2)
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            self.text = text
+            self.voice = voice
+
+        async def stream(self):
+            yield {"type": "audio", "data": make_wav(pcm, OUTPUT_RATE)}
+
+    fake_edge = SimpleNamespace(Communicate=FakeCommunicate)
+    provider = EdgeProvider(tmp_path)
+    provider.configure(enabled())
+    monkeypatch.setattr(
+        provider,
+        "_ensure_packages",
+        lambda: (fake_edge, sf, np),
+    )
+    monkeypatch.setattr(
+        provider,
+        "_fetch_remote_voices",
+        lambda: [
+            {"ShortName": "ru-RU-TestNeural", "Locale": "ru-RU", "Gender": "Female"},
+            {"ShortName": "en-US-JennyNeural", "Locale": "en-US", "Gender": "Female"},
+        ],
+    )
+    result = provider.refresh_voices()
+    assert result["ok"] and "1" in result["message"]
+    assert provider.catalog_voices()[0].voice_id == "ru-RU-TestNeural"
+    aliases = [alias for alias, _ in provider.catalog_entries()]
+    assert aliases == ["edge_test"]
+
+    out = list(provider.synthesize("Привет", "ru-RU-TestNeural", __import__("threading").Event()))
+    decoded = b"".join(out)
+    assert len(decoded) == len(pcm)
+    assert abs(pcm16_duration(decoded) - 0.2) < 0.01
+    assert provider.check_health(force=True)["ok"] is True
+
+
+# --------------------------------------------------------------------------- Registry
+
+
+def test_registry_includes_cloud_voices_only_when_configured(tmp_path: Path) -> None:
+    fish = FishProvider(tmp_path)
+    fish.configure(ProviderSettings())
+    fish.add_voice("Вася", FISH_ID)
+
+    pcm = make_pcm(0.15)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=pcm)
+
+    disabled = CloudTtsSettings()
+    registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path, transport=make_transport(handler), provider_settings=disabled)
+    assert "fish_vasya" not in registry.catalog()
+
+    settings = CloudTtsSettings.model_validate(
+        {"providers": {"fish": {"enabled": True, "api_key": "sk-test-secret-123"}}}
+    )
+    registry.configure_cloud(settings)
+    info = registry.resolve("fish_vasya")
+    assert info is not None
+    assert info.engine == "fish" and info.voice_id == FISH_ID
+    assert registry.resolve("fish_vasya").label.startswith("Fish Audio")
+    listed = registry.catalog_list()
+    assert any(item["alias"] == "fish_vasya" for item in listed)
+    assert registry.is_cloud_alias("fish_vasya") is True
+    assert registry.is_cloud_alias("natasha") is False
+
+    out = registry.synthesize_pcm("fish_vasya", "Привет")
+    assert out == pcm
+    fish_provider = registry.get_provider("fish")
+    assert fish_provider.latency_stats["last_ms"] > 0
+    assert fish_provider.latency_stats["avg_ms"] > 0
+    assert registry.provider_describe("fish")["latency"]["last_ms"] > 0
+
+
+# --------------------------------------------------------------------------- Service / API
+
+
+def _cloud_service(tmp_path: Path, handler, *, fallback: bool = True):
+    from tts_app.config import Config, ConfigStore
+    from tts_app.events import EventBus
+    from tts_app.service import TTSService
+
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(
+        Config(
+            auto_start=False,
+            channel="testchan",
+            default_voice="natasha",
+            audio={"output": "overlay", "device": None},
+        )
+    )
+    FishProvider(tmp_path).add_voice("Вася", FISH_ID)
+    cloud_store = CloudTtsStore(tmp_path / "cloud_tts.json")
+    cloud_store.update_provider("fish", {"enabled": True, "api_key": "sk-test-secret-123"})
+    cloud_store.update_fallback({"fallback_to_local": fallback, "fallback_voice": "natasha"})
+    svc = TTSService(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "tts.db",
+        tokens_path=tmp_path / "tokens.json",
+        logs_dir=tmp_path / "logs",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+        data_dir=tmp_path,
+        http_transport=make_transport(handler),
+        cloud_store=cloud_store,
+    )
+    return svc
+
+
+def _chat_event(text: str, message_id: str) -> dict:
+    return {
+        "message_id": message_id,
+        "chatter_user_login": "testchan",
+        "chatter_user_name": "TestChan",
+        "message": {"text": text, "fragments": []},
+        "badges": [{"set_id": "broadcaster", "id": "1", "info": ""}],
+    }
+
+
+def test_service_falls_back_to_local_when_cloud_fails(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "fish exploded"})
+
+    svc = _cloud_service(tmp_path, handler)
+
+    async def scenario() -> None:
+        await svc.startup()
+        try:
+            svc.handle_chat_event(_chat_event("!tts fish_vasya привет", "msg-cloud-1"))
+            deadline = time.time() + 20.0
+            job = None
+            while time.time() < deadline:
+                job = next((j for j in svc.jobs_snapshot() if j["id"] == "msg-cloud-1"), None)
+                if job and job["status"] == "playing":
+                    break
+                time.sleep(0.05)
+            assert job is not None and job["status"] == "playing", job
+            assert job.get("fallback_from") == "fish_vasya"
+            assert job.get("fallback_voice") == "natasha"
+            assert "fish exploded" in (job.get("fallback_error") or "")
+            wav = svc.get_overlay_audio("msg-cloud-1")
+            assert wav is not None and wav[:4] == b"RIFF"
+            assert pcm16_duration(wav[44:]) > 0.2
+            svc.overlay_played("msg-cloud-1")
+            logs = [item["message"] for item in svc.ring_log.snapshot(200)]
+            assert any("говорю локальным natasha" in line for line in logs)
+            assert svc.stats["errors"] == 0
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_service_reports_error_when_fallback_disabled(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "fish exploded"})
+
+    svc = _cloud_service(tmp_path, handler, fallback=False)
+
+    async def scenario() -> None:
+        await svc.startup()
+        try:
+            svc.handle_chat_event(_chat_event("!tts fish_vasya привет", "msg-cloud-2"))
+            deadline = time.time() + 10.0
+            job = None
+            while time.time() < deadline:
+                job = next((j for j in svc.jobs_snapshot() if j["id"] == "msg-cloud-2"), None)
+                if job and job["status"] == "error":
+                    break
+                time.sleep(0.05)
+            assert job is not None and job["status"] == "error", job
+            assert "fish exploded" in (job.get("error") or "")
+            assert not job.get("fallback_from")
+            assert svc.stats["errors"] == 1
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_server_provider_endpoints(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from tts_app.server import create_app
+
+    pcm = make_pcm(0.2)
+    state = {"fail": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["fail"]:
+            return httpx.Response(500, json={"message": "upstream down"})
+        if request.url.path == "/wallet/self/api-credit":
+            return httpx.Response(200, json={"credit": 1.0, "has_free_credit": True})
+        if request.url.path == "/v1/tts":
+            return httpx.Response(200, content=pcm)
+        if request.url.path == "/model":
+            return httpx.Response(200, json={"items": [{"type": "tts", "_id": "abcdefabcdefabcdefabcdefabcdefab", "title": "Свой"}]})
+        return httpx.Response(404)
+
+    svc = _cloud_service(tmp_path, handler)
+
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        snapshot = client.get("/api/tts/providers").json()
+        ids = [item["id"] for item in snapshot["providers"]]
+        assert ids == ["fish", "elevenlabs", "openai", "google", "azure", "edge", "yandex"]
+        fish = next(item for item in snapshot["providers"] if item["id"] == "fish")
+        assert fish["configured"] is True and fish["has_key"] is True
+        assert "sk-test-secret-123" not in json.dumps(snapshot, ensure_ascii=False)
+        assert "api_key" not in json.dumps(snapshot)
+        assert snapshot["fallback"]["voice"] == "natasha"
+        assert any(v["alias"] == "natasha" for v in snapshot["local_voices"])
+
+        # /api/config не содержит облачных ключей
+        cfg = client.get("/api/config").json()
+        assert "sk-test-secret-123" not in json.dumps(cfg, ensure_ascii=False)
+
+        patched = client.patch("/api/tts/providers/fish", json={"model": "s3-pro", "enabled": True})
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        assert body["model"] == "s3-pro"
+        assert "sk-test-secret-123" not in patched.text
+        assert "api_key" not in patched.text
+
+        bad_model = client.patch("/api/tts/providers/fish", json={"model": "nope"})
+        assert bad_model.status_code == 422
+        bad_key = client.patch("/api/tts/providers/fish", json={"api_key": "ключ с пробелом"})
+        assert bad_key.status_code == 422
+        assert "ключ с пробелом" not in bad_key.text
+        unknown = client.patch("/api/tts/providers/nope", json={"enabled": True})
+        assert unknown.status_code == 404
+
+        checked = client.post("/api/tts/providers/fish/check")
+        assert checked.status_code == 200
+        assert checked.json()["health"]["ok"] is True
+        assert checked.json()["health"]["credit"] == 1.0
+
+        refreshed = client.post("/api/tts/providers/fish/refresh-voices")
+        assert refreshed.status_code == 200
+        assert refreshed.json()["message"]
+        lib_aliases = {item["alias"] for item in refreshed.json()["library"]}
+        assert {"fish_vasya", "fish_svoy"}.issubset(lib_aliases)
+
+        added = client.post(
+            "/api/tts/providers/fish/voices",
+            json={"name": "Новый Голос", "voice_id": "1234567890abcdef1234567890abcdef"},
+        )
+        assert added.status_code == 200
+        assert any(item["alias"] == "fish_novyy_golos" for item in added.json()["library"])
+        dup = client.post(
+            "/api/tts/providers/fish/voices",
+            json={"name": "Дубль", "voice_id": "1234567890abcdef1234567890abcdef"},
+        )
+        assert dup.status_code == 400
+
+        voices = client.get("/api/voices").json()["voices"]
+        assert any(v["alias"] == "fish_novyy_golos" for v in voices)
+
+        test_ok = client.post("/api/voices/test", json={"voice": "fish_novyy_golos", "text": "Привет"})
+        assert test_ok.status_code == 200
+        assert test_ok.content[:4] == b"RIFF"
+
+        state["fail"] = True
+        test_fail = client.post("/api/voices/test", json={"voice": "fish_novyy_golos", "text": "Привет"})
+        assert test_fail.status_code == 502
+        assert "upstream down" in test_fail.json()["detail"]
+        state["fail"] = False
+
+        settings = client.patch(
+            "/api/tts/providers/fish/voices/fish_novyy_golos",
+            json={"speed": 1.25, "volume": -2, "latency": "low"},
+        )
+        assert settings.status_code == 200
+        entry = next(item for item in settings.json()["library"] if item["alias"] == "fish_novyy_golos")
+        assert entry["settings"] == {"speed": 1.25, "volume": -2.0, "latency": "low"}
+        bad_settings = client.patch("/api/tts/providers/fish/voices/fish_novyy_golos", json={"speed": 9})
+        assert bad_settings.status_code == 400
+
+        removed = client.delete("/api/tts/providers/fish/voices/fish_novyy_golos")
+        assert removed.status_code == 200
+        assert all(item["alias"] != "fish_novyy_golos" for item in removed.json()["library"])
+        voices_after = client.get("/api/voices").json()["voices"]
+        assert all(v["alias"] != "fish_novyy_golos" for v in voices_after)
+        missing = client.delete("/api/tts/providers/fish/voices/fish_novyy_golos")
+        assert missing.status_code == 404
+
+        fb = client.patch("/api/tts/fallback", json={"to_local": False, "voice": "irina"})
+        assert fb.status_code == 200 and fb.json() == {"to_local": False, "voice": "irina"}
+        bad_fb = client.patch("/api/tts/fallback", json={"voice": "fish_vasya"})
+        assert bad_fb.status_code == 400

@@ -1,0 +1,391 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import {
+    Activity,
+    Check,
+    CircleAlert,
+    Cloud,
+    KeyRound,
+    LoaderCircle,
+    RefreshCw,
+    Trash2,
+  } from '@lucide/svelte'
+  import Toggle from './Toggle.svelte'
+  import { app } from '../lib/state.svelte'
+  import { formatMs, formatTime } from '../lib/format'
+  import type { ProviderInfo } from '../lib/types'
+
+  const LANGUAGES = ['ru-RU', 'en-US', 'en-GB', 'de-DE', 'fr-FR', 'es-ES']
+
+  let keyDrafts = $state<Record<string, string>>({})
+  let busy = $state<Record<string, string>>({})
+
+  onMount(() => {
+    if (app.providers.length === 0) void app.refreshProviders()
+  })
+
+  function errorText(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+  }
+
+  function isBusy(id: string, action?: string): boolean {
+    return action ? busy[id] === action : Boolean(busy[id])
+  }
+
+  function setBusy(id: string, action: string | null): void {
+    busy = { ...busy, [id]: action || '' }
+  }
+
+  function statusChip(provider: ProviderInfo): string {
+    if (provider.status === 'ready') return 'chip-green'
+    if (provider.status === 'needs_setup') return 'chip-amber'
+    return 'chip-gray'
+  }
+
+  async function saveKey(provider: ProviderInfo): Promise<void> {
+    const value = (keyDrafts[provider.id] || '').trim()
+    if (!value) return
+    setBusy(provider.id, 'key')
+    try {
+      await app.updateProvider(provider.id, { api_key: value })
+      keyDrafts = { ...keyDrafts, [provider.id]: '' }
+      app.toast(`Ключ ${provider.name} сохранён`, 'success')
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function removeKey(provider: ProviderInfo): Promise<void> {
+    setBusy(provider.id, 'key')
+    try {
+      await app.updateProvider(provider.id, { api_key: '' })
+      keyDrafts = { ...keyDrafts, [provider.id]: '' }
+      app.toast(`Ключ ${provider.name} удалён`, 'info')
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+      await app.refreshProviders()
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function toggleEnabled(provider: ProviderInfo, value: boolean): Promise<void> {
+    setBusy(provider.id, 'enabled')
+    try {
+      await app.updateProvider(provider.id, { enabled: value })
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+      await app.refreshProviders()
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function saveField(provider: ProviderInfo, field: string, value: string | boolean): Promise<void> {
+    setBusy(provider.id, field)
+    try {
+      await app.updateProvider(provider.id, { [field]: value })
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+      await app.refreshProviders()
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function checkHealth(provider: ProviderInfo): Promise<void> {
+    setBusy(provider.id, 'check')
+    try {
+      const updated = await app.checkProvider(provider.id)
+      if (updated.health?.ok) app.toast(`${provider.name}: ${updated.health.message}`, 'success')
+      else app.toast(`${provider.name}: ${updated.health?.message || 'проверка не удалась'}`, 'error')
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function refreshVoices(provider: ProviderInfo): Promise<void> {
+    setBusy(provider.id, 'refresh')
+    try {
+      const updated = await app.refreshProviderVoices(provider.id)
+      app.toast(`${provider.name}: ${(updated as ProviderInfo & { message?: string }).message || 'голоса обновлены'}`, 'success')
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+    } finally {
+      setBusy(provider.id, null)
+    }
+  }
+
+  async function updateFallbackVoice(voice: string): Promise<void> {
+    try {
+      await app.updateFallback({ voice })
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+      await app.refreshProviders()
+    }
+  }
+
+  async function updateFallbackToggle(value: boolean): Promise<void> {
+    try {
+      await app.updateFallback({ to_local: value })
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+      await app.refreshProviders()
+    }
+  }
+
+  function languageOptions(provider: ProviderInfo): string[] {
+    const list = [...LANGUAGES]
+    if (provider.language && !list.includes(provider.language)) list.unshift(provider.language)
+    return list
+  }
+</script>
+
+<div class="flex flex-col gap-4">
+  {#each app.providers as provider (provider.id)}
+    <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-[13.5px] font-semibold text-zinc-100">{provider.name}</h3>
+            <span class="chip {statusChip(provider)}">{provider.status_text}</span>
+            {#if provider.voices.length > 0 && provider.configured}
+              <span class="chip chip-gray">{provider.voices.length} голосов</span>
+            {/if}
+          </div>
+          {#if provider.hint}
+            <p class="mt-1 text-[11.5px] leading-relaxed text-zinc-500">{provider.hint}</p>
+          {/if}
+        </div>
+        <div class="flex items-center gap-2">
+          {#if isBusy(provider.id, 'enabled')}
+            <LoaderCircle size={14} class="animate-spin text-zinc-400" />
+          {/if}
+          <span class="text-[11.5px] text-zinc-500">{provider.enabled ? 'Включён' : 'Выключен'}</span>
+          <Toggle checked={provider.enabled} disabled={isBusy(provider.id)} onchange={(value) => toggleEnabled(provider, value)} />
+        </div>
+      </div>
+
+      <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {#if provider.requires_key}
+          <div class="sm:col-span-2">
+            <label class="label mb-1.5 block" for={`key-${provider.id}`}>API-ключ</label>
+            <div class="flex flex-wrap gap-2">
+              <input
+                id={`key-${provider.id}`}
+                class="input mono min-w-[220px] flex-1"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder={provider.has_key ? 'Ключ сохранён (скрыт) — введите новый, чтобы заменить' : 'Вставьте API-ключ'}
+                value={keyDrafts[provider.id] || ''}
+                oninput={(event) => (keyDrafts = { ...keyDrafts, [provider.id]: event.currentTarget.value })}
+                onkeydown={(event) => {
+                  if (event.key === 'Enter') void saveKey(provider)
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={!keyDrafts[provider.id]?.trim() || isBusy(provider.id)}
+                onclick={() => saveKey(provider)}
+              >
+                {#if isBusy(provider.id, 'key')}
+                  <LoaderCircle size={14} class="animate-spin" />
+                {:else}
+                  <KeyRound size={14} />
+                {/if}
+                Сохранить ключ
+              </button>
+              {#if provider.has_key}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={isBusy(provider.id)}
+                  onclick={() => removeKey(provider)}
+                >
+                  <Trash2 size={14} /> Удалить
+                </button>
+              {/if}
+            </div>
+            <p class="mt-1.5 text-[11px] text-zinc-500">
+              Ключ хранится локально в <span class="mono text-zinc-400">data/cloud_tts.json</span> и не показывается в панели.
+            </p>
+          </div>
+        {/if}
+
+        {#if provider.models.length > 0}
+          <div>
+            <label class="label mb-1.5 block" for={`model-${provider.id}`}>Модель</label>
+            <select
+              id={`model-${provider.id}`}
+              class="select"
+              value={provider.model}
+              disabled={isBusy(provider.id)}
+              onchange={(event) => saveField(provider, 'model', event.currentTarget.value)}
+            >
+              {#each provider.models as model (model.id)}
+                <option value={model.id}>{model.label}</option>
+              {/each}
+            </select>
+            {#if provider.models.find((model) => model.id === provider.model)?.note}
+              <p class="mt-1.5 text-[11px] text-zinc-500">
+                {provider.models.find((model) => model.id === provider.model)?.note}
+              </p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if provider.needs_region}
+          <div>
+            <label class="label mb-1.5 block" for={`region-${provider.id}`}>Регион Azure</label>
+            <input
+              id={`region-${provider.id}`}
+              class="input mono"
+              value={provider.region}
+              placeholder="например, eastus или westeurope"
+              autocomplete="off"
+              spellcheck="false"
+              onchange={(event) => saveField(provider, 'region', event.currentTarget.value.trim())}
+            />
+          </div>
+        {/if}
+
+        {#if provider.needs_folder}
+          <div>
+            <label class="label mb-1.5 block" for={`folder-${provider.id}`}>folder_id (необязательно)</label>
+            <input
+              id={`folder-${provider.id}`}
+              class="input mono"
+              value={provider.folder_id}
+              placeholder="идентификатор каталога Yandex Cloud"
+              autocomplete="off"
+              spellcheck="false"
+              onchange={(event) => saveField(provider, 'folder_id', event.currentTarget.value.trim())}
+            />
+          </div>
+        {/if}
+
+        {#if provider.language_editable}
+          <div>
+            <label class="label mb-1.5 block" for={`lang-${provider.id}`}>Язык голосов</label>
+            <select
+              id={`lang-${provider.id}`}
+              class="select"
+              value={provider.language}
+              disabled={isBusy(provider.id)}
+              onchange={(event) => saveField(provider, 'language', event.currentTarget.value)}
+            >
+              {#each languageOptions(provider) as language}
+                <option value={language}>{language}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
+      </div>
+
+      <div class="mt-3.5 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          disabled={isBusy(provider.id) || (provider.requires_key && !provider.has_key)}
+          onclick={() => checkHealth(provider)}
+        >
+          {#if isBusy(provider.id, 'check')}
+            <LoaderCircle size={14} class="animate-spin" />
+          {:else}
+            <Activity size={14} />
+          {/if}
+          Проверить связь
+        </button>
+        {#if provider.supports_refresh}
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            disabled={isBusy(provider.id) || (provider.requires_key && !provider.has_key)}
+            onclick={() => refreshVoices(provider)}
+          >
+            {#if isBusy(provider.id, 'refresh')}
+              <LoaderCircle size={14} class="animate-spin" />
+            {:else}
+              <RefreshCw size={14} />
+            {/if}
+            Обновить голоса
+          </button>
+        {/if}
+        <span class="ml-auto text-[11px] tabular-nums text-zinc-500">
+          Синтезов: {provider.stats.spoken} · ошибок: {provider.stats.failed}
+          {#if provider.latency && provider.stats.spoken > 0 && provider.latency.last_ms > 0}
+            · синтез: {formatMs(provider.latency.last_ms)} · среднее: {formatMs(provider.latency.avg_ms)}
+          {/if}
+        </span>
+      </div>
+
+      {#if provider.health}
+        <div
+          class="mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-[12px] leading-relaxed {provider.health.ok
+            ? 'border-emerald-400/20 bg-emerald-400/[0.06] text-emerald-200'
+            : 'border-rose-400/25 bg-rose-400/[0.06] text-rose-200'}"
+        >
+          {#if provider.health.ok}
+            <Check size={14} class="mt-0.5 shrink-0" />
+          {:else}
+            <CircleAlert size={14} class="mt-0.5 shrink-0" />
+          {/if}
+          <span class="min-w-0 flex-1 break-words">
+            {provider.health.message}
+            {#if provider.checked_at}
+              <span class="text-[11px] opacity-60"> · {formatTime(provider.checked_at)}</span>
+            {/if}
+          </span>
+        </div>
+      {/if}
+
+      {#if provider.failures.length > 0}
+        <p class="mt-2 truncate text-[11px] text-rose-300/80" title={provider.failures[0].error}>
+          Последняя ошибка: {provider.failures[0].error}
+        </p>
+      {/if}
+    </div>
+  {/each}
+
+  {#if app.providers.length > 0}
+    <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0">
+          <p class="text-[13px] font-medium text-zinc-200">При сбое облака говорить локальным голосом</p>
+          <p class="mt-0.5 text-[11.5px] text-zinc-500">
+            Если облачный сервис не ответил (сеть, ключ, лимит), реплика из чата прозвучит резервным локальным голосом.
+            Кнопка «Прослушать» в панели резерв не использует и показывает реальную ошибку.
+          </p>
+        </div>
+        <Toggle checked={app.fallback.to_local} onchange={(value) => updateFallbackToggle(value)} />
+      </div>
+      <div class="mt-3 max-w-xs">
+        <label class="label mb-1.5 block" for="set-fallback-voice">Резервный локальный голос</label>
+        <select
+          id="set-fallback-voice"
+          class="select"
+          value={app.fallback.voice}
+          disabled={!app.fallback.to_local}
+          onchange={(event) => updateFallbackVoice(event.currentTarget.value)}
+        >
+          <option value="">Как голос по умолчанию (если локальный)</option>
+          {#each app.localVoices as voice (voice.alias)}
+            <option value={voice.alias}>{voice.label}</option>
+          {/each}
+        </select>
+      </div>
+    </div>
+  {/if}
+
+  {#if app.providers.length === 0}
+    <div class="flex items-center gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4 text-sm text-zinc-500">
+      <Cloud size={18} /> Загружаю список сервисов…
+    </div>
+  {/if}
+</div>

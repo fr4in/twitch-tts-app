@@ -1,0 +1,448 @@
+"""Облачный синтез Fish Audio (перенос логики fishClient.js из Twitch AI Moderator).
+
+POST /v1/tts с format=pcm и sample_rate=24000 отдаёт PCM 16 бит моно.
+Голос — reference_id модели Fish; библиотека голосов хранится в
+data/fish_voices.json. Клонирование клипов из панели не поддерживается:
+только id из каталога и свои модели аккаунта (GET /model?self=true).
+"""
+
+from __future__ import annotations
+
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+import httpx
+
+from ..audio_utils import OUTPUT_RATE
+from .base import (
+    MAX_AUDIO_BYTES,
+    CloudProvider,
+    CloudVoice,
+    HttpResult,
+    ProviderError,
+    http_error_words,
+    pcm_duration_text,
+    slugify,
+)
+from .store import atomic_write_json, read_json_file
+
+DEFAULT_URL = "https://api.fish.audio"
+DEFAULT_MODEL = "s3-pro-free"
+SPEAK_HEADER_TIMEOUT = 10.0
+STALL_TIMEOUT = 1.5
+HEALTH_TIMEOUT = 5.0
+MODELS_TIMEOUT = 10.0
+
+FISH_MODELS: list[dict[str, str]] = [
+    {"id": "s3-pro-free", "label": "s3-pro-free", "note": "бесплатно по fair use; лимит не опубликован"},
+    {"id": "s3-pro", "label": "s3-pro", "note": "платно: $15 за 1 млн байт UTF-8"},
+    {"id": "drama-3", "label": "drama-3", "note": "платно: $50 за 1 млн байт UTF-8; выразительная речь"},
+]
+
+DEFAULT_SETTINGS: dict[str, Any] = {"speed": 1.0, "volume": 0.0, "latency": "normal"}
+LATENCIES = ("normal", "balanced", "low")
+LIMITS: dict[str, tuple[float, float]] = {"speed": (0.5, 2.0), "volume": (-20.0, 20.0)}
+
+ID_RE = re.compile(r"^[0-9a-f]{24,32}$", re.IGNORECASE)
+
+
+class FishProvider(CloudProvider):
+    provider_id = "fish"
+    display_name = "Fish Audio"
+    requires_key = True
+    supports_refresh = True
+    default_model = DEFAULT_MODEL
+    models = FISH_MODELS
+    hint = (
+        "Облачный синтез Fish Audio. Есть бесплатная модель s3-pro-free (fair use). "
+        "Голоса добавляются по id из каталога Fish или импортом своих моделей аккаунта."
+    )
+
+    def __init__(
+        self,
+        data_dir: Path,
+        transport: httpx.BaseTransport | None = None,
+        *,
+        stall_timeout: float = STALL_TIMEOUT,
+        base_url: str = DEFAULT_URL,
+    ) -> None:
+        super().__init__(data_dir, transport)
+        self.stall_timeout = max(0.01, float(stall_timeout))
+        self.base_url = base_url.rstrip("/")
+        self._library_path = self.data_dir / "fish_voices.json"
+        self._library = self._load_library()
+
+    # ------------------------------------------------------------------ библиотека
+
+    def _load_library(self) -> list[dict[str, Any]]:
+        raw = read_json_file(self._library_path, {"voices": []})
+        items = raw.get("voices") if isinstance(raw, dict) else []
+        out: list[dict[str, Any]] = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            voice_id = str(item.get("id") or "").strip().lower()
+            name = str(item.get("name") or "").strip()
+            alias = str(item.get("alias") or "").strip().lower()
+            if not (voice_id and name and alias):
+                continue
+            out.append(
+                {
+                    "alias": alias,
+                    "name": name,
+                    "id": voice_id,
+                    "own": bool(item.get("own")),
+                    "added": item.get("added") or int(time.time()),
+                    "settings": self._clean_settings(item.get("settings") or {}, strict=False),
+                }
+            )
+        return out
+
+    def _save_library(self) -> None:
+        atomic_write_json(
+            self._library_path,
+            {"version": 1, "voices": self._library},
+        )
+
+    def _clean_settings(self, raw: Any, *, strict: bool) -> dict[str, Any]:
+        result = dict(DEFAULT_SETTINGS)
+        if not isinstance(raw, dict):
+            return result
+        for key, (low, high) in LIMITS.items():
+            if key not in raw or raw[key] is None:
+                continue
+            try:
+                number = float(raw[key])
+            except (TypeError, ValueError):
+                if strict:
+                    raise ValueError(f"{key}: нужно число") from None
+                continue
+            if number != number:  # NaN
+                if strict:
+                    raise ValueError(f"{key}: нужно число")
+                continue
+            if strict and not (low <= number <= high):
+                if key == "speed":
+                    raise ValueError("скорость Fish Audio — от 0.5 до 2.0")
+                raise ValueError("громкость Fish Audio — от -20 до 20 дБ")
+            number = min(high, max(low, number))
+            result[key] = round(number, 2)
+        if raw.get("latency") is not None:
+            latency = str(raw.get("latency")).strip().lower()
+            if latency in LATENCIES:
+                result["latency"] = latency
+            elif strict:
+                raise ValueError("задержка Fish Audio — normal, balanced или low")
+        return result
+
+    def _new_alias(self, name: str) -> str:
+        base = f"fish_{slugify(name)}"
+        used = {entry["alias"] for entry in self._library}
+        alias = base
+        suffix = 2
+        while alias in used:
+            alias = f"{base}_{suffix}"
+            suffix += 1
+        return alias
+
+    def _find_entry_by_alias(self, alias: str) -> dict[str, Any] | None:
+        wanted = str(alias or "").strip().lower()
+        for entry in self._library:
+            if entry["alias"] == wanted:
+                return entry
+        return None
+
+    def _find_entry_by_id(self, voice_id: str) -> dict[str, Any] | None:
+        wanted = str(voice_id or "").strip().lower()
+        for entry in self._library:
+            if entry["id"] == wanted:
+                return entry
+        return None
+
+    def _public_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "alias": entry["alias"],
+            "name": entry["name"],
+            "voice_id": entry["id"],
+            "own": bool(entry["own"]),
+            "added": entry["added"],
+            "settings": dict(entry["settings"]),
+        }
+
+    def add_voice(self, name: str, voice_id: str) -> dict[str, Any]:
+        clean_name = " ".join(str(name or "").split()).strip()
+        clean_id = str(voice_id or "").strip().lower()
+        if not clean_name:
+            raise ValueError("голосу нужно имя")
+        if len(clean_name) > 60:
+            raise ValueError("имя голоса — не длиннее 60 символов")
+        if not ID_RE.match(clean_id):
+            raise ValueError("id голоса Fish Audio — 24–32 шестнадцатеричных знака")
+        if self._find_entry_by_id(clean_id):
+            raise ValueError("голос с таким id уже добавлен")
+        entry = {
+            "alias": self._new_alias(clean_name),
+            "name": clean_name,
+            "id": clean_id,
+            "own": False,
+            "added": int(time.time()),
+            "settings": dict(DEFAULT_SETTINGS),
+        }
+        self._library.append(entry)
+        self._save_library()
+        return self._public_entry(entry)
+
+    def remove_voice(self, alias: str) -> dict[str, Any]:
+        entry = self._find_entry_by_alias(alias)
+        if entry is None:
+            raise ValueError("нет такого голоса в библиотеке Fish Audio")
+        self._library = [item for item in self._library if item is not entry]
+        self._save_library()
+        return self._public_entry(entry)
+
+    def update_voice(self, alias: str, patch: dict[str, Any]) -> dict[str, Any]:
+        entry = self._find_entry_by_alias(alias)
+        if entry is None:
+            raise ValueError("нет такого голоса в библиотеке Fish Audio")
+        merged = dict(entry["settings"])
+        for key in ("speed", "volume", "latency"):
+            if key in (patch or {}) and patch[key] is not None:
+                merged[key] = patch[key]
+        entry["settings"] = self._clean_settings(merged, strict=True)
+        self._save_library()
+        return self._public_entry(entry)
+
+    # ------------------------------------------------------------------ голоса
+
+    def catalog_voices(self) -> list[CloudVoice]:
+        description = f"Fish Audio · {self.model} · облако"
+        return [
+            CloudVoice(entry["id"], entry["name"], description, meta={"alias": entry["alias"]})
+            for entry in self._library
+        ]
+
+    def catalog_entries(self) -> list[tuple[str, CloudVoice]]:
+        description = f"Fish Audio · {self.model} · облако"
+        return [
+            (
+                entry["alias"],
+                CloudVoice(entry["id"], entry["name"], description, meta={"alias": entry["alias"]}),
+            )
+            for entry in self._library
+        ]
+
+    def describe(self) -> dict[str, Any]:
+        data = super().describe()
+        data["library"] = [self._public_entry(entry) for entry in self._library]
+        return data
+
+    def refresh_voices(self) -> dict[str, Any]:
+        problem = self.credentials_problem()
+        if problem:
+            raise ProviderError(f"Fish Audio: {problem}")
+        result = self._request(
+            "GET",
+            f"{self.base_url}/model",
+            params={"self": "true", "page_size": 100},
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            timeout=MODELS_TIMEOUT,
+        )
+        if result.status != 200 or not isinstance(result.json, dict):
+            raise ProviderError(self._reason(result, "список моделей не получен:"))
+        items = result.json.get("items")
+        added = 0
+        known_ids = {entry["id"] for entry in self._library}
+        if isinstance(items, list):
+            for model in items:
+                if not isinstance(model, dict) or model.get("type") != "tts":
+                    continue
+                model_id = str(model.get("_id") or "").strip().lower()
+                if not model_id or model_id in known_ids:
+                    continue
+                title = " ".join(str(model.get("title") or model_id).split()).strip() or model_id
+                entry = {
+                    "alias": self._new_alias(title),
+                    "name": title[:60],
+                    "id": model_id,
+                    "own": True,
+                    "added": model.get("created_at") or int(time.time()),
+                    "settings": dict(DEFAULT_SETTINGS),
+                }
+                self._library.append(entry)
+                known_ids.add(model_id)
+                added += 1
+        if added:
+            self._save_library()
+        return {
+            "ok": True,
+            "message": f"Импортировано своих моделей: {added}; всего в библиотеке: {len(self._library)}",
+        }
+
+    # ------------------------------------------------------------------ ошибки/здоровье
+
+    def _words(self, result: HttpResult) -> str:
+        return self._scrub(http_error_words(result))
+
+    def _reason(self, result: HttpResult, prefix: str = "Fish Audio ответил") -> str:
+        if result.error:
+            return self._scrub(result.error)
+        status = result.status
+        if status == 401:
+            return "Fish Audio не принял ключ (401) — проверьте API-ключ"
+        if status == 402:
+            return "Fish Audio: кончился кредит (402) — бесплатная модель s3-pro-free или пополнение"
+        words = self._words(result)
+        if words:
+            return f"{prefix} {status}: {words}"
+        return f"{prefix} {status}"
+
+    def _error_for_voice(self, name: str, voice_id: str, result: HttpResult) -> str:
+        reason = self._reason(result)
+        if not voice_id:
+            return f"голос Fish Audio по умолчанию: {reason}"
+        title = name or voice_id
+        who = f"голос «{title}» ({voice_id})" if title.lower() != voice_id.lower() else f"голос {voice_id}"
+        words = self._words(result)
+        missing = result.status in (403, 404) or (
+            result.status == 400 and bool(re.search(r"reference|not found|model", words, re.IGNORECASE))
+        )
+        if missing:
+            return (
+                f"{who}: {reason} — у Fish Audio больше нет модели с этим id "
+                "(автор удалил её или закрыл доступ). Замените id голоса или уберите его из списка"
+            )
+        return f"{who}: {reason}"
+
+    def _probe_health(self) -> dict[str, Any]:
+        result = self._request(
+            "GET",
+            f"{self.base_url}/wallet/self/api-credit",
+            params={"check_free_credit": "true"},
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            timeout=HEALTH_TIMEOUT,
+        )
+        if result.status != 200 or not isinstance(result.json, dict):
+            return {"ok": False, "message": self._reason(result)}
+        data = result.json
+        try:
+            credit = float(data.get("credit") or 0)
+        except (TypeError, ValueError):
+            credit = 0.0
+        free = data.get("has_free_credit")
+        parts = [f"Ключ принят, модель {self.model}", f"баланс: {credit:g}"]
+        if free is not None:
+            parts.append(f"бесплатный кредит: {'да' if free else 'нет'}")
+        return {
+            "ok": True,
+            "message": " · ".join(parts),
+            "credit": credit,
+            "has_free_credit": free,
+        }
+
+    # ------------------------------------------------------------------ синтез
+
+    def synthesize(
+        self,
+        text: str,
+        voice_id: str,
+        stop_event: threading.Event,
+    ) -> Iterator[bytes]:
+        problem = self.credentials_problem()
+        if problem:
+            raise ProviderError(f"Fish Audio: {problem}")
+        entry = self._find_entry_by_id(voice_id)
+        settings = dict(entry["settings"]) if entry else dict(DEFAULT_SETTINGS)
+        display_name = entry["name"] if entry else (voice_id or "по умолчанию")
+        body: dict[str, Any] = {
+            "text": text,
+            "format": "pcm",
+            "sample_rate": OUTPUT_RATE,
+            "prosody": {"speed": settings["speed"], "volume": settings["volume"]},
+            "latency": settings["latency"],
+        }
+        if voice_id:
+            body["reference_id"] = voice_id
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "model": self.model,
+        }
+        url = f"{self.base_url}/v1/tts"
+        header_timeout = httpx.Timeout(connect=5.0, read=SPEAK_HEADER_TIMEOUT, write=5.0, pool=5.0)
+        chunks: list[bytes] = []
+        try:
+            with httpx.Client(
+                timeout=header_timeout, transport=self._transport, follow_redirects=False
+            ) as client:
+                with client.stream("POST", url, headers=headers, json=body) as response:
+                    if response.status_code != 200:
+                        data = response.read()
+                        result = HttpResult(status=response.status_code, content=data)
+                        raise self.note_failure(self._error_for_voice(display_name, voice_id, result))
+
+                    events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+
+                    def _reader() -> None:
+                        try:
+                            for chunk in response.iter_bytes():
+                                if chunk:
+                                    events.put(("data", chunk))
+                            events.put(("end", None))
+                        except BaseException as exc:  # noqa: BLE001
+                            events.put(("error", exc))
+
+                    threading.Thread(target=_reader, name="fish-stream", daemon=True).start()
+                    got_any = False
+                    received_bytes = 0
+                    while True:
+                        if stop_event.is_set():
+                            response.close()
+                            return
+                        try:
+                            kind, payload = events.get(timeout=self.stall_timeout)
+                        except queue.Empty:
+                            response.close()
+                            if got_any:
+                                message = (
+                                    "Fish Audio замолчал после "
+                                    f"{pcm_duration_text(sum(len(c) for c in chunks))} с — "
+                                    "не прислал остаток фразы"
+                                )
+                            else:
+                                message = "Fish Audio не начал говорить вовремя"
+                            raise self.note_failure(message)
+                        if kind == "data":
+                            received_bytes += len(payload)
+                            if received_bytes > MAX_AUDIO_BYTES:
+                                response.close()
+                                raise self.note_failure(
+                                    "Fish Audio вернул слишком большой ответ (>20 МБ) — запрос прерван"
+                                )
+                            chunks.append(payload)
+                            got_any = True
+                        elif kind == "end":
+                            break
+                        else:
+                            if isinstance(payload, httpx.TimeoutException):
+                                raise self.note_failure("Fish Audio замолчал, не прислав остаток фразы")
+                            raise self.note_failure(
+                                f"Fish Audio: поток оборвался: {self._scrub(str(payload))[:160]}"
+                            )
+        except ProviderError:
+            raise
+        except httpx.TimeoutException:
+            raise self.note_failure("Fish Audio не ответил вовремя") from None
+        except httpx.HTTPError as exc:
+            raise self.note_failure(f"Fish Audio недоступен: {self._scrub(str(exc))[:160]}") from None
+        if stop_event.is_set():
+            return
+        try:
+            pcm = self.finish_pcm(b"".join(chunks), "Fish Audio")
+        except ProviderError as exc:
+            raise self.note_failure(str(exc)) from None
+        self.record_success()
+        yield pcm

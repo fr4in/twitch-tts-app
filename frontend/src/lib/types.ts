@@ -1,0 +1,223 @@
+export type Level = 'all' | 'subscriber' | 'vip' | 'mod' | 'broadcaster' | 'whitelist'
+
+export interface AllowRoles {
+  all: boolean
+  subscriber: boolean
+  vip: boolean
+  mod: boolean
+}
+
+export interface Config {
+  version: number
+  channel: string
+  command: string
+  default_voice: string
+  server_port: number
+  oauth_port: number
+  twitch_client_id: string
+  twitch_client_secret: string
+  twitch_client_secret_set?: boolean
+  auto_start: boolean
+  allow_roles: AllowRoles
+  cooldown: Record<Level, number>
+  max_chars: Record<Level, number>
+  speak_nick_prefix: boolean
+  audio: { output: 'device' | 'overlay'; device: string | null }
+  audio_fx: { enabled: boolean; preset: 'level' | 'clean' | 'broadcast' }
+  latency: { warn_enabled: boolean; warn_ms: number; show_after_each: boolean }
+  special_rules: { first_msg_without_command: boolean; first_msg_voice: string }
+  hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
+  max_queue: number
+}
+
+export interface JobTimings {
+  queue_ms: number
+  synth_ms: number
+  fx_ms: number
+  play_wait_ms: number
+  total_ms: number
+  first_sound_ms?: number
+}
+
+export interface Job {
+  id: string
+  message_id: string
+  nick: string
+  display_name: string
+  level: string
+  voice: string
+  text: string
+  speak_text?: string
+  status: 'queued' | 'synthesizing' | 'ready' | 'playing' | 'done' | 'skipped' | 'error'
+  error: string | null
+  fallback_from?: string | null
+  fallback_voice?: string | null
+  fallback_error?: string | null
+  engine?: string | null
+  timings?: JobTimings | null
+  created_at: number
+  updated_at: number
+}
+
+export interface LogItem {
+  ts: number
+  time: string
+  level: string
+  message: string
+}
+
+export interface Status {
+  version: string
+  running: boolean
+  bot_state: string
+  bot_message: string
+  channel: string
+  auth: {
+    authorized: boolean
+    login: string
+    flow_state: string
+    flow_message: string
+  }
+  audio: { output: string; device: string | null }
+  queue: { generation: number; playback: number }
+  active_jobs: Job[]
+  current_job: Job | null
+  stats: { accepted: number; spoken: number; skipped: number; errors: number; started_at: number }
+  voices: number
+  default_voice: string
+  hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
+}
+
+export interface Voice {
+  alias: string
+  engine: string
+  voice_id: string
+  label: string
+  description: string
+  available: boolean
+}
+
+export interface ProviderModel {
+  id: string
+  label: string
+  note?: string
+}
+
+export interface ProviderVoice {
+  alias: string
+  voice_id: string
+  name: string
+  description: string
+}
+
+export interface ProviderHealth {
+  ok: boolean
+  message: string
+  credit?: number
+  has_free_credit?: boolean | null
+}
+
+export interface ProviderFailure {
+  at: number
+  error: string
+}
+
+export interface FishVoiceSettings {
+  speed: number
+  volume: number
+  latency: 'normal' | 'balanced' | 'low'
+}
+
+export interface FishLibraryEntry {
+  alias: string
+  name: string
+  voice_id: string
+  own: boolean
+  added: number
+  settings: FishVoiceSettings
+}
+
+export interface ProviderInfo {
+  id: string
+  name: string
+  enabled: boolean
+  configured: boolean
+  status: 'ready' | 'disabled' | 'needs_setup'
+  status_text: string
+  has_key: boolean
+  requires_key: boolean
+  needs_region: boolean
+  needs_folder: boolean
+  model: string
+  models: ProviderModel[]
+  region: string
+  language: string
+  language_editable: boolean
+  folder_id: string
+  supports_refresh: boolean
+  hint: string
+  voices: ProviderVoice[]
+  library?: FishLibraryEntry[]
+  health: ProviderHealth | null
+  checked_at: number | null
+  stats: { spoken: number; failed: number }
+  latency?: { last_ms: number; avg_ms: number }
+  failures: ProviderFailure[]
+}
+
+export interface FallbackSettings {
+  to_local: boolean
+  voice: string
+}
+
+export interface LocalVoiceOption {
+  alias: string
+  label: string
+}
+
+export interface ProvidersResponse {
+  providers: ProviderInfo[]
+  fallback: FallbackSettings
+  local_voices: LocalVoiceOption[]
+}
+
+export interface UserEntry {
+  nick: string
+  level: string
+  voice: string | null
+  speak_nick: boolean
+  no_command: boolean
+}
+
+export interface Device {
+  index: number
+  name: string
+  channels: number
+  default: boolean
+}
+
+export interface AuthStatus {
+  tokens: {
+    authorized: boolean
+    login: string
+    user_id: string
+    scopes: string[]
+    required_scopes: string[]
+    extra_scopes: string[]
+    expires_at: number | null
+  }
+  flow: {
+    state: string
+    message: string
+    url: string
+    login: string
+  }
+  redirect_uri: string
+  client_configured: boolean
+}
+
+export interface AutostartStatus {
+  enabled: boolean
+  command: string
+  supported: boolean
+}

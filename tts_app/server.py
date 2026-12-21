@@ -1,0 +1,554 @@
+"""HTTP-сервер приложения: REST API, SSE, overlay и статика панели."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import threading
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
+
+from . import __version__, paths
+from .config import public_config_dict
+from .service import TTSService
+from .tts.audio import resolve_output_device
+from .tts.providers.base import ProviderError
+from .users import VALID_LEVELS
+
+log = logging.getLogger("tts_app")
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
+SESSION_COOKIE = "tts_session"
+MAX_REQUEST_BODY = 1_000_000
+CSP_PANEL = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+)
+CSP_OVERLAY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+)
+
+
+def _sse(event_type: str, data: Any) -> str:
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event_type}\ndata: {payload}\n\n"
+
+
+class TestVoiceBody(BaseModel):
+    voice: str
+    text: str = "Привет! Это проверка голоса."
+    bypass_processing: bool = False
+
+
+class UserBody(BaseModel):
+    nick: str
+    level: str = "whitelist"
+    voice: str | None = None
+    speak_nick: bool = False
+    no_command: bool = False
+
+
+class AutostartBody(BaseModel):
+    enabled: bool
+
+
+class OverlayPlayedBody(BaseModel):
+    job_id: str = Field(min_length=1, max_length=128)
+
+
+class OverlayStartedBody(BaseModel):
+    job_id: str = Field(min_length=1, max_length=128)
+
+
+class ProviderPatchBody(BaseModel):
+    enabled: bool | None = None
+    api_key: str | None = None
+    model: str | None = None
+    region: str | None = None
+    language: str | None = None
+    folder_id: str | None = None
+
+
+class FallbackBody(BaseModel):
+    to_local: bool | None = None
+    voice: str | None = None
+
+
+class FishVoiceBody(BaseModel):
+    name: str
+    voice_id: str
+
+
+class FishVoicePatchBody(BaseModel):
+    speed: float | None = None
+    volume: float | None = None
+    latency: str | None = None
+
+
+def create_app(service: TTSService | None = None) -> FastAPI:
+    svc = service or TTSService()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await svc.startup()
+        try:
+            yield
+        finally:
+            await svc.shutdown()
+
+    app = FastAPI(
+        title="Twitch TTS",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.service = svc
+
+    def _with_session_cookie(response: Response) -> Response:
+        response.set_cookie(
+            key=SESSION_COOKIE,
+            value=svc.api_token,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
+    @app.middleware("http")
+    async def local_guard(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/"):
+            supplied = (
+                request.headers.get("x-tts-token")
+                or request.cookies.get(SESSION_COOKIE)
+                or ""
+            )
+            if not supplied or not hmac.compare_digest(supplied, svc.api_token):
+                return JSONResponse({"detail": "Не авторизовано"}, status_code=401)
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                try:
+                    length = int(request.headers.get("content-length") or 0)
+                except ValueError:
+                    length = 0
+                if length > MAX_REQUEST_BODY:
+                    return JSONResponse({"detail": "Слишком большой запрос"}, status_code=413)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
+        )
+        content_type = response.headers.get("content-type", "")
+        if content_type.startswith("text/html"):
+            csp = CSP_OVERLAY if path.startswith("/overlay") else CSP_PANEL
+            response.headers.setdefault("Content-Security-Policy", csp)
+        return response
+
+    # ---------------------------------------------------------------- status / control
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        return svc.get_status()
+
+    @app.get("/api/jobs")
+    async def api_jobs() -> dict[str, Any]:
+        return {"jobs": svc.jobs_snapshot()}
+
+    @app.post("/api/bot/start")
+    async def api_bot_start() -> dict[str, Any]:
+        try:
+            await svc.start_bot()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return svc.get_status()
+
+    @app.post("/api/bot/stop")
+    async def api_bot_stop() -> dict[str, Any]:
+        await svc.stop_bot()
+        return svc.get_status()
+
+    @app.post("/api/skip")
+    async def api_skip() -> dict[str, Any]:
+        svc.skip()
+        return {"ok": True}
+
+    @app.get("/api/logs")
+    async def api_logs(limit: int = 300) -> dict[str, Any]:
+        return {"logs": svc.ring_log.snapshot(max(1, min(limit, 500)))}
+
+    @app.post("/api/window/show")
+    async def api_window_show() -> Any:
+        """Показать окно уже запущенного приложения (второй запуск exe, клик по трею)."""
+        callback = svc.on_show_window
+        if not callable(callback):
+            return JSONResponse(
+                {"ok": False, "detail": "окно приложения недоступно (запущено без окна)"},
+                status_code=503,
+            )
+        try:
+            shown = await asyncio.to_thread(callback)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[окно] не удалось показать окно: %s", exc)
+            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=503)
+        if not shown:
+            return JSONResponse({"ok": False, "detail": "не удалось показать окно"}, status_code=503)
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- config
+
+    @app.get("/api/config")
+    async def api_config_get() -> dict[str, Any]:
+        return public_config_dict(svc.store.get())
+
+    @app.patch("/api/config")
+    async def api_config_patch(patch: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            cfg = await svc.apply_config(patch)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors(include_url=False, include_context=False)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return public_config_dict(cfg)
+
+    # ---------------------------------------------------------------- voices / audio
+
+    @app.get("/api/voices")
+    async def api_voices() -> dict[str, Any]:
+        cfg = svc.store.get()
+        return {
+            "default": cfg.default_voice,
+            "voices": svc.registry.catalog_list(),
+        }
+
+    @app.post("/api/voices/test")
+    async def api_voice_test(body: TestVoiceBody) -> Response:
+        try:
+            wav = await asyncio.to_thread(
+                svc.synthesize_test, body.voice, body.text, bypass_processing=body.bypass_processing
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ProviderError as exc:
+            log.warning("[голос] облачный синтез %s не удался: %s", body.voice, exc)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            log.error("[голос] ошибка теста %s: %s", body.voice, exc)
+            raise HTTPException(status_code=500, detail=f"Ошибка синтеза: {exc}") from exc
+        return Response(
+            content=wav,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # ---------------------------------------------------------------- cloud tts providers
+
+    def _provider_or_404(provider_id: str) -> None:
+        if provider_id not in svc.registry.providers:
+            raise HTTPException(status_code=404, detail=f"Неизвестный TTS-сервис: {provider_id}")
+
+    def _safe_errors(exc: ValidationError) -> list[dict[str, Any]]:
+        # Не возвращаем введённые значения (там может быть API-ключ) обратно в ответе.
+        out: list[dict[str, Any]] = []
+        for item in exc.errors(include_url=False, include_context=False, include_input=False):
+            out.append(item)
+        return out
+
+    @app.get("/api/tts/providers")
+    async def api_tts_providers() -> dict[str, Any]:
+        return svc.providers_snapshot()
+
+    @app.patch("/api/tts/providers/{provider_id}")
+    async def api_tts_provider_patch(provider_id: str, body: ProviderPatchBody) -> dict[str, Any]:
+        _provider_or_404(provider_id)
+        patch = body.model_dump(exclude_unset=True)
+        try:
+            return await asyncio.to_thread(svc.update_provider, provider_id, patch)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_safe_errors(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/tts/providers/{provider_id}/check")
+    async def api_tts_provider_check(provider_id: str) -> dict[str, Any]:
+        _provider_or_404(provider_id)
+        return await asyncio.to_thread(svc.check_provider, provider_id)
+
+    @app.post("/api/tts/providers/{provider_id}/refresh-voices")
+    async def api_tts_provider_refresh(provider_id: str) -> dict[str, Any]:
+        _provider_or_404(provider_id)
+        try:
+            return await asyncio.to_thread(svc.refresh_provider_voices, provider_id)
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/tts/fallback")
+    async def api_tts_fallback_patch(body: FallbackBody) -> dict[str, Any]:
+        patch = body.model_dump(exclude_unset=True)
+        try:
+            return svc.update_fallback(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tts/providers/fish/voices")
+    async def api_fish_voice_add(body: FishVoiceBody) -> dict[str, Any]:
+        try:
+            return svc.add_fish_voice(body.name, body.voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/tts/providers/fish/voices/{alias}")
+    async def api_fish_voice_remove(alias: str) -> dict[str, Any]:
+        try:
+            return svc.remove_fish_voice(alias)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/tts/providers/fish/voices/{alias}")
+    async def api_fish_voice_patch(alias: str, body: FishVoicePatchBody) -> dict[str, Any]:
+        patch = body.model_dump(exclude_unset=True)
+        try:
+            return svc.update_fish_voice(alias, patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/audio/devices")
+    async def api_audio_devices() -> dict[str, Any]:
+        cfg = svc.store.get()
+        return {
+            "devices": await asyncio.to_thread(svc.audio_devices),
+            "output": cfg.audio.output,
+            "device": cfg.audio.device,
+            "resolved_index": resolve_output_device(cfg.audio.device),
+        }
+
+    # ---------------------------------------------------------------- users
+
+    @app.get("/api/users")
+    async def api_users() -> dict[str, Any]:
+        return {"users": [user.to_dict() for user in svc.users.list_users()]}
+
+    @app.post("/api/users")
+    async def api_users_upsert(body: UserBody) -> dict[str, Any]:
+        level = (body.level or "whitelist").strip().lower()
+        if level not in VALID_LEVELS:
+            raise HTTPException(status_code=400, detail=f"Неизвестный уровень: {level}")
+        voice = None
+        if body.voice:
+            info = svc.registry.resolve(body.voice)
+            if info is None:
+                raise HTTPException(status_code=400, detail=f"Голос недоступен: {body.voice}")
+            voice = info.alias
+        try:
+            entry = svc.users.set_user(
+                body.nick,
+                level=level,
+                voice=voice,
+                speak_nick=body.speak_nick,
+                no_command=body.no_command,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        svc.log.info("[пользователи] сохранён %s (%s)", entry.nick, entry.level)
+        svc.publish_users()
+        return entry.to_dict()
+
+    @app.delete("/api/users/{nick}")
+    async def api_users_delete(nick: str) -> dict[str, Any]:
+        removed = svc.users.remove_user(nick)
+        if removed:
+            svc.log.info("[пользователи] удалён %s", nick.lower())
+            svc.publish_users()
+        return {"ok": removed}
+
+    # ---------------------------------------------------------------- auth
+
+    @app.get("/api/auth/status")
+    async def api_auth_status() -> dict[str, Any]:
+        return svc.auth_status()
+
+    @app.post("/api/auth/start")
+    async def api_auth_start() -> dict[str, Any]:
+        try:
+            url = await svc.start_auth()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        return {"url": url, "status": svc.auth_status()}
+
+    @app.post("/api/auth/logout")
+    async def api_auth_logout() -> dict[str, Any]:
+        await svc.logout()
+        return svc.auth_status()
+
+    # ---------------------------------------------------------------- autostart
+
+    @app.get("/api/autostart")
+    async def api_autostart_get() -> dict[str, Any]:
+        from .autostart import autostart_status
+
+        return autostart_status()
+
+    @app.post("/api/autostart")
+    async def api_autostart_set(body: AutostartBody) -> dict[str, Any]:
+        from .autostart import set_autostart
+
+        ok, message = set_autostart(body.enabled)
+        if not ok:
+            raise HTTPException(status_code=400, detail=message)
+        cfg = svc.store.get()
+        svc.log.info("[автозапуск] %s", message)
+        from .autostart import autostart_status
+
+        return autostart_status()
+
+    # ---------------------------------------------------------------- SSE
+
+    @app.get("/api/events")
+    async def api_events(request: Request) -> StreamingResponse:
+        queue = svc.bus.subscribe()
+
+        async def generator():
+            try:
+                yield _sse("status", svc.get_status())
+                yield _sse("jobs", svc.jobs_snapshot())
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+                        continue
+                    yield _sse(event["type"], event["data"])
+                    if event["type"] == "status":
+                        # статус мог измениться между подпиской и первым кадром
+                        pass
+            except asyncio.CancelledError:
+                pass
+            finally:
+                svc.bus.unsubscribe(queue)
+
+        return StreamingResponse(generator(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    # ---------------------------------------------------------------- overlay
+
+    @app.get("/overlay")
+    async def overlay_page() -> Response:
+        overlay_file = paths.OVERLAY_FILE
+        if not overlay_file.is_file():
+            raise HTTPException(status_code=404, detail="overlay/index.html не найден")
+        return _with_session_cookie(FileResponse(overlay_file, media_type="text/html; charset=utf-8"))
+
+    @app.get("/api/overlay/events")
+    async def overlay_events(request: Request) -> StreamingResponse:
+        queue = svc.bus.subscribe()
+
+        async def generator():
+            try:
+                yield "retry: 1500\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+                        continue
+                    if event["type"] not in ("overlay_play", "overlay_skip"):
+                        continue
+                    yield _sse(event["type"], event["data"])
+            except asyncio.CancelledError:
+                pass
+            finally:
+                svc.bus.unsubscribe(queue)
+
+        return StreamingResponse(generator(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    @app.get("/api/overlay/audio/{job_id}")
+    async def overlay_audio(job_id: str) -> Response:
+        wav = svc.get_overlay_audio(job_id)
+        if wav is None:
+            raise HTTPException(status_code=404, detail="аудио не найдено")
+        return Response(
+            content=wav,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/overlay/started")
+    async def overlay_started(body: OverlayStartedBody) -> dict[str, Any]:
+        svc.overlay_started(body.job_id)
+        return {"ok": True}
+
+    @app.post("/api/overlay/played")
+    async def overlay_played(body: OverlayPlayedBody) -> dict[str, Any]:
+        svc.overlay_played(body.job_id)
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- static panel
+
+    web_dist = paths.WEB_DIST_DIR
+    assets_dir = web_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    def _index_response() -> Response:
+        index_file = web_dist / "index.html"
+        if index_file.is_file():
+            return _with_session_cookie(
+                FileResponse(index_file, media_type="text/html; charset=utf-8")
+            )
+        return _with_session_cookie(
+            HTMLResponse(
+                "<!doctype html><html lang='ru'><meta charset='utf-8'><title>Twitch TTS</title>"
+                "<body style='font:16px system-ui;background:#0e0e10;color:#efeff1;padding:2rem'>"
+                "<h1>Панель ещё не собрана</h1>"
+                "<p>Выполните <code>npm install &amp;&amp; npm run build</code> в папке <code>frontend</code> "
+                "(или запустите <code>build.ps1</code>).</p></body></html>",
+                status_code=200,
+            )
+        )
+
+    @app.get("/")
+    async def index() -> Response:
+        return _index_response()
+
+    @app.get("/{full_path:path}")
+    async def spa_fallback(full_path: str) -> Response:
+        if full_path.startswith("api/") or full_path.startswith("assets/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path in ("docs", "redoc", "openapi.json") or full_path.startswith(("docs/", "redoc/")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = (web_dist / full_path).resolve()
+        try:
+            candidate.relative_to(web_dist.resolve())
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not Found")
+        if candidate.is_file():
+            return FileResponse(candidate)
+        if "." in Path(full_path).name and full_path not in ("", "index.html"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return _index_response()
+
+    return app

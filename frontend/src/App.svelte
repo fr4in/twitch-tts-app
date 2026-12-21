@@ -1,0 +1,191 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import {
+    LayoutDashboard,
+    AudioLines,
+    Users,
+    ListMusic,
+    ScrollText,
+    Settings,
+    SkipForward,
+    Play,
+    Square,
+    X,
+    CheckCircle2,
+    Info,
+    CircleAlert,
+  } from '@lucide/svelte'
+  import Overview from './pages/Overview.svelte'
+  import Voices from './pages/Voices.svelte'
+  import UsersPage from './pages/Users.svelte'
+  import Queue from './pages/Queue.svelte'
+  import Logs from './pages/Logs.svelte'
+  import SettingsPage from './pages/Settings.svelte'
+  import { app, type PageId } from './lib/state.svelte'
+  import { botStateLabel, botStateTone } from './lib/format'
+
+  onMount(() => {
+    void app.init()
+  })
+
+  const nav: { id: PageId; label: string; icon: typeof LayoutDashboard }[] = [
+    { id: 'overview', label: 'Обзор', icon: LayoutDashboard },
+    { id: 'voices', label: 'Голоса', icon: AudioLines },
+    { id: 'users', label: 'Пользователи', icon: Users },
+    { id: 'queue', label: 'Очередь', icon: ListMusic },
+    { id: 'logs', label: 'Логи', icon: ScrollText },
+    { id: 'settings', label: 'Настройки', icon: Settings },
+  ]
+
+  const titles: Record<PageId, { title: string; subtitle: string }> = {
+    overview: { title: 'Обзор', subtitle: 'Что происходит в эфире прямо сейчас' },
+    voices: { title: 'Голоса', subtitle: 'Локальные голоса и подключённые облачные TTS-сервисы' },
+    users: { title: 'Пользователи', subtitle: 'Whitelist, роли и персональные голоса' },
+    queue: { title: 'Очередь', subtitle: 'Активные сообщения и история озвучки' },
+    logs: { title: 'Логи', subtitle: 'События бота, Twitch и синтеза в реальном времени' },
+    settings: { title: 'Настройки', subtitle: 'Канал, доступ, звук, облачные TTS, Twitch, хоткеи и автозапуск' },
+  }
+
+  const activeCount = $derived(app.status?.active_jobs?.length ?? 0)
+  const botState = $derived(app.status?.bot_state ?? 'stopped')
+  const tone = $derived(botStateTone(botState))
+  const running = $derived(
+    Boolean(app.status?.running) || ['connecting', 'reconnecting', 'connected'].includes(botState),
+  )
+
+  const toneClasses: Record<string, string> = {
+    green: 'chip-green',
+    amber: 'chip-amber',
+    red: 'chip-red',
+    gray: 'chip-gray',
+  }
+
+  const toastClasses: Record<string, string> = {
+    info: 'border-sky-400/25 text-sky-100',
+    success: 'border-emerald-400/25 text-emerald-100',
+    error: 'border-rose-400/30 text-rose-100',
+  }
+</script>
+
+<div class="flex h-full min-h-0">
+  <aside class="sidebar">
+    <div class="flex items-center gap-3 px-5 pb-4 pt-5">
+      <div class="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-[#a366ff] to-[#7b2fff] shadow-lg shadow-[#9146ff]/25">
+        <AudioLines size={20} class="text-white" />
+      </div>
+      <div class="min-w-0">
+        <p class="truncate text-[15px] font-semibold tracking-tight text-zinc-100">Twitch TTS</p>
+        <p class="text-[11px] text-zinc-500">озвучка чата · v{app.status?.version || '0.1.0'}</p>
+      </div>
+    </div>
+
+    <nav class="flex-1 space-y-1 overflow-y-auto px-3 py-2">
+      {#each nav as item (item.id)}
+        <button
+          type="button"
+          class="nav-item"
+          class:active={app.page === item.id}
+          onclick={() => app.navigate(item.id)}
+        >
+          <item.icon size={17} />
+          <span class="flex-1">{item.label}</span>
+          {#if item.id === 'queue' && activeCount > 0}
+            <span class="rounded-full bg-[#9146ff]/25 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#d4bcff]">{activeCount}</span>
+          {/if}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="m-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3">
+      <div class="flex items-center gap-2">
+        <span
+          class="pulse-dot h-2 w-2 rounded-full {tone === 'green' ? 'bg-emerald-400' : tone === 'amber' ? 'bg-amber-400' : tone === 'red' ? 'bg-rose-400' : 'bg-zinc-500'}"
+        ></span>
+        <span class="text-[12.5px] font-medium text-zinc-200">{botStateLabel(botState)}</span>
+      </div>
+      <p class="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-500">{app.status?.bot_message || 'Запуск…'}</p>
+      {#if app.status?.channel}
+        <p class="mt-2 truncate text-[11px] text-zinc-400">#{app.status.channel}</p>
+      {/if}
+    </div>
+  </aside>
+
+  <div class="flex min-w-0 flex-1 flex-col">
+    <header class="flex h-16 shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#0b0b0f]/80 px-6 backdrop-blur">
+      <div class="min-w-0">
+        <h1 class="truncate text-[17px] font-semibold tracking-tight text-zinc-100">{titles[app.page].title}</h1>
+        <p class="truncate text-[11.5px] text-zinc-500">{titles[app.page].subtitle}</p>
+      </div>
+      <div class="ml-auto flex items-center gap-2">
+        <span class="chip {toneClasses[tone]} hidden sm:inline-flex">
+          <span
+            class="h-1.5 w-1.5 rounded-full {tone === 'green' ? 'bg-emerald-400' : tone === 'amber' ? 'bg-amber-400' : tone === 'red' ? 'bg-rose-400' : 'bg-zinc-500'}"
+            class:pulse-dot={botState === 'connected'}
+          ></span>
+          {botStateLabel(botState)}
+        </span>
+        <button type="button" class="btn btn-outline btn-sm" onclick={() => app.skip()} title="Пропустить текущую озвучку и очистить очередь">
+          <SkipForward size={15} />
+          <span class="hidden md:inline">Пропустить</span>
+        </button>
+        {#if running}
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            disabled={app.busyAction !== null}
+            onclick={() => app.stopBot()}
+          >
+            <Square size={13} />
+            <span class="hidden md:inline">Стоп</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={app.busyAction !== null}
+            onclick={() => app.startBot()}
+          >
+            <Play size={14} />
+            <span class="hidden md:inline">Старт</span>
+          </button>
+        {/if}
+      </div>
+    </header>
+
+    <main class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      {#if app.page === 'overview'}
+        <Overview />
+      {:else if app.page === 'voices'}
+        <Voices />
+      {:else if app.page === 'users'}
+        <UsersPage />
+      {:else if app.page === 'queue'}
+        <Queue />
+      {:else if app.page === 'logs'}
+        <div class="mx-auto h-full max-w-6xl">
+          <Logs />
+        </div>
+      {:else if app.page === 'settings'}
+        <SettingsPage />
+      {/if}
+    </main>
+  </div>
+</div>
+
+<div class="fixed bottom-5 right-5 z-50 flex w-[340px] max-w-[calc(100vw-2.5rem)] flex-col gap-2">
+  {#each app.toasts as toast (toast.id)}
+    <div class="toast-item card flex items-start gap-2.5 border px-3.5 py-3 text-[13px] shadow-2xl {toastClasses[toast.kind]}">
+      {#if toast.kind === 'success'}
+        <CheckCircle2 size={16} class="mt-0.5 shrink-0" />
+      {:else if toast.kind === 'error'}
+        <CircleAlert size={16} class="mt-0.5 shrink-0" />
+      {:else}
+        <Info size={16} class="mt-0.5 shrink-0" />
+      {/if}
+      <span class="min-w-0 flex-1 break-words text-zinc-100">{toast.message}</span>
+      <button type="button" class="btn btn-ghost btn-icon !p-1" onclick={() => app.dismissToast(toast.id)} aria-label="Закрыть">
+        <X size={13} />
+      </button>
+    </div>
+  {/each}
+</div>

@@ -1,0 +1,1053 @@
+"""Ядро приложения: связывает Twitch, правила, TTS-очередь, звук и панель."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import queue
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__, paths
+from .config import Config, ConfigStore, public_config_dict
+from .secrets import load_or_create_api_token
+from .events import EventBus
+from .logging_utils import RingLogHandler, make_logger
+from .models import TtsJob
+from .rules import evaluate_message
+from .tts.audio import list_output_devices, play_pcm, resolve_output_device
+from .tts.audio_fx import process_pcm
+from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
+from .tts.providers import CloudTtsStore
+from .tts.registry import VoiceRegistry
+from .twitch.auth import AuthError, OAuthFlow, TokenManager, TokenStore
+from .twitch.chat import parse_chat_event
+from .twitch.eventsub import EventSubClient
+from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
+from .users import UserStore
+from .voice_aliases import normalize_voice_alias
+
+ACTIVE_STATUSES = ("queued", "synthesizing", "ready", "playing")
+TERMINAL_STATUSES = ("done", "skipped", "error")
+MAX_HISTORY_JOBS = 120
+MAX_OVERLAY_AUDIO = 40
+OVERLAY_AUDIO_TTL = 900.0
+MAX_CHAT_QUEUE = 1000
+
+
+class TTSService:
+    def __init__(
+        self,
+        *,
+        config_path: Path | None = None,
+        db_path: Path | None = None,
+        models_dir: Path | None = None,
+        tokens_path: Path | None = None,
+        logs_dir: Path | None = None,
+        legacy_users_path: Path | None = None,
+        bus: EventBus | None = None,
+        data_dir: Path | None = None,
+        http_transport: Any = None,
+        cloud_store: CloudTtsStore | None = None,
+    ) -> None:
+        self.bus = bus or EventBus()
+        self.ring_log = RingLogHandler(maxlen=500, on_record=self._on_log_record)
+        self.log = make_logger(self.ring_log, logs_dir if logs_dir is not None else paths.LOGS_DIR)
+        self.store = ConfigStore(config_path or paths.CONFIG_FILE)
+        self.users = UserStore(db_path or paths.DB_FILE)
+        self.users.migrate_legacy(legacy_users_path or paths.LEGACY_USERS_FILE)
+        if data_dir is not None:
+            resolved_data_dir = Path(data_dir)
+        elif db_path is not None:
+            resolved_data_dir = Path(db_path).parent
+        else:
+            resolved_data_dir = paths.DATA_DIR
+        self.data_dir = resolved_data_dir
+        self.api_token = load_or_create_api_token(resolved_data_dir / "api_token")
+        self.cloud_store = cloud_store or CloudTtsStore(resolved_data_dir / "cloud_tts.json")
+        self.registry = VoiceRegistry(
+            models_dir or paths.MODELS_DIR,
+            data_dir=resolved_data_dir,
+            transport=http_transport,
+            provider_settings=self.cloud_store.get(),
+        )
+        self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._twitch_task: asyncio.Task | None = None
+        self._twitch_client: EventSubClient | None = None
+        self._oauth_flow: OAuthFlow | None = None
+        self.first_msg_resolver = FirstMsgResolver()
+        self._chat_queue: asyncio.Queue | None = None
+        self._chat_consumer_task: asyncio.Task | None = None
+        self._irc_task: asyncio.Task | None = None
+
+        self.bot_state = "stopped"
+        self.bot_message = "Бот остановлен"
+
+        self.gen_queue: queue.Queue = queue.Queue()
+        self.play_queue: queue.Queue = queue.Queue()
+        self._workers_stop = threading.Event()
+        self._workers_started = False
+        self._workers_lock = threading.Lock()
+
+        self._jobs_lock = threading.RLock()
+        self.jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._timing_marks: dict[str, dict[str, Any]] = {}
+        self._current_play_job: str | None = None
+        self.last_used: dict[str, float] = {}
+        self._recent_messages: OrderedDict[str, bool] = OrderedDict()
+
+        self.stats: dict[str, Any] = {
+            "accepted": 0,
+            "spoken": 0,
+            "skipped": 0,
+            "errors": 0,
+            "started_at": time.time(),
+        }
+
+        self._overlay_lock = threading.Lock()
+        self._overlay_audio: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
+
+        self._config_listeners: list[Callable[[Config, Config], None]] = []
+        # Назначается desktop.py: показать/поднять окно приложения (для трея и второго запуска).
+        self.on_show_window: Callable[[], bool] | None = None
+
+    # ------------------------------------------------------------------ logging/events
+
+    def _on_log_record(self, item: dict[str, Any]) -> None:
+        self.bus.publish("log", item)
+
+    def _publish(self, event_type: str, data: Any) -> None:
+        self.bus.publish(event_type, data)
+
+    def publish_status(self) -> None:
+        self._publish("status", self.get_status())
+
+    def publish_jobs(self) -> None:
+        self._publish("jobs", self.jobs_snapshot())
+
+    def publish_users(self) -> None:
+        self._publish("users", {"users": [u.to_dict() for u in self.users.list_users()]})
+
+    def publish_auth(self) -> None:
+        self._publish("auth", self.auth_status())
+
+    def add_config_listener(self, callback: Callable[[Config, Config], None]) -> None:
+        self._config_listeners.append(callback)
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def startup(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.bus.bind_loop(self._loop)
+        self._start_workers()
+        await self._auto_start()
+
+    async def shutdown(self) -> None:
+        await self._cancel_oauth()
+        await self._stop_twitch_task()
+        self._stop_workers()
+        try:
+            self.users.close()
+        except Exception:
+            pass
+
+    def _start_workers(self) -> None:
+        with self._workers_lock:
+            if self._workers_started:
+                return
+            self._workers_started = True
+            self._workers_stop.clear()
+            threading.Thread(target=self._generation_loop, name="tts-generation", daemon=True).start()
+            threading.Thread(target=self._playback_loop, name="tts-playback", daemon=True).start()
+
+    def _stop_workers(self) -> None:
+        with self._workers_lock:
+            if not self._workers_started:
+                return
+            self._workers_started = False
+        self._workers_stop.set()
+        with self._jobs_lock:
+            for job_id in list(self._cancel_events):
+                self._cancel_events[job_id].set()
+        self.gen_queue.put(None)
+        self.play_queue.put(None)
+
+    async def _auto_start(self) -> None:
+        cfg = self.store.get()
+        try:
+            delay = float(os.environ.get("TTS_STARTUP_DELAY", "0") or 0)
+        except ValueError:
+            delay = 0.0
+        if delay > 0:
+            self.log.info("[бот] автозапуск: подключаюсь к Twitch через %.0f с", delay)
+            await asyncio.sleep(delay)
+        if not cfg.auto_start:
+            self._set_bot_state("stopped", "Бот остановлен (автозапуск бота выключен)")
+            return
+        if not cfg.channel:
+            self._set_bot_state("stopped", "Укажите канал в настройках")
+            return
+        if not self.token_store.info()["authorized"]:
+            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+            return
+        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
+            self._set_bot_state("unauthorized", "Не заданы Client ID и Client Secret приложения Twitch")
+            return
+        try:
+            await self.start_bot()
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[бот] автозапуск не удался: %s", exc)
+
+    # ------------------------------------------------------------------ bot state / auth
+
+    def _set_bot_state(self, state: str, message: str) -> None:
+        self.bot_state = state
+        self.bot_message = message
+        self.publish_status()
+
+    def _bot_running(self) -> bool:
+        return bool(self._twitch_task and not self._twitch_task.done())
+
+    async def start_bot(self) -> None:
+        if self._bot_running():
+            return
+        cfg = self.store.get()
+        if not cfg.channel:
+            self._set_bot_state("stopped", "Укажите канал в настройках")
+            raise ValueError("Не указан канал Twitch")
+        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
+            self._set_bot_state("unauthorized", "Не заданы Client ID и Client Secret приложения Twitch")
+            raise ValueError("Не заданы Client ID и Client Secret приложения Twitch")
+        if not self.token_store.info()["authorized"]:
+            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+            raise ValueError("Нет авторизации Twitch")
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+            self.bus.bind_loop(self._loop)
+        self._start_workers()
+        self.log.info("[бот] запуск для канала #%s", cfg.channel)
+        self._set_bot_state("connecting", "Подключение к Twitch…")
+        self._chat_queue = asyncio.Queue(maxsize=MAX_CHAT_QUEUE)
+        self._chat_consumer_task = asyncio.create_task(
+            self._chat_consumer_loop(self._chat_queue), name="chat-consumer"
+        )
+        self._twitch_task = asyncio.create_task(self._run_twitch(cfg), name="twitch-eventsub")
+
+    async def _run_twitch(self, cfg: Config) -> None:
+        token_manager = TokenManager(
+            self.token_store, cfg.twitch_client_id, cfg.twitch_client_secret
+        )
+        client = EventSubClient(
+            token_manager,
+            cfg.twitch_client_id,
+            cfg.channel,
+            self._on_twitch_chat_event,
+            on_state=self._on_twitch_state,
+        )
+        self._twitch_client = client
+        irc_task = asyncio.create_task(
+            self._run_irc(token_manager, cfg.channel), name="twitch-irc"
+        )
+        self._irc_task = irc_task
+        try:
+            await client.run()
+        except asyncio.CancelledError:
+            self._set_bot_state("stopped", "Бот остановлен")
+            raise
+        except AuthError as exc:
+            self.log.warning("[twitch] %s", exc)
+            self._set_bot_state("unauthorized", str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.log.error("[twitch] клиент остановлен с ошибкой: %s", exc)
+            self._set_bot_state("error", str(exc))
+        finally:
+            self._irc_task = None
+            if not irc_task.done():
+                irc_task.cancel()
+            try:
+                await irc_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self.first_msg_resolver.set_connected(False)
+
+    async def _run_irc(self, token_manager: TokenManager, channel: str) -> None:
+        client = IrcFirstMsgClient(token_manager, channel, self.first_msg_resolver)
+        try:
+            await client.run()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self.first_msg_resolver.set_connected(False)
+
+    def _on_twitch_chat_event(self, event: dict[str, Any]) -> None:
+        queue_obj = self._chat_queue
+        if queue_obj is None:
+            self.handle_chat_event(event)
+            return
+        item = (time.time(), event)
+        try:
+            queue_obj.put_nowait(item)
+        except asyncio.QueueFull:
+            # Защита памяти: отбрасываем самое старое событие, а не копим бесконечно.
+            try:
+                queue_obj.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue_obj.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+            self.log.warning("[twitch] очередь событий переполнена — старейшее сообщение отброшено")
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[twitch] не удалось поставить сообщение в очередь: %s", exc)
+
+    async def _chat_consumer_loop(self, chat_queue: asyncio.Queue) -> None:
+        while True:
+            received_at, event = await chat_queue.get()
+            try:
+                first_msg = await self.first_msg_resolver.resolve_event(event, FIRST_MSG_TIMEOUT)
+                self.handle_chat_event(event, first_msg=first_msg, received_at=received_at)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log.exception("[twitch] ошибка обработки сообщения: %s", exc)
+
+    def _on_twitch_state(self, state: str, message: str) -> None:
+        self._set_bot_state(state, message)
+
+    async def _stop_twitch_task(self) -> None:
+        tasks = [
+            task
+            for task in (self._twitch_task, self._irc_task, self._chat_consumer_task)
+            if task is not None
+        ]
+        self._twitch_task = None
+        self._irc_task = None
+        self._chat_consumer_task = None
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.first_msg_resolver.set_connected(False)
+        self.first_msg_resolver.clear()
+        queue_obj, self._chat_queue = self._chat_queue, None
+        if queue_obj is not None:
+            while not queue_obj.empty():
+                try:
+                    queue_obj.get_nowait()
+                except Exception:
+                    break
+
+    async def stop_bot(self) -> None:
+        was_running = self._bot_running() or self.bot_state not in ("stopped",)
+        await self._stop_twitch_task()
+        self.skip(announce=False)
+        if was_running:
+            self.log.info("[бот] остановлен")
+        self._set_bot_state("stopped", "Бот остановлен")
+
+    def auth_status(self) -> dict[str, Any]:
+        cfg = self.store.get()
+        tokens = self.token_store.info()
+        flow = (
+            self._oauth_flow.status_dict()
+            if self._oauth_flow is not None
+            else {"state": "idle", "message": "", "url": "", "login": ""}
+        )
+        return {
+            "tokens": tokens,
+            "flow": flow,
+            "redirect_uri": f"http://localhost:{cfg.oauth_port}/callback",
+            "client_configured": bool(cfg.twitch_client_id and cfg.twitch_client_secret),
+        }
+
+    async def start_auth(self) -> str:
+        cfg = self.store.get()
+        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
+            raise ValueError("Заполните Client ID и Client Secret приложения Twitch в настройках.")
+        if self._oauth_flow is not None and self._oauth_flow.status.get("state") == "waiting":
+            url = self._oauth_flow.status.get("url")
+            if url:
+                return str(url)
+        await self._cancel_oauth()
+        flow = OAuthFlow(
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
+            port=cfg.oauth_port,
+            on_finished=self._on_oauth_finished,
+        )
+        self._oauth_flow = flow
+        url = await flow.start()
+        self.log.info("[oauth] ожидаем подтверждение в браузере (redirect %s)", flow.redirect_uri)
+        self.publish_auth()
+        return url
+
+    async def _cancel_oauth(self) -> None:
+        flow, self._oauth_flow = self._oauth_flow, None
+        if flow is not None:
+            try:
+                await flow.stop()
+            except Exception:
+                pass
+
+    async def _on_oauth_finished(self, status: dict[str, Any]) -> None:
+        state = status.get("state")
+        if state == "done":
+            self.log.info("[oauth] авторизация пройдена: %s", status.get("login") or "")
+        elif state == "failed":
+            self.log.warning("[oauth] авторизация не завершена: %s", status.get("message") or "")
+        self.publish_auth()
+        if state == "done":
+            cfg = self.store.get()
+            if self._bot_running():
+                await self.stop_bot()
+                try:
+                    await self.start_bot()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("[бот] не удалось перезапустить после авторизации: %s", exc)
+            elif cfg.channel and cfg.auto_start:
+                try:
+                    await self.start_bot()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("[бот] не удалось запустить после авторизации: %s", exc)
+
+    async def logout(self) -> None:
+        await self._cancel_oauth()
+        await self._stop_twitch_task()
+        self.token_store.clear()
+        self.log.info("[oauth] авторизация сброшена")
+        self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+        self.publish_auth()
+
+    # ------------------------------------------------------------------ config
+
+    async def apply_config(self, patch: dict[str, Any]) -> Config:
+        patch = dict(patch or {})
+        if "twitch_client_secret" in patch and not patch.get("twitch_client_secret"):
+            # Пустое поле из панели означает «не менять сохранённый секрет».
+            patch.pop("twitch_client_secret", None)
+        patch.pop("twitch_client_secret_set", None)
+        old = self.store.get()
+        new = self.store.update(patch)
+        self._publish("config", public_config_dict(new))
+        self.log.info("[настройки] сохранены")
+        for listener in list(self._config_listeners):
+            try:
+                listener(old, new)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[настройки] обработчик не сработал: %s", exc)
+        connection_changed = (
+            old.channel != new.channel
+            or old.twitch_client_id != new.twitch_client_id
+            or old.twitch_client_secret != new.twitch_client_secret
+            or old.oauth_port != new.oauth_port
+        )
+        if connection_changed and self._bot_running():
+            await self.stop_bot()
+            if new.channel:
+                try:
+                    await self.start_bot()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("[бот] не удалось перезапустить: %s", exc)
+        else:
+            self.publish_status()
+        return new
+
+    # ------------------------------------------------------------------ облачные TTS
+
+    def _apply_cloud_settings(self) -> None:
+        self.registry.configure_cloud(self.cloud_store.get())
+        self.publish_status()
+
+    def providers_snapshot(self) -> dict[str, Any]:
+        settings = self.cloud_store.get()
+        return {
+            "providers": [self.registry.provider_describe(pid) for pid in self.registry.provider_ids()],
+            "fallback": {
+                "to_local": bool(settings.fallback_to_local),
+                "voice": settings.fallback_voice,
+            },
+            "local_voices": self.registry.local_voices(),
+        }
+
+    def update_provider(self, provider_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        provider = self.registry.get_provider(provider_id)
+        clean_patch = {key: value for key, value in (patch or {}).items() if value is not None}
+        provider.validate_patch(clean_patch)
+        self.cloud_store.update_provider(provider_id, clean_patch)
+        self._apply_cloud_settings()
+        changed = ", ".join(sorted(clean_patch.keys())) or "без изменений"
+        self.log.info("[облако] %s: настройки сохранены (%s)", provider.display_name, changed)
+        return self.registry.provider_describe(provider_id)
+
+    def check_provider(self, provider_id: str) -> dict[str, Any]:
+        provider = self.registry.get_provider(provider_id)
+        health = provider.check_health(force=True)
+        self.log.info(
+            "[облако] %s: проверка — %s", provider.display_name, health.get("message") or health.get("ok")
+        )
+        return self.registry.provider_describe(provider_id)
+
+    def refresh_provider_voices(self, provider_id: str) -> dict[str, Any]:
+        provider = self.registry.get_provider(provider_id)
+        result = provider.refresh_voices()
+        self.registry.refresh_catalog()
+        self.log.info("[облако] %s: %s", provider.display_name, result.get("message") or "голоса обновлены")
+        self.publish_status()
+        data = self.registry.provider_describe(provider_id)
+        data["message"] = result.get("message") or ""
+        return data
+
+    def update_fallback(self, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.cloud_store.get()
+        to_local = current.fallback_to_local
+        if "to_local" in (patch or {}) and patch["to_local"] is not None:
+            to_local = bool(patch["to_local"])
+        voice = current.fallback_voice
+        if "voice" in (patch or {}) and patch["voice"] is not None:
+            voice = normalize_voice_alias(patch["voice"])
+            if voice and voice not in set(self.registry.local_available_aliases()):
+                raise ValueError(f"Локальный голос недоступен: {voice}")
+        self.cloud_store.update_fallback({"fallback_to_local": to_local, "fallback_voice": voice})
+        self._apply_cloud_settings()
+        self.log.info(
+            "[облако] резерв: %s%s",
+            "включён" if to_local else "выключен",
+            f" ({voice})" if voice else "",
+        )
+        settings = self.cloud_store.get()
+        return {"to_local": bool(settings.fallback_to_local), "voice": settings.fallback_voice}
+
+    def add_fish_voice(self, name: str, voice_id: str) -> dict[str, Any]:
+        provider = self.registry.get_provider("fish")
+        entry = provider.add_voice(name, voice_id)
+        self.registry.refresh_catalog()
+        self.log.info("[облако] Fish Audio: добавлен голос «%s» (%s)", entry["name"], entry["alias"])
+        self.publish_status()
+        return self.registry.provider_describe("fish")
+
+    def remove_fish_voice(self, alias: str) -> dict[str, Any]:
+        provider = self.registry.get_provider("fish")
+        entry = provider.remove_voice(alias)
+        self.registry.refresh_catalog()
+        self.log.info("[облако] Fish Audio: убран голос «%s»", entry["name"])
+        self.publish_status()
+        return self.registry.provider_describe("fish")
+
+    def update_fish_voice(self, alias: str, patch: dict[str, Any]) -> dict[str, Any]:
+        provider = self.registry.get_provider("fish")
+        entry = provider.update_voice(alias, patch)
+        self.registry.refresh_catalog()
+        self.log.info("[облако] Fish Audio: настройки голоса «%s» обновлены", entry["name"])
+        return self.registry.provider_describe("fish")
+
+    # ------------------------------------------------------------------ chat pipeline
+
+    def handle_chat_event(
+        self,
+        event: dict[str, Any],
+        *,
+        first_msg: bool = False,
+        received_at: float | None = None,
+    ) -> None:
+        cfg = self.store.get()
+        msg = parse_chat_event(event, cfg.channel)
+        if msg is None:
+            return
+        if msg.message_id:
+            if msg.message_id in self._recent_messages:
+                return
+            self._recent_messages[msg.message_id] = True
+            while len(self._recent_messages) > 2000:
+                self._recent_messages.popitem(last=False)
+
+        # Локальную таблицу chatters продолжаем вести для статистики, но
+        # is_first_msg теперь определяется только настоящим тегом first-msg из IRC.
+        self.users.mark_chatter_seen(msg.nick)
+        msg.is_first_msg = bool(first_msg)
+        user_entry = self.users.get_user(msg.nick)
+        decision = evaluate_message(
+            msg,
+            cfg,
+            user_entry,
+            self.registry.available_aliases(),
+            self.last_used,
+            time.time(),
+        )
+        for line in decision.log_lines:
+            self.log.info(line)
+        if not decision.accepted:
+            return
+
+        pending = self.gen_queue.qsize() + self.play_queue.qsize()
+        if pending >= cfg.max_queue:
+            self.stats["skipped"] += 1
+            self.log.info(
+                "[бот] %s: очередь переполнена (%d), сообщение пропущено", msg.nick, cfg.max_queue
+            )
+            self.publish_status()
+            return
+
+        now = float(received_at) if received_at is not None else time.time()
+        self.last_used[msg.nick.lower()] = now
+        job_id = msg.message_id or uuid.uuid4().hex[:12]
+        cancel_event = threading.Event()
+        job = TtsJob(
+            id=job_id,
+            message_id=msg.message_id,
+            nick=msg.nick,
+            display_name=msg.display_name,
+            level=decision.level,
+            voice=decision.voice,
+            text=decision.speak_text,
+            created_at=now,
+            cancel_event=cancel_event,
+        )
+        with self._jobs_lock:
+            entry = {
+                "id": job_id,
+                "message_id": msg.message_id,
+                "nick": msg.nick,
+                "display_name": msg.display_name,
+                "level": decision.level,
+                "voice": decision.voice,
+                "text": decision.tts_text,
+                "speak_text": decision.speak_text,
+                "status": "queued",
+                "error": None,
+                "engine": None,
+                "timings": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.jobs[job_id] = entry
+            self._cancel_events[job_id] = cancel_event
+            self._trim_jobs_locked()
+        self.stats["accepted"] += 1
+        self.gen_queue.put(job)
+        self.publish_jobs()
+        self.publish_status()
+
+    def _trim_jobs_locked(self) -> None:
+        while len(self.jobs) > MAX_HISTORY_JOBS:
+            removed = False
+            for job_id, entry in list(self.jobs.items()):
+                if entry["status"] in TERMINAL_STATUSES:
+                    self.jobs.pop(job_id, None)
+                    self._cancel_events.pop(job_id, None)
+                    self._timing_marks.pop(job_id, None)
+                    removed = True
+                    break
+            if not removed:
+                break
+
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            if entry is None:
+                return
+            entry.update(fields)
+            entry["updated_at"] = time.time()
+            if entry["status"] in TERMINAL_STATUSES:
+                self._cancel_events.pop(job_id, None)
+                self._timing_marks.pop(job_id, None)
+        self.publish_jobs()
+
+    def jobs_snapshot(self) -> list[dict[str, Any]]:
+        with self._jobs_lock:
+            return [dict(entry) for entry in self.jobs.values()]
+
+    # ------------------------------------------------------------------ workers
+
+    def _process_audio(self, pcm: bytes, *, bypass: bool = False) -> bytes:
+        """Обработка звука перед воспроизведением; выключена — байт-в-байт."""
+        if bypass or not pcm:
+            return pcm
+        cfg = self.store.get().audio_fx
+        if not cfg.enabled:
+            return pcm
+        try:
+            return process_pcm(pcm, enabled=True, preset=cfg.preset)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[звук] обработка «%s» не применена: %s", cfg.preset, exc)
+            return pcm
+
+    def _engine_label(self, engine: str | None) -> str:
+        if not engine:
+            return "—"
+        provider = self.registry.providers.get(engine)
+        if provider is not None:
+            model = provider.model
+            return f"{engine}/{model}" if model else engine
+        return str(engine)
+
+    def _announce_latency(
+        self, entry: dict[str, Any], engine: str, timings: dict[str, Any]
+    ) -> None:
+        label = self._engine_label(engine)
+        line = (
+            f"[задержка] {entry.get('nick') or '—'} → {label}: "
+            f"синтез {timings.get('synth_ms', 0)} мс · "
+            f"обработка {timings.get('fx_ms', 0)} мс · "
+            f"очередь {timings.get('queue_ms', 0)} мс · "
+            f"плеер {timings.get('play_wait_ms', 0)} мс · "
+            f"всего {timings.get('total_ms', 0)} мс"
+        )
+        warn_ms = self.store.get().latency.warn_ms
+        if timings.get("total_ms", 0) >= warn_ms:
+            self.log.warning("%s (порог %d мс)", line, warn_ms)
+        else:
+            self.log.info("%s", line)
+        self._publish(
+            "latency",
+            {
+                "job_id": entry.get("id"),
+                "nick": entry.get("nick") or "",
+                "voice": entry.get("voice") or "",
+                "engine": engine,
+                "engine_label": label,
+                "timings": dict(timings),
+            },
+        )
+
+    def _record_first_sound(self, job_id: str, elapsed_ms: float) -> None:
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            if entry is None:
+                return
+            timings = dict(entry.get("timings") or {})
+            if not timings or "first_sound_ms" in timings:
+                return
+            minimum = float(timings.get("total_ms", 0))
+            timings["first_sound_ms"] = max(0, int(round(max(elapsed_ms, minimum))))
+            entry["timings"] = timings
+            entry["updated_at"] = time.time()
+        self.publish_jobs()
+
+    def overlay_started(self, job_id: str) -> None:
+        """Overlay сообщил, что реально начал воспроизводить фразу."""
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            if entry is None or entry.get("status") != "playing":
+                return
+            created_at = float(entry.get("created_at") or time.time())
+        self._record_first_sound(job_id, (time.time() - created_at) * 1000.0)
+
+    def _fallback_voice_for(self, voice: str) -> str | None:
+        """Локальный голос для резерва, если отказал облачный синтез."""
+        settings = self.cloud_store.get()
+        if not settings.fallback_to_local:
+            return None
+        if not self.registry.is_cloud_alias(voice):
+            return None
+        preferred = settings.fallback_voice or self.store.get().default_voice
+        return self.registry.choose_fallback_voice(preferred)
+
+    def _generation_loop(self) -> None:
+        while not self._workers_stop.is_set():
+            try:
+                job = self.gen_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if job is None:
+                break
+            if job.cancel_event.is_set():
+                self._update_job(job.id, status="skipped")
+                continue
+            self._update_job(job.id, status="synthesizing")
+            gen_started = time.time()
+            synth_started = time.perf_counter()
+            fallback_fields: dict[str, Any] = {}
+            try:
+                pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
+            except Exception as exc:  # noqa: BLE001
+                fallback_voice = self._fallback_voice_for(job.voice)
+                if fallback_voice is None:
+                    self.stats["errors"] += 1
+                    self.log.error("[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc)
+                    self._update_job(job.id, status="error", error=str(exc))
+                    self.publish_status()
+                    continue
+                self.log.warning(
+                    "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
+                    job.nick,
+                    job.voice,
+                    exc,
+                    fallback_voice,
+                )
+                try:
+                    pcm = self.registry.synthesize_pcm(fallback_voice, job.text, job.cancel_event)
+                except Exception as exc2:  # noqa: BLE001
+                    self.stats["errors"] += 1
+                    self.log.error(
+                        "[озвучка] ошибка резервного синтеза (%s, %s): %s", job.nick, fallback_voice, exc2
+                    )
+                    self._update_job(job.id, status="error", error=str(exc2))
+                    self.publish_status()
+                    continue
+                fallback_fields = {
+                    "fallback_from": job.voice,
+                    "fallback_voice": fallback_voice,
+                    "fallback_error": str(exc)[:300],
+                }
+            synth_ms = (time.perf_counter() - synth_started) * 1000.0
+            if job.cancel_event.is_set() or not pcm:
+                self._update_job(job.id, status="skipped")
+                continue
+            fx_started = time.perf_counter()
+            pcm = self._process_audio(pcm)
+            fx_ms = (time.perf_counter() - fx_started) * 1000.0
+            actual_voice = fallback_fields.get("fallback_voice") or job.voice
+            actual_info = self.registry.resolve(actual_voice)
+            engine = actual_info.engine if actual_info is not None else ""
+            with self._jobs_lock:
+                self._timing_marks[job.id] = {
+                    "queue_ms": max(0.0, (gen_started - job.created_at) * 1000.0),
+                    "synth_ms": max(0.0, synth_ms),
+                    "fx_ms": max(0.0, fx_ms),
+                    "ready_at": time.time(),
+                    "engine": engine,
+                }
+            self._update_job(job.id, status="ready", **fallback_fields)
+            self.play_queue.put((job.id, pcm))
+
+    def _store_overlay_audio(self, job_id: str, wav: bytes) -> None:
+        now = time.time()
+        with self._overlay_lock:
+            self._overlay_audio[job_id] = (wav, now)
+            while len(self._overlay_audio) > MAX_OVERLAY_AUDIO:
+                self._overlay_audio.popitem(last=False)
+            for key in list(self._overlay_audio.keys()):
+                _, ts = self._overlay_audio[key]
+                if now - ts > OVERLAY_AUDIO_TTL:
+                    self._overlay_audio.pop(key, None)
+
+    def get_overlay_audio(self, job_id: str) -> bytes | None:
+        with self._overlay_lock:
+            item = self._overlay_audio.get(job_id)
+            return item[0] if item else None
+
+    def _job_public(self, job_id: str) -> dict[str, Any] | None:
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            return dict(entry) if entry else None
+
+    def _playback_loop(self) -> None:
+        while not self._workers_stop.is_set():
+            try:
+                item = self.play_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            job_id, pcm = item
+            with self._jobs_lock:
+                entry = self.jobs.get(job_id)
+                cancel = self._cancel_events.get(job_id)
+            if entry is None or cancel is None or cancel.is_set():
+                if entry is not None:
+                    self._update_job(job_id, status="skipped")
+                continue
+            cfg = self.store.get()
+            dispatch_at = time.time()
+            with self._jobs_lock:
+                marks = self._timing_marks.pop(job_id, None) or {}
+                job_entry = dict(self.jobs.get(job_id) or {})
+            engine = str(marks.get("engine") or "")
+            timings: dict[str, Any] = {}
+            if marks:
+                ready_at = float(marks.get("ready_at") or dispatch_at)
+                queue_ms = max(0, int(round(marks.get("queue_ms", 0.0))))
+                synth_ms = max(0, int(round(marks.get("synth_ms", 0.0))))
+                fx_ms = max(0, int(round(marks.get("fx_ms", 0.0))))
+                play_wait_ms = max(0, int(round((dispatch_at - ready_at) * 1000.0)))
+                # Сумма этапов, а не отдельный wall-clock: цифры в логе всегда сходятся.
+                timings = {
+                    "queue_ms": queue_ms,
+                    "synth_ms": synth_ms,
+                    "fx_ms": fx_ms,
+                    "play_wait_ms": play_wait_ms,
+                    "total_ms": queue_ms + synth_ms + fx_ms + play_wait_ms,
+                }
+            timing_fields: dict[str, Any] = (
+                {"engine": engine, "timings": timings} if timings else {}
+            )
+
+            if cfg.audio.output == "overlay":
+                wav = pcm16_to_wav(pcm, OUTPUT_RATE)
+                self._store_overlay_audio(job_id, wav)
+                self._update_job(job_id, status="playing", **timing_fields)
+                self._current_play_job = job_id
+                self._publish(
+                    "overlay_play",
+                    {"id": job_id, "url": f"/api/overlay/audio/{job_id}"},
+                )
+                if timings:
+                    self._announce_latency(job_entry, engine, timings)
+                self.publish_status()
+                continue
+
+            self._update_job(job_id, status="playing", **timing_fields)
+            self._current_play_job = job_id
+            if timings:
+                self._announce_latency(job_entry, engine, timings)
+            self.publish_status()
+            job_info = self._job_public(job_id) or job_entry
+
+            def on_started() -> None:
+                created_at = float(job_info.get("created_at") or time.time())
+                self._record_first_sound(job_id, (time.time() - created_at) * 1000.0)
+
+            try:
+                finished = play_pcm(
+                    pcm,
+                    OUTPUT_RATE,
+                    cancel,
+                    cfg.audio.device,
+                    on_error=lambda message: self.log.warning("[звук] %s", message),
+                    on_started=on_started,
+                )
+                if finished and not cancel.is_set():
+                    self.stats["spoken"] += 1
+                    self.log.info("[озвучка] ✓ %s: %s", job_info.get("nick", ""), job_info.get("text", ""))
+                    self._update_job(job_id, status="done")
+                else:
+                    self._update_job(job_id, status="skipped")
+            except Exception as exc:  # noqa: BLE001
+                self.stats["errors"] += 1
+                self.log.error("[звук] ошибка воспроизведения: %s", exc)
+                self._update_job(job_id, status="error", error=str(exc))
+            finally:
+                self._current_play_job = None
+                self.publish_status()
+
+    def skip(self, announce: bool = True) -> None:
+        with self._jobs_lock:
+            active_ids = [
+                job_id
+                for job_id, entry in self.jobs.items()
+                if entry["status"] in ACTIVE_STATUSES
+            ]
+            for job_id in active_ids:
+                event = self._cancel_events.get(job_id)
+                if event is not None:
+                    event.set()
+        drained: list[str] = []
+        for q in (self.gen_queue, self.play_queue):
+            while True:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    # вернуть sentinel не нужно: он означает остановку воркеров
+                    continue
+                drained.append(item.id if hasattr(item, "id") else item[0])
+        for job_id in set(active_ids) | set(drained):
+            with self._jobs_lock:
+                entry = self.jobs.get(job_id)
+                already_final = entry is not None and entry["status"] in TERMINAL_STATUSES
+            if not already_final:
+                self._update_job(job_id, status="skipped")
+        if active_ids or drained:
+            self.stats["skipped"] += len(set(active_ids) | set(drained))
+            if announce:
+                self.log.info("[бот] ⊘ пропуск: очередь очищена")
+        self._current_play_job = None
+        self._publish("overlay_skip", {})
+        self.publish_jobs()
+        self.publish_status()
+
+    def overlay_played(self, job_id: str) -> None:
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            if entry is None or entry["status"] != "playing":
+                return
+        self.stats["spoken"] += 1
+        self._update_job(job_id, status="done")
+        if self._current_play_job == job_id:
+            self._current_play_job = None
+        self.publish_status()
+
+    # ------------------------------------------------------------------ voice test
+
+    def synthesize_test(self, voice: str, text: str, *, bypass_processing: bool = False) -> bytes:
+        info = self.registry.resolve(voice)
+        if info is None:
+            raise ValueError(f"голос недоступен: {voice}")
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("Пустой текст")
+        if len(text) > 300:
+            text = text[:300]
+        synth_started = time.perf_counter()
+        pcm = self.registry.synthesize_pcm(info.alias, text)
+        synth_ms = (time.perf_counter() - synth_started) * 1000.0
+        fx_started = time.perf_counter()
+        pcm = self._process_audio(pcm, bypass=bypass_processing)
+        fx_ms = (time.perf_counter() - fx_started) * 1000.0
+        total_ms = synth_ms + fx_ms
+        label = self._engine_label(info.engine)
+        snippet = text if len(text) <= 60 else text[:58] + "…"
+        suffix = " · без обработки" if bypass_processing else ""
+        self.log.info(
+            "[тест] %s «%s» → %s: синтез %d мс · обработка %d мс · всего %d мс%s",
+            info.alias,
+            snippet,
+            label,
+            int(round(synth_ms)),
+            int(round(fx_ms)),
+            int(round(total_ms)),
+            suffix,
+        )
+        return pcm16_to_wav(pcm, OUTPUT_RATE)
+
+    # ------------------------------------------------------------------ snapshots
+
+    def get_status(self) -> dict[str, Any]:
+        cfg = self.store.get()
+        auth = self.auth_status()
+        with self._jobs_lock:
+            jobs = [dict(entry) for entry in self.jobs.values()]
+            active = [job for job in jobs if job["status"] in ACTIVE_STATUSES]
+            current = next((job for job in active if job["status"] == "playing"), None)
+        return {
+            "version": __version__,
+            "running": self._bot_running(),
+            "bot_state": self.bot_state,
+            "bot_message": self.bot_message,
+            "channel": cfg.channel,
+            "auth": {
+                "authorized": auth["tokens"]["authorized"],
+                "login": auth["tokens"]["login"],
+                "flow_state": auth["flow"]["state"],
+                "flow_message": auth["flow"]["message"],
+            },
+            "audio": {"output": cfg.audio.output, "device": cfg.audio.device},
+            "queue": {
+                "generation": self.gen_queue.qsize(),
+                "playback": self.play_queue.qsize(),
+            },
+            "active_jobs": active,
+            "current_job": current,
+            "stats": dict(self.stats),
+            "voices": len(self.registry.available_aliases()),
+            "default_voice": cfg.default_voice,
+            "hotkeys": cfg.hotkeys.model_dump(),
+        }
+
+    def audio_devices(self) -> list[dict[str, Any]]:
+        return list_output_devices()

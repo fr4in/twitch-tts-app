@@ -1,0 +1,267 @@
+"""Клиент Twitch EventSub WebSocket + минимальный Helix.
+
+Официальный push-канал Twitch (тот же механизм, что в Twitch AI Moderator):
+- OAuth user token (user:read:chat), автообновление;
+- подписка channel.chat.message на сессию;
+- keepalive-таймаут, session_reconnect, переподключение с backoff;
+- дедупликация уведомлений по metadata.message_id.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import OrderedDict
+from typing import Any, Callable
+
+import httpx
+
+from .auth import AuthError, TokenManager
+
+EVENTSUB_URL = "wss://eventsub.wss.twitch.tv/ws"
+HELIX_BASE = "https://api.twitch.tv/helix"
+MAX_DEDUP = 2000
+
+log = logging.getLogger("tts_app")
+
+
+class HelixError(RuntimeError):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class TwitchApi:
+    def __init__(self, client_id: str, timeout: float = 15.0):
+        self.client_id = client_id or ""
+        self.timeout = timeout
+
+    def _headers(self, access_token: str) -> dict[str, str]:
+        return {
+            "Client-Id": self.client_id,
+            "Authorization": f"Bearer {access_token}",
+        }
+
+    async def get_user_by_login(self, login: str, access_token: str) -> dict[str, Any] | None:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    f"{HELIX_BASE}/users",
+                    params={"login": login},
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(response.status_code, f"Helix users {response.status_code}: {response.text[:200]}")
+        data = response.json().get("data") or []
+        return data[0] if data else None
+
+    async def create_eventsub_subscription(
+        self,
+        access_token: str,
+        subscription_type: str,
+        version: str,
+        condition: dict[str, str],
+        session_id: str,
+    ) -> dict[str, Any]:
+        payload = {
+            "type": subscription_type,
+            "version": version,
+            "condition": condition,
+            "transport": {"method": "websocket", "session_id": session_id},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{HELIX_BASE}/eventsub/subscriptions",
+                    json=payload,
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(
+                response.status_code,
+                f"Helix eventsub {response.status_code}: {response.text[:300]}",
+            )
+        return response.json()
+
+
+class EventSubClient:
+    def __init__(
+        self,
+        token_manager: TokenManager,
+        client_id: str,
+        channel_login: str,
+        on_chat: Callable[[dict[str, Any]], None],
+        on_state: Callable[[str, str], None] | None = None,
+    ):
+        self.token_manager = token_manager
+        self.client_id = client_id or ""
+        self.channel_login = str(channel_login or "").strip().lstrip("#").lower()
+        self.on_chat = on_chat
+        self.on_state = on_state
+        self.api = TwitchApi(self.client_id)
+        self.state = "idle"
+        self.broadcaster_user_id = ""
+        self._seen: OrderedDict[str, bool] = OrderedDict()
+
+    def _set_state(self, state: str, message: str) -> None:
+        self.state = state
+        if self.state == "connected":
+            log.info("[twitch] %s", message)
+        elif state in ("connecting", "reconnecting"):
+            log.info("[twitch] %s", message)
+        elif state in ("unauthorized", "error"):
+            log.warning("[twitch] %s", message)
+        if self.on_state is not None:
+            try:
+                self.on_state(state, message)
+            except Exception:
+                pass
+
+    def _is_duplicate(self, event_id: str) -> bool:
+        if not event_id:
+            return False
+        if event_id in self._seen:
+            return True
+        self._seen[event_id] = True
+        while len(self._seen) > MAX_DEDUP:
+            self._seen.popitem(last=False)
+        return False
+
+    async def run(self) -> None:
+        backoff = 1.0
+        while True:
+            try:
+                tokens = await self.token_manager.ensure_valid()
+                await self._connect_loop(EVENTSUB_URL, tokens, is_reconnect=False)
+                backoff = 1.0
+            except asyncio.CancelledError:
+                raise
+            except AuthError as exc:
+                self._set_state("unauthorized", str(exc))
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._set_state("reconnecting", f"Соединение с Twitch потеряно: {exc}")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
+
+    async def _connect_loop(self, url: str, tokens: dict[str, Any], is_reconnect: bool) -> None:
+        from websockets.asyncio.client import connect
+
+        if not is_reconnect:
+            self._set_state("connecting", f"Подключение к чату #{self.channel_login}…")
+        async with connect(
+            url,
+            ping_interval=None,
+            close_timeout=3,
+            max_size=2**22,
+            open_timeout=15,
+        ) as ws:
+            keepalive_timeout = 10.0
+            welcomed = False
+            while True:
+                timeout = (keepalive_timeout + 3.0) if welcomed else 20.0
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    raise ConnectionError("Twitch не присылает keepalive") from exc
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                meta = message.get("metadata") or {}
+                message_type = meta.get("message_type")
+                payload = message.get("payload") or {}
+
+                if message_type == "session_welcome":
+                    session = payload.get("session") or {}
+                    session_id = session.get("id")
+                    try:
+                        keepalive_timeout = float(session.get("keepalive_timeout_seconds") or 10)
+                    except (TypeError, ValueError):
+                        keepalive_timeout = 10.0
+                    if not is_reconnect:
+                        await self._subscribe(str(session_id or ""), tokens)
+                    welcomed = True
+                    self._set_state("connected", f"Чат #{self.channel_login} подключён")
+                elif message_type == "session_keepalive":
+                    continue
+                elif message_type == "notification":
+                    subscription = payload.get("subscription") or {}
+                    if subscription.get("type") != "channel.chat.message":
+                        continue
+                    event_id = str(meta.get("message_id") or "")
+                    if self._is_duplicate(event_id):
+                        continue
+                    event = payload.get("event") or {}
+                    try:
+                        self.on_chat(event)
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("[twitch] ошибка обработки сообщения: %s", exc)
+                elif message_type == "session_reconnect":
+                    session = payload.get("session") or {}
+                    reconnect_url = session.get("reconnect_url")
+                    self._set_state("reconnecting", "Twitch переподключает сессию…")
+                    if reconnect_url:
+                        await self._connect_loop(str(reconnect_url), tokens, is_reconnect=True)
+                    return
+                elif message_type == "revocation":
+                    subscription = payload.get("subscription") or {}
+                    raise RuntimeError(
+                        f"подписка отозвана Twitch: {subscription.get('type')} ({subscription.get('status')})"
+                    )
+
+    async def _subscribe(self, session_id: str, tokens: dict[str, Any]) -> None:
+        if not session_id:
+            raise RuntimeError("EventSub не прислал session_id")
+        access_token = tokens["access_token"]
+        try:
+            channel = await self.api.get_user_by_login(self.channel_login, access_token)
+        except HelixError as exc:
+            if exc.status_code == 401:
+                tokens = await self.token_manager.force_refresh()
+                access_token = tokens["access_token"]
+                channel = await self.api.get_user_by_login(self.channel_login, access_token)
+            else:
+                raise
+        if not channel:
+            raise RuntimeError(f"канал Twitch не найден: {self.channel_login}")
+        self.broadcaster_user_id = str(channel["id"])
+        condition = {
+            "broadcaster_user_id": self.broadcaster_user_id,
+            "user_id": str(tokens.get("user_id") or ""),
+        }
+        try:
+            await self.api.create_eventsub_subscription(
+                access_token,
+                "channel.chat.message",
+                "1",
+                condition,
+                session_id,
+            )
+        except HelixError as exc:
+            if exc.status_code == 401:
+                tokens = await self.token_manager.force_refresh()
+                await self.api.create_eventsub_subscription(
+                    tokens["access_token"],
+                    "channel.chat.message",
+                    "1",
+                    condition,
+                    session_id,
+                )
+            elif exc.status_code == 409:
+                log.info("[twitch] подписка channel.chat.message уже существует для сессии")
+            else:
+                raise RuntimeError(f"не удалось подписаться на чат: {exc}") from exc
+        log.info(
+            "[twitch] подписка channel.chat.message создана (канал %s, id %s)",
+            self.channel_login,
+            self.broadcaster_user_id,
+        )

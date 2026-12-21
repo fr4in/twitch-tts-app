@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Twitch TTS Overlay</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  </style>
+</head>
+<body>
+<script>
+(() => {
+  "use strict";
+
+  // OBS Browser Source: страница получает команды по SSE и проигрывает WAV через Web Audio.
+  let ctx = null;
+  let current = null;       // { source, id }
+  let playing = false;
+  const queue = [];
+
+  function ensureContext() {
+    if (!ctx) {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return null;
+      ctx = new Ctor();
+    }
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    return ctx;
+  }
+
+  // OBS обычно разрешает автозапуск, но на всякий случай "будим" контекст.
+  ["click", "keydown", "touchstart"].forEach((name) => {
+    window.addEventListener(name, ensureContext, { passive: true });
+  });
+  ensureContext();
+
+  async function reportPlayed(id) {
+    if (!id) return;
+    try {
+      await fetch("/api/overlay/played", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: id }),
+      });
+    } catch (e) { /* панель может быть перезапущена — не страшно */ }
+  }
+
+  function reportStarted(id) {
+    if (!id) return;
+    fetch("/api/overlay/started", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: id }),
+    }).catch(() => {});
+  }
+
+  function stopCurrent(silent) {
+    if (current) {
+      const item = current;
+      current = null;
+      try {
+        item.source.onended = null;
+        item.source.stop();
+      } catch (e) {}
+      if (!silent) reportPlayed(item.id);
+    }
+    playing = false;
+  }
+
+  async function playNext() {
+    if (playing) return;
+    if (queue.length === 0) return;
+    const item = queue.shift();
+    const audioCtx = ensureContext();
+    if (!audioCtx) {
+      reportPlayed(item.id);
+      return;
+    }
+    playing = true;
+    try {
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => {});
+      }
+      const response = await fetch(item.url, { cache: "no-store" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const buffer = await response.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(buffer);
+      const source = audioCtx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(audioCtx.destination);
+      source.onended = () => {
+        if (current && current.source === source) {
+          const id = current.id;
+          current = null;
+          playing = false;
+          reportPlayed(id);
+        }
+        setTimeout(playNext, 40);
+      };
+      current = { source, id: item.id };
+      reportStarted(item.id);
+      source.start(0);
+    } catch (e) {
+      console.error("[overlay] ошибка воспроизведения:", e);
+      playing = false;
+      reportPlayed(item.id);
+      setTimeout(playNext, 120);
+    }
+  }
+
+  const events = new EventSource("/api/overlay/events");
+
+  events.addEventListener("overlay_play", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (!data || !data.url) return;
+      queue.push({ id: data.id || "", url: data.url });
+      ensureContext();
+      playNext();
+    } catch (e) {
+      console.error("[overlay] bad play event", e);
+    }
+  });
+
+  events.addEventListener("overlay_skip", () => {
+    queue.length = 0;
+    stopCurrent(true);
+  });
+
+  events.onerror = () => {
+    // EventSource переподключается сам; сообщение в консоль для диагностики в OBS.
+    console.warn("[overlay] нет соединения с Twitch TTS, переподключаюсь…");
+  };
+})();
+</script>
+</body>
+</html>

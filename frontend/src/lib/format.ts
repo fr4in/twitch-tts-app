@@ -1,0 +1,95 @@
+import type { Job, JobTimings } from './types'
+
+export const LEVEL_LABELS: Record<string, string> = {
+  all: 'Все',
+  subscriber: 'Подписчики',
+  vip: 'VIP',
+  mod: 'Модераторы',
+  broadcaster: 'Стример',
+  whitelist: 'Whitelist',
+}
+
+export const LEVEL_ORDER = ['all', 'subscriber', 'vip', 'mod', 'broadcaster', 'whitelist'] as const
+
+export const STATUS_LABELS: Record<string, string> = {
+  queued: 'В очереди',
+  synthesizing: 'Синтез',
+  ready: 'Готово',
+  playing: 'Играет',
+  done: 'Озвучено',
+  skipped: 'Пропущено',
+  error: 'Ошибка',
+}
+
+export const BOT_STATE_LABELS: Record<string, string> = {
+  connected: 'Подключено',
+  connecting: 'Подключение',
+  reconnecting: 'Переподключение',
+  unauthorized: 'Нет авторизации',
+  error: 'Ошибка',
+  stopped: 'Остановлен',
+}
+
+export function botStateLabel(state: string): string {
+  return BOT_STATE_LABELS[state] || state
+}
+
+export function botStateTone(state: string): 'green' | 'amber' | 'red' | 'gray' {
+  if (state === 'connected') return 'green'
+  if (state === 'connecting' || state === 'reconnecting') return 'amber'
+  if (state === 'unauthorized' || state === 'error') return 'red'
+  return 'gray'
+}
+
+export function jobTone(status: string): 'green' | 'amber' | 'red' | 'gray' | 'purple' {
+  if (status === 'done') return 'green'
+  if (status === 'playing') return 'purple'
+  if (status === 'queued' || status === 'synthesizing' || status === 'ready') return 'amber'
+  if (status === 'error') return 'red'
+  return 'gray'
+}
+
+export function formatTime(ts: number): string {
+  try {
+    return new Date(ts * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function formatAgo(job: Job): string {
+  return formatTime(job.created_at)
+}
+
+export function voiceLabel(voices: { alias: string; label: string }[], alias: string | null | undefined): string {
+  if (!alias) return 'По умолчанию'
+  return voices.find((voice) => voice.alias === alias)?.label || alias
+}
+
+export function formatMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—'
+  const value = Math.max(0, ms)
+  if (value < 1000) return `${Math.round(value)} мс`
+  return `${(value / 1000).toFixed(2).replace('.', ',')} с`
+}
+
+export function latencyTone(totalMs: number | null | undefined): 'green' | 'amber' | 'red' | 'gray' {
+  if (totalMs === null || totalMs === undefined) return 'gray'
+  if (totalMs < 1500) return 'green'
+  if (totalMs < 3000) return 'amber'
+  return 'red'
+}
+
+export function timingsBreakdown(timings: JobTimings | null | undefined): string {
+  if (!timings) return ''
+  const parts = [
+    `синтез ${formatMs(timings.synth_ms)}`,
+    `обработка ${formatMs(timings.fx_ms)}`,
+    `очередь ${formatMs(timings.queue_ms)}`,
+    `плеер ${formatMs(timings.play_wait_ms)}`,
+  ]
+  if (timings.first_sound_ms !== undefined && timings.first_sound_ms !== null) {
+    parts.push(`первый звук ${formatMs(timings.first_sound_ms)}`)
+  }
+  return parts.join(' · ')
+}

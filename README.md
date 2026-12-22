@@ -9,6 +9,7 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 ![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Frontend](https://img.shields.io/badge/Frontend-Svelte%205-FF3E00?style=flat-square&logo=svelte&logoColor=white)
+[![CI](https://github.com/fr4in/twitch-tts-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fr4in/twitch-tts-app/actions/workflows/ci.yml)
 
 </div>
 

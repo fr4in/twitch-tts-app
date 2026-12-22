@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import threading
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ... import paths
+from ...file_recovery import backup_broken_file
 from ...secrets import decrypt_secret, encrypt_secret, is_encrypted
+
+log = logging.getLogger("tts_app")
 
 PROVIDER_IDS = ("fish", "elevenlabs", "openai", "google", "azure", "edge", "yandex")
 
@@ -48,7 +52,10 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 def read_json_file(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+    except (OSError, ValueError) as exc:
+        log.warning("[файлы] не удалось прочитать %s: %s", path.name, exc.__class__.__name__)
         return copy.deepcopy(default)
 
 
@@ -132,12 +139,57 @@ class CloudTtsStore:
                 item["api_key"] = encrypt_secret(str(item["api_key"]))
         return payload
 
+    @staticmethod
+    def _repair_settings(raw: dict[str, Any]) -> CloudTtsSettings:
+        providers: dict[str, ProviderSettings] = {}
+        raw_providers = raw.get("providers") if isinstance(raw.get("providers"), dict) else {}
+        for provider_id in PROVIDER_IDS:
+            item = raw_providers.get(provider_id)
+            if isinstance(item, dict):
+                try:
+                    providers[provider_id] = ProviderSettings.model_validate(item)
+                    continue
+                except ValidationError as exc:
+                    log.warning(
+                        "[облачные TTS] настройки %s повреждены (%s) — сброшены только они",
+                        provider_id,
+                        exc.error_count(),
+                    )
+            elif item is not None:
+                log.warning("[облачные TTS] настройки %s имеют неверный формат — сброшены", provider_id)
+            providers[provider_id] = ProviderSettings()
+        fallback_to_local = raw.get("fallback_to_local")
+        if not isinstance(fallback_to_local, bool):
+            fallback_to_local = True
+        fallback_voice = raw.get("fallback_voice")
+        return CloudTtsSettings(
+            fallback_to_local=fallback_to_local,
+            fallback_voice=str(fallback_voice or "").strip().lower(),
+            providers=providers,
+        )
+
     def _load(self) -> CloudTtsSettings:
         if not self.path.exists():
             return CloudTtsSettings()
-        raw = read_json_file(self.path, {})
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            backup = backup_broken_file(self.path)
+            log.warning(
+                "[облачные TTS] файл %s не читается (%s)%s — настройки сброшены",
+                self.path.name,
+                exc.__class__.__name__,
+                f", копия: {backup.name}" if backup else "",
+            )
+            return CloudTtsSettings()
         if not isinstance(raw, dict):
-            raw = {}
+            backup = backup_broken_file(self.path)
+            log.warning(
+                "[облачные TTS] файл %s имеет неверный формат%s — настройки сброшены",
+                self.path.name,
+                f", копия: {backup.name}" if backup else "",
+            )
+            return CloudTtsSettings()
         needs_migration = False
         providers = raw.get("providers")
         if isinstance(providers, dict):
@@ -151,13 +203,31 @@ class CloudTtsStore:
                     item["api_key"] = decrypt_secret(value)
         try:
             clean = CloudTtsSettings.model_validate(raw)
-        except ValueError:
-            return CloudTtsSettings()
+        except ValidationError as exc:
+            repaired = self._repair_settings(raw)
+            backup = backup_broken_file(self.path)
+            log.warning(
+                "[облачные TTS] файл %s содержит некорректные поля (%s)%s — повреждённые значения сброшены",
+                self.path.name,
+                exc.error_count(),
+                f", копия: {backup.name}" if backup else "",
+            )
+            try:
+                atomic_write_json(self.path, self._encrypted_payload(repaired))
+            except OSError as write_exc:
+                log.warning(
+                    "[облачные TTS] не удалось сохранить исправленный %s: %s",
+                    self.path.name,
+                    write_exc,
+                )
+            return repaired
         if needs_migration:
             try:
                 atomic_write_json(self.path, self._encrypted_payload(clean))
-            except Exception:
-                pass
+            except OSError as exc:
+                log.warning(
+                    "[облачные TTS] не удалось перешифровать %s: %s", self.path.name, exc
+                )
         return clean
 
     def get(self) -> CloudTtsSettings:

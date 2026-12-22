@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -22,6 +24,7 @@ from tts_app.server import create_app
 from tts_app.service import TTSService
 from tts_app.events import EventBus
 from tts_app.tts.providers import CloudTtsStore, ProviderSettings
+from tts_app.tts.providers.base import CloudProvider
 from tts_app.twitch.auth import REQUIRED_SCOPES, TokenManager, TokenStore
 
 
@@ -284,6 +287,88 @@ def test_api_auth_start_does_not_open_unsafe_verification_uri(tmp_path: Path, mo
         time.sleep(0.01)
     assert opened == ["https://www.twitch.tv/activate"]
     svc.users.close()
+
+
+def test_cloud_store_repairs_broken_json_and_keeps_other_providers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "cloud_tts.json"
+    path.write_text("{not json", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        broken = CloudTtsStore(path)
+    assert broken.get().providers["fish"].api_key == ""
+    backups = list(tmp_path.glob("cloud_tts.json.broken-*"))
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "{not json"
+    assert "не читается" in caplog.text
+
+    caplog.clear()
+    path.write_text(
+        json.dumps(
+            {
+                "fallback_to_local": True,
+                "providers": {
+                    "fish": {"enabled": True, "api_key": "sk-fish-good-123"},
+                    "azure": {"enabled": True, "api_key": "sk-azure-good-456", "region": "bad region!"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        repaired = CloudTtsStore(path)
+    data = repaired.get()
+    assert data.providers["fish"].enabled is True
+    assert data.providers["fish"].api_key == "sk-fish-good-123"
+    assert data.providers["azure"].enabled is False
+    assert data.providers["azure"].api_key == ""
+    assert "повреждены" in caplog.text
+    assert len(list(tmp_path.glob("cloud_tts.json.broken-*"))) == 2
+    # После починки файл читается без новых предупреждений и ключ Fish сохранён.
+    reloaded = CloudTtsStore(path)
+    assert reloaded.get().providers["fish"].api_key == "sk-fish-good-123"
+
+
+def test_token_store_backs_up_broken_json(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    path = tmp_path / "tokens.json"
+    path.write_text("{broken", encoding="utf-8")
+    store = TokenStore(path)
+    with caplog.at_level(logging.WARNING):
+        assert store.load() == {}
+    backups = list(tmp_path.glob("tokens.json.broken-*"))
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "{broken"
+    assert "не удалось прочитать" in caplog.text
+
+
+class _DummyProvider(CloudProvider):
+    provider_id = "dummy"
+    display_name = "Dummy"
+
+    def _probe_health(self) -> dict:
+        return {"ok": True, "message": "ok"}
+
+
+def test_provider_request_streams_and_rejects_oversized_response(tmp_path: Path, monkeypatch) -> None:
+    import tts_app.tts.providers.base as base_module
+
+    monkeypatch.setattr(base_module, "MAX_AUDIO_BYTES", 32)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ok":
+            return httpx.Response(200, content=b"x" * 16)
+        if request.url.path == "/declared":
+            return httpx.Response(200, headers={"content-length": "64"}, content=b"x" * 64)
+        # Заголовок меньше лимита, но фактическое тело больше — ловим по счётчику.
+        return httpx.Response(200, headers={"content-length": "8"}, content=b"x" * 64)
+
+    provider = _DummyProvider(tmp_path, transport=httpx.MockTransport(handler))
+    ok = provider._request("GET", "https://example.test/ok", headers={})
+    assert ok.error is None and ok.content == b"x" * 16
+
+    declared = provider._request("GET", "https://example.test/declared", headers={})
+    assert declared.error and "большой" in declared.error
+
+    streamed = provider._request("GET", "https://example.test/streamed", headers={})
+    assert streamed.error and "большой" in streamed.error
 
 
 def test_token_manager_serializes_refresh_and_caches_validation(tmp_path: Path) -> None:

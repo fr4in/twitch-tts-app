@@ -14,10 +14,15 @@
 
   // OBS Browser Source: получает команды по SSE и проигрывает WAV обычным <audio>.
   // Штатный медиа-путь CEF/браузера не гоняет WAV через WebAudio-ресемплинг.
+  const AUDIO_URL_PREFIX = "/api/overlay/audio/";
   let current = null;       // { player, id, reportedStarted }
   let playing = false;
   const queue = [];
   let gestureArmed = false;
+
+  function isAllowedAudioUrl(url) {
+    return typeof url === "string" && url.startsWith(AUDIO_URL_PREFIX);
+  }
 
   async function reportPlayed(id) {
     if (!id) return;
@@ -83,6 +88,11 @@
     if (playing) return;
     if (queue.length === 0) return;
     const item = queue.shift();
+    if (!item || !isAllowedAudioUrl(item.url)) {
+      console.warn("[overlay] отклонён недопустимый URL аудио");
+      if (queue.length > 0) setTimeout(playNext, 0);
+      return;
+    }
     const player = new Audio();
     player.preload = "auto";
     player.src = item.url;
@@ -134,7 +144,7 @@
   events.addEventListener("overlay_play", (event) => {
     try {
       const data = JSON.parse(event.data);
-      if (!data || !data.url) return;
+      if (!data || !isAllowedAudioUrl(data.url)) return;
       queue.push({ id: data.id || "", url: data.url });
       playNext();
     } catch (e) {

@@ -232,7 +232,7 @@ class CloudProvider:
     ) -> HttpResult:
         try:
             with self._client(timeout) as client:
-                response = client.request(
+                with client.stream(
                     method,
                     url,
                     headers=headers,
@@ -240,12 +240,38 @@ class CloudProvider:
                     json=json_body,
                     data=data,
                     content=content,
-                )
-                return HttpResult(
-                    status=response.status_code,
-                    content=response.content,
-                    headers={key.lower(): value for key, value in response.headers.items()},
-                )
+                ) as response:
+                    headers_map = {
+                        key.lower(): value for key, value in response.headers.items()
+                    }
+                    raw_length = headers_map.get("content-length")
+                    if raw_length:
+                        try:
+                            declared = int(raw_length)
+                        except ValueError:
+                            declared = 0
+                        if declared > MAX_AUDIO_BYTES:
+                            return HttpResult(
+                                status=response.status_code,
+                                headers=headers_map,
+                                error=f"{self.display_name}: ответ слишком большой",
+                            )
+                    body = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        body.extend(chunk)
+                        if len(body) > MAX_AUDIO_BYTES:
+                            return HttpResult(
+                                status=response.status_code,
+                                headers=headers_map,
+                                error=f"{self.display_name}: ответ слишком большой",
+                            )
+                    return HttpResult(
+                        status=response.status_code,
+                        content=bytes(body),
+                        headers=headers_map,
+                    )
         except httpx.TimeoutException:
             return HttpResult(error=f"{self.display_name} не ответил вовремя")
         except httpx.HTTPError as exc:
@@ -340,6 +366,12 @@ class CloudProvider:
     def describe(self) -> dict[str, Any]:
         problem = self.config_problem()
         entries = self.catalog_entries()
+        with self._lock:
+            health = dict(self._health) if self._health else None
+            checked_at = self._health_at or None
+            stats = dict(self.stats)
+            latency = dict(self.latency_stats)
+            failures = [dict(item) for item in self.failures[:5]]
         return {
             "id": self.provider_id,
             "name": self.display_name,
@@ -368,11 +400,11 @@ class CloudProvider:
                 }
                 for alias, voice in entries
             ],
-            "health": dict(self._health) if self._health else None,
-            "checked_at": self._health_at or None,
-            "stats": dict(self.stats),
-            "latency": dict(self.latency_stats),
-            "failures": [dict(item) for item in self.failures[:5]],
+            "health": health,
+            "checked_at": checked_at,
+            "stats": stats,
+            "latency": latency,
+            "failures": failures,
         }
 
     # ------------------------------------------------------------------ синтез

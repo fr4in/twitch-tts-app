@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..file_recovery import backup_broken_file
 from ..secrets import decrypt_secret, encrypt_secret, is_encrypted, mask_secrets
 
 DEVICE_URL = "https://id.twitch.tv/oauth2/device"
@@ -146,26 +147,40 @@ class TokenStore:
         self.path = Path(path)
 
     def load(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {}
         try:
-            if self.path.exists():
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    needs_migration = False
-                    for field in self.SECRET_FIELDS:
-                        raw = data.get(field)
-                        if isinstance(raw, str) and raw:
-                            if not is_encrypted(raw):
-                                needs_migration = True
-                            data[field] = decrypt_secret(raw)
-                    if needs_migration:
-                        try:
-                            self.save(data)
-                        except Exception:
-                            pass
-                    return data
-        except Exception:
-            pass
-        return {}
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            backup = backup_broken_file(self.path)
+            log.warning(
+                "[twitch] не удалось прочитать %s (%s)%s — авторизация считается отсутствующей",
+                self.path.name,
+                exc.__class__.__name__,
+                f", копия: {backup.name}" if backup else "",
+            )
+            return {}
+        if not isinstance(data, dict):
+            backup = backup_broken_file(self.path)
+            log.warning(
+                "[twitch] файл %s имеет неверный формат%s — авторизация считается отсутствующей",
+                self.path.name,
+                f", копия: {backup.name}" if backup else "",
+            )
+            return {}
+        needs_migration = False
+        for field in self.SECRET_FIELDS:
+            raw = data.get(field)
+            if isinstance(raw, str) and raw:
+                if not is_encrypted(raw):
+                    needs_migration = True
+                data[field] = decrypt_secret(raw)
+        if needs_migration:
+            try:
+                self.save(data)
+            except Exception as exc:
+                log.warning("[twitch] не удалось перешифровать токены: %s", exc.__class__.__name__)
+        return data
 
     def save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

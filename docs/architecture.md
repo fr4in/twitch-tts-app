@@ -10,10 +10,11 @@
 flowchart LR
     Twitch["Twitch: чат и OAuth"] -->|"EventSub WebSocket"| EventSub["EventSubClient"]
     Twitch -->|"IRC (теги first-msg)"| IRC["IrcFirstMsgClient"]
-    EventSub --> Consumer["TTSService: chat consumer"]
+    EventSub --> Runner["TwitchRunner: chat queue + состояния"]
     IRC --> Resolver["FirstMsgResolver"]
-    Resolver --> Consumer
-    Consumer --> Rules["rules.py: evaluate_message"]
+    Resolver --> Runner
+    Runner -->|"handle_chat_event"| Pipeline["TtsPipeline: chat admission"]
+    Pipeline --> Rules["rules.py: evaluate_message"]
     Rules --> GenQueue["gen_queue"]
     GenQueue --> GenWorker["generation worker: VoiceRegistry"]
     Registry["VoiceRegistry"] --> Local["Supertonic 3 / Piper (ONNX)"]
@@ -26,10 +27,10 @@ flowchart LR
     Overlay -->|"started / played"| API["server.py (FastAPI)"]
     PlayWorker --> API
     Frontend["frontend (Svelte 5)"] -->|"REST + SSE"| API
-    API --> Service["TTSService"]
-    Service --> Consumer
-    Service --> GenWorker
-    Service --> PlayWorker
+    API --> Service["TTSService (фасад)"]
+    Service --> Runner
+    Service --> Pipeline
+    Service --> Providers["ProviderFacade: облачные TTS"]
     Updater["updater.py"] -->|"update.json + zip"| Releases["GitHub Releases"]
 ```
 
@@ -39,7 +40,10 @@ flowchart LR
 | :--- | :--- |
 | `main.py`, `tts_app/desktop.py` | Точка входа, окно WebView2, трей, single-instance, автозапуск, хоткеи, горячий перезапуск |
 | `tts_app/server.py` | FastAPI на `127.0.0.1`: REST, SSE, overlay, статика панели, проверка `X-TTS-Token`/cookie, лимиты тела запроса |
-| `tts_app/service.py` | Координатор: настройки, очередь чата, генерация/воспроизведение, состояния бота, провайдеры, обновления |
+| `tts_app/service.py` | Фасад: публичный API, настройки, пользователи, обновления, сборка зависимостей и compatibility-свойства |
+| `tts_app/providers_facade.py` | `ProviderFacade`: настройки облачных TTS, проверка, каталоги голосов, Fish-голоса, fallback |
+| `tts_app/pipeline.py` | `PipelineState` (jobs, RLock, overlay-аудио) и `TtsPipeline`: очереди, chat admission, fast-chat, воркеры синтеза и воспроизведения, fallback, тест голоса |
+| `tts_app/twitch_runner.py` | `TwitchRunner`: EventSub/IRC, ограниченная очередь чата, first-msg, состояния бота, Device Code Flow, keepalive, автозапуск, аварийная остановка |
 | `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob` |
 | `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `first-seen` |
 | `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
@@ -57,8 +61,10 @@ flowchart LR
 
 - **Asyncio-loop:** FastAPI/uvicorn, SSE-подписки, EventSub, IRC, OAuth, фоновое продление токена, обновления.
 - **Потоки:** генерация (`tts-generation`) и воспроизведение (`tts-playback`), пул `asyncio.to_thread` для блокирующих вызовов API.
+- **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры и overlay-аудио; `TTSService` связывает их и публикует события.
 - **Общие данные:** задания (`jobs`), статистика и очередь аудио защищены `threading.RLock`; состояние очередей передаётся между loop и потоками через `queue.Queue` и `EventBus` (SSE).
-- **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TTSService._recompute_bot_state`.
+- **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TwitchRunner._recompute_bot_state`.
+- **Остановка и аварийный режим:** `TTSService.shutdown()` останавливает бота, затем воркеры и только потом закрывает SQLite. `TtsPipeline` при частых ошибках синтеза вызывает узкий callback через `TTSService._request_emergency_stop` → `TwitchRunner.request_emergency_stop`, который планирует `_emergency_stop` в event loop без удержания `_jobs_lock`.
 
 ## Хранение данных (portable)
 

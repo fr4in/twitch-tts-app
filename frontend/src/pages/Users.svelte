@@ -392,8 +392,10 @@
       <div class="flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <p class="text-[13px] font-medium text-zinc-200">Озвучивать ник</p>
-            <p class="text-[11.5px] text-zinc-500">Добавлять «ник пишет:» перед текстом</p>
+            <p class="text-[13px] font-medium text-zinc-200">Префикс «ник пишет:»</p>
+            <p class="text-[11.5px] text-zinc-500">
+              Добавлять «ник пишет:» перед текстом этому пользователю — даже если его роль не выбрана в настройках
+            </p>
           </div>
           <Toggle checked={form.speak_nick} onchange={(value) => (form.speak_nick = value)} />
         </div>

@@ -32,7 +32,14 @@
     "broadcaster": 500,
     "whitelist": 200
   },
-  "speak_nick_prefix": true,
+  "nick_prefix": {
+    "everyone": false,
+    "subscriber": false,
+    "vip": false,
+    "mod": false,
+    "broadcaster": false,
+    "whitelist": false
+  },
   "audio": {
     "output": "device",
     "device": null

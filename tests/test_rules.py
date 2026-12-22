@@ -249,7 +249,7 @@ def test_cooldown_and_max_chars() -> None:
     assert d_ok.accepted
 
 
-def test_speak_nick_prefix() -> None:
+def test_speak_nick_prefix_individual_user() -> None:
     cfg = Config()
     d = evaluate_message(
         make_msg(text="!tts привет"),
@@ -260,20 +260,102 @@ def test_speak_nick_prefix() -> None:
         100.0,
     )
     assert d.accepted and d.speak_text == "viewer пишет: привет"
-    cfg_off = Config.model_validate({"speak_nick_prefix": False})
-    d2 = evaluate_message(
+    d_off = evaluate_message(
         make_msg(text="!tts привет"),
-        cfg_off,
+        cfg,
+        UserEntry("viewer", speak_nick=False),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert d_off.speak_text == "привет"
+
+    # Старое глобальное поле больше не управляет префиксом.
+    legacy_cfg = Config.model_validate({"speak_nick_prefix": False})
+    d_legacy = evaluate_message(
+        make_msg(text="!tts привет"),
+        legacy_cfg,
         UserEntry("viewer", speak_nick=True),
         VOICES,
         {},
         100.0,
     )
-    assert d2.speak_text == "привет"
+    assert d_legacy.speak_text == "viewer пишет: привет"
+
+
+def test_speak_nick_prefix_roles_whitelist_and_everyone() -> None:
+    cfg = Config.model_validate(
+        {
+            "allow_roles": {"all": True, "subscriber": True, "vip": True, "mod": True},
+            "nick_prefix": {
+                "subscriber": True,
+                "vip": True,
+                "broadcaster": True,
+                "whitelist": True,
+            },
+        }
+    )
+    plain = evaluate_message(make_msg(text="!tts привет"), cfg, None, VOICES, {}, 100.0)
+    assert plain.accepted and plain.speak_text == "привет"
+
+    subscriber = evaluate_message(
+        make_msg(text="!tts привет", is_subscriber=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert subscriber.accepted and subscriber.speak_text == "viewer пишет: привет"
+
+    vip = evaluate_message(
+        make_msg(text="!tts привет", is_vip=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert vip.accepted and vip.speak_text == "viewer пишет: привет"
+
+    broadcaster = evaluate_message(
+        make_msg(text="!tts привет", is_broadcaster=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert broadcaster.accepted and broadcaster.speak_text == "viewer пишет: привет"
+
+    # Модераторы не включены, поэтому без бейджа подписчика префикса нет.
+    moderator = evaluate_message(
+        make_msg(text="!tts привет", is_mod=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert moderator.accepted and moderator.speak_text == "привет"
+
+    # Любая включённая категория по бейджам даёт префикс.
+    moderator_sub = evaluate_message(
+        make_msg(text="!tts привет", is_mod=True, is_subscriber=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert moderator_sub.accepted and moderator_sub.speak_text == "viewer пишет: привет"
+
+    whitelist = evaluate_message(
+        make_msg(text="!tts привет"),
+        cfg,
+        UserEntry("viewer", speak_nick=False),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert whitelist.speak_text == "viewer пишет: привет"
+
+    cfg_all = Config.model_validate(
+        {
+            "allow_roles": {"all": True},
+            "nick_prefix": {"everyone": True, "subscriber": False},
+        }
+    )
+    everyone = evaluate_message(make_msg(text="!tts привет"), cfg_all, None, VOICES, {}, 100.0)
+    assert everyone.accepted and everyone.speak_text == "viewer пишет: привет"
+    everyone_user = evaluate_message(
+        make_msg(text="!tts привет"),
+        cfg_all,
+        UserEntry("viewer", speak_nick=False),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert everyone_user.speak_text == "viewer пишет: привет"
 
 
 def test_max_chars_limits_message_text_not_nick_prefix() -> None:
-    cfg = Config.model_validate({"max_chars": {"whitelist": 5}, "speak_nick_prefix": True})
+    cfg = Config.model_validate({"max_chars": {"whitelist": 5}})
     d = evaluate_message(
         make_msg(text="!tts привет мир"),
         cfg,

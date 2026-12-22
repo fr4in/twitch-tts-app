@@ -7,6 +7,15 @@ export interface AllowRoles {
   mod: boolean
 }
 
+export interface NickPrefixConfig {
+  everyone: boolean
+  subscriber: boolean
+  vip: boolean
+  mod: boolean
+  broadcaster: boolean
+  whitelist: boolean
+}
+
 export interface Config {
   version: number
   channel: string
@@ -23,7 +32,7 @@ export interface Config {
   allow_roles: AllowRoles
   cooldown: Record<Level, number>
   max_chars: Record<Level, number>
-  speak_nick_prefix: boolean
+  nick_prefix: NickPrefixConfig
   audio: { output: 'device' | 'overlay'; device: string | null }
   audio_fx: { enabled: boolean; preset: 'level' | 'clean' | 'broadcast' }
   latency: { warn_enabled: boolean; warn_ms: number; show_after_each: boolean }

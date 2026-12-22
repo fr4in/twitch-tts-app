@@ -85,6 +85,16 @@ class FastChatConfig(BaseModel):
     max_queue: int = Field(default=5, ge=1, le=500)
 
 
+class NickPrefixConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    everyone: bool = False
+    subscriber: bool = False
+    vip: bool = False
+    mod: bool = False
+    broadcaster: bool = False
+    whitelist: bool = False
+
+
 def _normalize_level_map(
     values: dict[str, Any], defaults: dict[str, int], *, minimum: int = 0
 ) -> dict[str, int]:
@@ -118,7 +128,7 @@ class Config(BaseModel):
     allow_roles: AllowRoles = Field(default_factory=AllowRoles)
     cooldown: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_COOLDOWN))
     max_chars: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_MAX_CHARS))
-    speak_nick_prefix: bool = True
+    nick_prefix: NickPrefixConfig = Field(default_factory=NickPrefixConfig)
 
     audio: AudioConfig = Field(default_factory=AudioConfig)
     audio_fx: AudioFxConfig = Field(default_factory=AudioFxConfig)
@@ -245,9 +255,6 @@ def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
         for role in ("all", "subscriber", "vip", "mod"):
             if role in data["allow_roles"]:
                 out["allow_roles"][role] = bool(data["allow_roles"][role])
-
-    if "speak_nick_prefix" in data:
-        out["speak_nick_prefix"] = bool(data.get("speak_nick_prefix"))
 
     if isinstance(data.get("hotkeys"), dict):
         for key in ("enabled", "start", "stop", "skip"):

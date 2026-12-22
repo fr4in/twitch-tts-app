@@ -27,6 +27,13 @@
   import type { Config, Level } from '../lib/types'
 
   const RANDOM_VOICE = '__random_voice__'
+  const NICK_PREFIX_ROLES = [
+    { key: 'subscriber', label: 'Подписчики' },
+    { key: 'vip', label: 'VIP' },
+    { key: 'mod', label: 'Модераторы' },
+    { key: 'broadcaster', label: 'Стример' },
+    { key: 'whitelist', label: 'Whitelist' },
+  ] as const
 
   const FALLBACK: Config = {
     version: 2,
@@ -43,7 +50,14 @@
     allow_roles: { all: false, subscriber: false, vip: false, mod: false },
     cooldown: { all: 15, subscriber: 10, vip: 8, mod: 0, broadcaster: 0, whitelist: 5 },
     max_chars: { all: 80, subscriber: 150, vip: 150, mod: 300, broadcaster: 500, whitelist: 200 },
-    speak_nick_prefix: true,
+    nick_prefix: {
+      everyone: false,
+      subscriber: false,
+      vip: false,
+      mod: false,
+      broadcaster: false,
+      whitelist: false,
+    },
     audio: { output: 'device', device: null },
     audio_fx: { enabled: false, preset: 'level' },
     latency: { warn_enabled: true, warn_ms: 3000, show_after_each: false },
@@ -394,12 +408,37 @@
         Лимит применяется к тексту сообщения; префикс «ник пишет:» добавляется сверх лимита.
       </p>
       <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
-        <div class="flex items-center justify-between gap-4">
-          <div>
-            <p class="text-[13px] font-medium text-zinc-200">Префикс ника</p>
-            <p class="text-[11.5px] text-zinc-500">Разрешить «ник пишет:» для пользователей с включённым флагом</p>
+        <div>
+          <p class="text-[13px] font-medium text-zinc-200">Префикс «ник пишет:»</p>
+          <p class="mt-1 text-[11.5px] text-zinc-500">
+            Добавлять ник перед текстом сообщения. Личное разрешение включается в карточке пользователя в разделе «Пользователи».
+          </p>
+          <div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <label class="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+              <span class="text-[13px] text-zinc-200">Всем</span>
+              <Toggle
+                checked={draft.nick_prefix.everyone}
+                onchange={(value) => (draft.nick_prefix.everyone = value)}
+              />
+            </label>
+            {#each NICK_PREFIX_ROLES as item}
+              <label
+                class="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 {draft.nick_prefix.everyone ? 'opacity-50' : 'cursor-pointer'}"
+              >
+                <span class="text-[13px] text-zinc-200">{item.label}</span>
+                <Toggle
+                  checked={draft.nick_prefix[item.key]}
+                  onchange={(value) => (draft.nick_prefix[item.key] = value)}
+                  disabled={draft.nick_prefix.everyone}
+                />
+              </label>
+            {/each}
           </div>
-          <Toggle checked={draft.speak_nick_prefix} onchange={(value) => (draft.speak_nick_prefix = value)} />
+          {#if draft.nick_prefix.everyone}
+            <p class="mt-1.5 text-[11px] text-zinc-500">
+              Включено для всех — отдельные категории уже не важны.
+            </p>
+          {/if}
         </div>
         <div class="divider"></div>
         <div class="flex items-center justify-between gap-4">

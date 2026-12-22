@@ -49,6 +49,25 @@ def can_use_command(msg: ChatMessage, cfg: Config, user_entry: UserEntry | None)
     return bool(getattr(cfg.allow_roles, role, False))
 
 
+def should_add_nick_prefix(
+    msg: ChatMessage, cfg: Config, user_entry: UserEntry | None
+) -> bool:
+    rules = cfg.nick_prefix
+    if rules.everyone:
+        return True
+    if user_entry is not None and (user_entry.speak_nick or rules.whitelist):
+        return True
+    if rules.broadcaster and msg.is_broadcaster:
+        return True
+    if rules.mod and msg.is_mod:
+        return True
+    if rules.vip and msg.is_vip:
+        return True
+    if rules.subscriber and msg.is_subscriber:
+        return True
+    return False
+
+
 def evaluate_message(
     msg: ChatMessage,
     cfg: Config,
@@ -172,7 +191,7 @@ def evaluate_message(
         log_lines.append(f"[бот] {nick}: текст обрезан до {max_chars} символов")
 
     speak_text = tts_text
-    if cfg.speak_nick_prefix and user_entry and user_entry.speak_nick:
+    if should_add_nick_prefix(msg, cfg, user_entry):
         speak_text = f"{nick} пишет: {tts_text}"
 
     log_lines.append(f"[бот] {nick} [{level}]: {voice_alias} — {tts_text}")

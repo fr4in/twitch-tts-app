@@ -60,6 +60,15 @@ def test_migrate_legacy_config_maps_old_fields() -> None:
     assert out["hotkeys"]["start"] == "kp_5"
     assert out["cooldown"]["all"] == 15
     assert "compute_mode" not in out
+    assert "speak_nick_prefix" not in out
+    assert out["nick_prefix"] == {
+        "everyone": False,
+        "subscriber": False,
+        "vip": False,
+        "mod": False,
+        "broadcaster": False,
+        "whitelist": False,
+    }
 
 
 def test_migrate_legacy_overlay_and_vb_cable() -> None:
@@ -239,6 +248,31 @@ def test_random_voice_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
     )
     assert migrated["default_voice_random"] is True
     assert migrated["special_rules"]["first_msg_random"] is True
+
+
+def test_nick_prefix_config_defaults_partial_update_and_legacy_key_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "speak_nick_prefix": False,
+                "nick_prefix": {"subscriber": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = ConfigStore(path)
+    cfg = store.get()
+    assert cfg.nick_prefix.subscriber is True
+    assert cfg.nick_prefix.everyone is False
+    assert "speak_nick_prefix" not in cfg.model_dump()
+
+    updated = store.update({"nick_prefix": {"vip": True}})
+    assert updated.nick_prefix.subscriber is True
+    assert updated.nick_prefix.vip is True
+    assert updated.nick_prefix.everyone is False
+    assert ConfigStore(path).get().nick_prefix.vip is True
 
 
 def test_config_migrates_from_repo_old_json(tmp_path: Path) -> None:

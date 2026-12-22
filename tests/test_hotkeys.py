@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import os
+
+import pytest
+
 from tts_app.hotkeys import (
+    HotkeyManager,
     hotkey_binding_error,
     parse_hotkey,
     parse_hotkey_bindings,
@@ -34,3 +39,12 @@ def test_parse_hotkey_bindings_skips_legacy_bare_key_with_warning() -> None:
     assert [item[1] for item in parsed] == ["kp_6", "ctrl+alt+k"]
     assert len(errors) == 1
     assert "«a»" in errors[0] and "пропущено" in errors[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="RegisterHotKey только в Windows")
+def test_hotkey_manager_apply_skips_legacy_bare_key_without_thread() -> None:
+    manager = HotkeyManager({"start": lambda: None, "stop": lambda: None, "skip": lambda: None})
+    result = manager.apply(True, {"start": "a", "stop": "", "skip": ""})
+    assert result["registered"] == []
+    assert any("«a»" in error and "пропущено" in error for error in result["errors"])
+    assert manager._thread is None

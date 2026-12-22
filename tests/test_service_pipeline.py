@@ -113,6 +113,34 @@ def test_chat_consumer_waits_for_irc_first_msg(tmp_path: Path) -> None:
         svc.users.close()
 
 
+def test_service_irc_client_error_marks_irc_unauthorized(tmp_path: Path, monkeypatch) -> None:
+    from tts_app.twitch.auth import AuthError
+
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(Config(auto_start=False, channel="testchan"))
+    svc = TTSService(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "tts.db",
+        models_dir=create_stub_models(tmp_path / "models"),
+        tokens_path=tmp_path / "tokens.json",
+        logs_dir=tmp_path / "logs",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+    )
+
+    class _FailingIrcClient:
+        def __init__(self, *args, **kwargs):
+            raise AuthError("IRC: нужен повторный вход")
+
+    monkeypatch.setattr("tts_app.service.IrcFirstMsgClient", _FailingIrcClient)
+    try:
+        asyncio.run(svc._run_irc(object(), "testchan"))
+        assert svc._irc_state == "unauthorized"
+        assert "повторный вход" in svc._irc_message
+    finally:
+        svc.users.close()
+
+
 @requires_models
 def test_overlay_pipeline_generates_audio_and_marks_done(tmp_path: Path) -> None:
     """Полный путь: сообщение -> правила -> очередь -> синтез -> overlay -> ack."""

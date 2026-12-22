@@ -143,7 +143,8 @@ def _load_tray_image():
 
     try:
         if paths.ICON_FILE.is_file():
-            return Image.open(paths.ICON_FILE).convert("RGBA")
+            with Image.open(paths.ICON_FILE) as image:
+                return image.convert("RGBA")
     except Exception:
         pass
     image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -176,7 +177,13 @@ def _schedule(service: TTSService, coro_factory) -> None:
     loop = service._loop
     if loop is None or not loop.is_running():
         return
-    future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
+    coro = coro_factory()
+    try:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError as exc:
+        coro.close()
+        service.log.warning("[хоткеи] цикл событий уже остановлен: %s", exc)
+        return
 
     def _done(fut):
         try:
@@ -233,8 +240,8 @@ def _cleanup(service: TTSService, hotkeys: HotkeyManager, server: ServerThread) 
         hotkeys.stop()
     except Exception:
         pass
-    _install_ready_update_on_exit(service)
     server.stop()
+    _install_ready_update_on_exit(service)
 
 
 def _ensure_std_streams() -> None:
@@ -324,13 +331,11 @@ def run_main(argv: list[str] | None = None) -> int:
         if args.autostart:
             # Тихий старт в трей без окна: панель откроется в браузере по клику.
             service.log.warning("[окно] pywebview недоступен (%s), работаю в трее", exc)
-            quitting = threading.Event()
 
             def on_open_browser() -> None:
                 webbrowser.open(window_url)
 
             def on_quit_tray(icon=None, item=None) -> None:
-                quitting.set()
                 if icon is not None:
                     icon.stop()
 

@@ -1,8 +1,9 @@
 """Точка входа Twitch TTS.
 
-Запуск из исходников:   python main.py
-Тихий старт в трей:     pythonw main.py --autostart
+Запуск из исходников:    python main.py
+Тихий старт в трей:      pythonw main.py --autostart
 Только сервер (отладка): python main.py --no-window
+Версия:                  python main.py --version
 """
 
 from __future__ import annotations

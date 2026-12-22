@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -30,6 +31,19 @@ RELEASE_EXTRAS = (
     ("MODELS.txt", "tools/MODELS.txt"),
     ("LICENSE", "LICENSE"),
 )
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_FORBIDDEN_ANYWHERE_NAMES = {
+    "config.json",
+    "users.json",
+    "tokens.json",
+    "cloud_tts.json",
+    "fish_voices.json",
+    "cloud_voices.json",
+    "api_token",
+}
+_FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".pfx", ".key")
+_FORBIDDEN_PREFIXES = (".env",)
+_ALLOWED_PEM = {("_internal", "certifi", "cacert.pem")}
 
 
 class ReleaseError(RuntimeError):
@@ -38,6 +52,23 @@ class ReleaseError(RuntimeError):
 
 def load_version(root: Path = ROOT) -> str:
     return (Path(root) / "VERSION").read_text(encoding="utf-8").strip()
+
+
+def normalize_version(value: str) -> str:
+    version = str(value or "").strip().lstrip("v")
+    if not _VERSION_RE.match(version):
+        raise ReleaseError(f"некорректная версия релиза: {value!r} (ожидается X.Y.Z)")
+    return version
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
 
 
 def sha256_file(path: Path) -> str:
@@ -68,6 +99,24 @@ def validate_clean_build(app_dir: Path) -> None:
             raise ReleaseError(
                 f"в чистой сборке найден {name}: релизный архив не должен содержать пользовательские данные"
             )
+    for path in sorted(app_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(app_dir)
+        name = path.name.lower()
+        forbidden = (
+            name in _FORBIDDEN_ANYWHERE_NAMES
+            or name.startswith(_FORBIDDEN_PREFIXES)
+            or name.endswith(_FORBIDDEN_SUFFIXES)
+        )
+        if not forbidden and name.endswith(".pem"):
+            allowed = tuple(part.lower() for part in rel.parts) in _ALLOWED_PEM
+            forbidden = not allowed
+        if forbidden:
+            raise ReleaseError(
+                f"в чистой сборке найден подозрительный файл {rel.as_posix()}: "
+                "релизный архив не должен содержать пользовательские данные или секреты"
+            )
 
 
 def _add_tree(
@@ -82,6 +131,8 @@ def _add_tree(
             continue
         rel = path.relative_to(source)
         if exclude_top and rel.parts and rel.parts[0] in exclude_top:
+            continue
+        if "__pycache__" in rel.parts or path.suffix in (".pyc", ".pyo"):
             continue
         archive.write(path, (Path(arc_prefix) / rel).as_posix())
 
@@ -134,7 +185,7 @@ def write_update_manifest(
         "notes_en": notes_en,
     }
     path = Path(root) / "update.json"
-    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return path
 
 
@@ -147,6 +198,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--notes-en", default="", help="заметки к релизу (EN)")
     parser.add_argument("--manifest-only", action="store_true", help="не пересобирать архив")
     args = parser.parse_args(argv)
+    try:
+        version = normalize_version(args.version)
+    except ReleaseError as exc:
+        parser.error(str(exc))
     if args.build:
         subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "build.ps1"), "-Clean"],
@@ -155,7 +210,6 @@ def main(argv: list[str] | None = None) -> int:
         )
     dist_clean = ROOT / "dist_clean" / "TwitchTTS"
     release_dir = ROOT / "dist_release"
-    version = str(args.version).strip().lstrip("v")
     archive = release_dir / f"TwitchTTS-v{version}-win64.zip"
     if not args.manifest_only:
         archive = build_release_archive(dist_clean, release_dir, version)
@@ -170,8 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         notes_ru=args.notes_ru,
         notes_en=args.notes_en,
     )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     print(f"Release archive: {archive} ({archive.stat().st_size / 1024**2:.1f} МБ)")
-    print(f"SHA-256:         {sha256_file(archive)}")
+    print(f"SHA-256:         {manifest['sha256']}")
     print(f"Manifest:        {manifest_path}")
     print(
         "Дальше: загрузите архив в GitHub Release "

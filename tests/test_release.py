@@ -9,6 +9,7 @@ import pytest
 from tools.release import (
     ReleaseError,
     build_release_archive,
+    normalize_version,
     release_extras,
     sha256_file,
     validate_clean_build,
@@ -56,6 +57,7 @@ def test_build_release_archive_layout_and_manifest(tmp_path: Path) -> None:
     manifest_path = write_update_manifest(
         tmp_path, "0.3.0", archive, notes_ru="Заметки", notes_en="Notes"
     )
+    assert not (tmp_path / "update.json.tmp").exists()
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert data["version"] == "0.3.0"
     assert data["url"].endswith("/releases/download/v0.3.0/TwitchTTS-v0.3.0-win64.zip")
@@ -95,3 +97,49 @@ def test_release_extras_from_repo_root_are_present() -> None:
     extras = release_extras()
     assert [arcname for arcname, _ in extras] == ["install_models.ps1", "MODELS.txt", "LICENSE"]
     assert all(path.is_file() for _, path in extras)
+
+
+def test_release_rejects_nested_secrets_and_allows_certifi_ca(tmp_path: Path) -> None:
+    app = make_clean_app(tmp_path)
+    certifi = app / "_internal" / "certifi"
+    certifi.mkdir(parents=True)
+    (certifi / "cacert.pem").write_text("ca-bundle", encoding="utf-8")
+    validate_clean_build(app)
+
+    for rel, content in (
+        ("_internal/evil/tokens.json", "{}"),
+        ("_internal/evil/cloud_tts.json", "{}"),
+        ("_internal/evil/api_token", "token"),
+        ("_internal/evil/settings.db", "db"),
+        ("_internal/evil/private.key", "key"),
+        ("_internal/evil/cert.pem", "pem"),
+        ("_internal/evil/.env", "SECRET=1"),
+    ):
+        target = app / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        with pytest.raises(ReleaseError, match="подозрительный файл"):
+            validate_clean_build(app)
+        target.unlink()
+
+
+def test_release_archive_skips_pycache_and_pyc(tmp_path: Path) -> None:
+    app = make_clean_app(tmp_path)
+    cache = app / "_internal" / "__pycache__"
+    cache.mkdir(parents=True)
+    (cache / "module.cpython-312.pyc").write_bytes(b"pyc")
+    (app / "_internal" / "stray.pyc").write_bytes(b"pyc")
+    archive = build_release_archive(
+        app, tmp_path / "dist_release", "0.3.0", extras=make_extras(tmp_path)
+    )
+    with zipfile.ZipFile(archive) as handle:
+        names = set(handle.namelist())
+    assert not any("__pycache__" in name or name.endswith((".pyc", ".pyo")) for name in names)
+
+
+def test_normalize_version_requires_semver() -> None:
+    assert normalize_version("v1.2.3") == "1.2.3"
+    assert normalize_version(" 0.6.2 ") == "0.6.2"
+    for bad in ("1.2", "2026.12", "1.2.x", ""):
+        with pytest.raises(ReleaseError, match="некорректная версия"):
+            normalize_version(bad)

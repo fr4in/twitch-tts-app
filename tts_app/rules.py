@@ -72,7 +72,11 @@ def evaluate_message(
     command = cfg.command.strip() or "!tts"
     text = msg.text or ""
     nick = msg.nick
-    has_command = text.lower().startswith(command.lower())
+    lower_text = text.lower()
+    lower_command = command.lower()
+    has_command = lower_text.startswith(lower_command) and (
+        len(lower_text) == len(lower_command) or lower_text[len(lower_command)].isspace()
+    )
 
     user_no_command = bool(user_entry.no_command) if user_entry else False
     first_msg_no_command = bool(cfg.special_rules.first_msg_without_command and msg.is_first_msg)
@@ -110,7 +114,7 @@ def evaluate_message(
     if not args:
         return Decision(accepted=False, reason="empty", silent=True)
 
-    parts = args.split(" ", 1) if has_command else [args]
+    parts = args.split(None, 1) if has_command else [args]
 
     user_voice = normalize_voice_alias(user_entry.voice) if user_entry and user_entry.voice else ""
     fallback_voice = normalize_voice_alias(cfg.default_voice)
@@ -121,10 +125,12 @@ def evaluate_message(
     voice_alias = ""
     tts_text = args
     log_lines: list[str] = []
+    explicit_voice = False
 
     if has_command and len(parts) > 1 and normalize_voice_alias(parts[0]) in voices:
         voice_alias = normalize_voice_alias(parts[0])
         tts_text = parts[1].strip()
+        explicit_voice = True
         if not tts_text:
             return Decision(accepted=False, reason="empty", silent=True)
     else:
@@ -135,27 +141,17 @@ def evaluate_message(
             voice_alias = user_voice
         elif cfg.default_voice_random:
             picked = pick_random(random_pool)
-            if picked:
-                voice_alias = picked
-            else:
-                voice_alias = fallback_voice
-                if voices:
-                    log_lines.append(
-                        "[бот] случайный голос недоступен: нет голосов, использую голос по умолчанию"
-                    )
+            voice_alias = picked or fallback_voice
         else:
             voice_alias = fallback_voice
         tts_text = args
 
-    if msg.is_first_msg:
+    # Голос первого сообщения — только если не выбран явно в команде и нет персонального голоса.
+    if msg.is_first_msg and not explicit_voice and not user_voice:
         if cfg.special_rules.first_msg_random:
             picked = pick_random(random_pool)
             if picked:
                 voice_alias = picked
-            elif voices:
-                log_lines.append(
-                    "[бот] случайный голос для первого сообщения недоступен: нет голосов, оставляю обычный выбор"
-                )
         else:
             override = normalize_voice_alias(cfg.special_rules.first_msg_voice)
             if override and override in voices:
@@ -168,9 +164,9 @@ def evaluate_message(
             log_lines=log_lines + ["[бот] нет доступных голосов TTS"],
         )
 
-    max_chars = int(cfg.max_chars.get(level, 80))
+    max_chars = max(1, int(cfg.max_chars.get(level, 80)))
     truncated = False
-    if max_chars > 0 and len(tts_text) > max_chars:
+    if len(tts_text) > max_chars:
         tts_text = tts_text[:max_chars]
         truncated = True
         log_lines.append(f"[бот] {nick}: текст обрезан до {max_chars} символов")

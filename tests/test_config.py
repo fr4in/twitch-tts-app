@@ -25,6 +25,16 @@ def test_config_channel_validation_rejects_control_chars_and_bad_format() -> Non
             Config(channel=bad)
 
 
+def test_config_max_chars_clamped_to_at_least_one() -> None:
+    cfg = Config.model_validate({"max_chars": {"all": 0, "whitelist": -5}})
+    assert cfg.max_chars["all"] == 1
+    assert cfg.max_chars["whitelist"] == 1
+    assert cfg.max_chars["mod"] == 300
+    migrated = migrate_legacy_config({"max_chars": {"all": 0, "whitelist": -3}})
+    assert migrated["max_chars"]["all"] == 1
+    assert migrated["max_chars"]["whitelist"] == 1
+
+
 def test_migrate_legacy_config_maps_old_fields() -> None:
     legacy = {
         "channel": "#TestChan",

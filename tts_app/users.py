@@ -7,6 +7,7 @@ SQLite (stdlib) вместо users.json: переживает перезапус
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -15,6 +16,8 @@ from typing import Optional
 
 from .models import UserEntry
 from .voice_aliases import normalize_voice_alias
+
+log = logging.getLogger("tts_app")
 
 VALID_LEVELS = ("whitelist", "all", "subscriber", "vip", "mod", "broadcaster")
 
@@ -162,41 +165,48 @@ class UserStore:
         with self._lock:
             if self._meta_get("legacy_users_migrated") == "1":
                 return 0
-            imported = 0
             path = Path(legacy_path)
-            if path.exists():
-                try:
-                    raw = json.loads(path.read_text(encoding="utf-8"))
-                    whitelist = raw.get("whitelist", {}) if isinstance(raw, dict) else {}
-                    if isinstance(whitelist, dict):
-                        for nick, entry in whitelist.items():
-                            key = _clean_nick(nick)
-                            if not key:
-                                continue
-                            if isinstance(entry, dict):
-                                level = str(entry.get("level") or "whitelist").lower()
-                                if level not in VALID_LEVELS:
-                                    level = "whitelist"
-                                voice_raw = entry.get("voice")
-                                if voice_raw is None and isinstance(entry.get("voices"), list) and entry["voices"]:
-                                    voice_raw = entry["voices"][0]
-                                voice = normalize_voice_alias(voice_raw) or None
-                                speak_nick = bool(entry.get("speak_nick", False))
-                                no_command = bool(entry.get("no_command", False))
-                            else:
-                                level, voice, speak_nick, no_command = "whitelist", None, False, False
-                            self._conn.execute(
-                                """
-                                INSERT OR IGNORE INTO whitelist(nick, level, voice, speak_nick, no_command)
-                                VALUES (?, ?, ?, ?, ?)
-                                """,
-                                (key, level, voice, int(speak_nick), int(no_command)),
-                            )
+            if not path.exists():
+                self._meta_set("legacy_users_migrated", "1")
+                return 0
+            imported = 0
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                whitelist = raw.get("whitelist", {}) if isinstance(raw, dict) else {}
+                if isinstance(whitelist, dict):
+                    for nick, entry in whitelist.items():
+                        key = _clean_nick(nick)
+                        if not key:
+                            continue
+                        if isinstance(entry, dict):
+                            level = str(entry.get("level") or "whitelist").lower()
+                            if level not in VALID_LEVELS:
+                                level = "whitelist"
+                            voice_raw = entry.get("voice")
+                            if voice_raw is None and isinstance(entry.get("voices"), list) and entry["voices"]:
+                                voice_raw = entry["voices"][0]
+                            voice = normalize_voice_alias(voice_raw) or None
+                            speak_nick = bool(entry.get("speak_nick", False))
+                            no_command = bool(entry.get("no_command", False))
+                        else:
+                            level, voice, speak_nick, no_command = "whitelist", None, False, False
+                        cur = self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO whitelist(nick, level, voice, speak_nick, no_command)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (key, level, voice, int(speak_nick), int(no_command)),
+                        )
+                        if cur.rowcount > 0:
                             imported += 1
-                    self._conn.commit()
-                except Exception:
-                    # битый legacy-файл не должен мешать запуску
-                    self._conn.rollback()
-                    imported = 0
-            self._meta_set("legacy_users_migrated", "1")
+                self._conn.execute(
+                    "INSERT INTO meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("legacy_users_migrated", "1"),
+                )
+                self._conn.commit()
+            except Exception as exc:  # noqa: BLE001
+                self._conn.rollback()
+                log.warning("[пользователи] не удалось импортировать %s: %s", path.name, exc)
+                return 0
             return imported

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
+
+import pytest
 
 from tts_app.users import UserStore
 
@@ -43,6 +46,49 @@ def test_legacy_migration_and_crud(tmp_path: Path) -> None:
     assert len(store.list_users()) == 3
     assert store.remove_user("newuser") is True
     assert store.remove_user("newuser") is False
+    store.close()
+
+
+def test_legacy_migration_failure_does_not_mark_done_and_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    legacy = tmp_path / "users.json"
+    legacy.write_text("{broken", encoding="utf-8")
+    store = UserStore(tmp_path / "tts.db")
+    with caplog.at_level(logging.WARNING):
+        assert store.migrate_legacy(legacy) == 0
+    assert store._meta_get("legacy_users_migrated") is None
+    assert "не удалось импортировать" in caplog.text
+
+    legacy.write_text(json.dumps({"whitelist": {"Viewer": {"level": "vip"}}}), encoding="utf-8")
+    assert store.migrate_legacy(legacy) == 1
+    user = store.get_user("viewer")
+    assert user is not None and user.level == "vip"
+    assert store._meta_get("legacy_users_migrated") == "1"
+    store.close()
+
+
+def test_legacy_migration_counts_only_new_rows(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "tts.db")
+    store.set_user("existing", level="mod")
+    legacy = tmp_path / "users.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "whitelist": {
+                    "Existing": {"level": "whitelist"},
+                    "New": {"level": "vip"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert store.migrate_legacy(legacy) == 1
+    existing = store.get_user("existing")
+    assert existing is not None and existing.level == "mod"
+    added = store.get_user("new")
+    assert added is not None and added.level == "vip"
+    assert store.migrate_legacy(legacy) == 0
     store.close()
 
 

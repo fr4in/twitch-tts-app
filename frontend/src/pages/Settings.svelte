@@ -372,7 +372,7 @@
             <tr class="border-b border-white/[0.06] text-[11px] uppercase tracking-wider text-zinc-500">
               <th class="py-2 pr-3 font-medium">Уровень</th>
               <th class="px-3 py-2 font-medium">Кулдаун, сек</th>
-              <th class="px-3 py-2 font-medium">Максимум символов</th>
+              <th class="px-3 py-2 font-medium">Символов в сообщении</th>
             </tr>
           </thead>
           <tbody>
@@ -390,6 +390,9 @@
           </tbody>
         </table>
       </div>
+      <p class="mt-2 text-[11px] text-zinc-500">
+        Лимит применяется к тексту сообщения; префикс «ник пишет:» добавляется сверх лимита.
+      </p>
       <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         <div class="flex items-center justify-between gap-4">
           <div>
@@ -403,7 +406,7 @@
           <div>
             <p class="text-[13px] font-medium text-zinc-200">Первое сообщение без команды</p>
             <p class="text-[11.5px] text-zinc-500">
-              Озвучивать первое сообщение нового зрителя без !tts — по настоящему тегу Twitch <span class="mono">first-msg</span> из IRC
+              Озвучивать первое сообщение нового зрителя без !tts — по настоящему тегу Twitch <span class="mono">first-msg</span> из IRC (работает, даже если роли не допущены к команде)
             </p>
           </div>
           <Toggle checked={draft.special_rules.first_msg_without_command} onchange={(value) => (draft.special_rules.first_msg_without_command = value)} />
@@ -422,6 +425,9 @@
               <option value={voice.alias}>{voice.label}</option>
             {/each}
           </select>
+          <p class="mt-1.5 text-[11px] text-zinc-500">
+            Применяется, если голос не указан в команде явно и у зрителя нет персонального голоса.
+          </p>
         </div>
       </div>
       <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">

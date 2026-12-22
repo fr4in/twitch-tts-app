@@ -55,6 +55,29 @@ def test_allow_roles_and_first_message() -> None:
     assert d.accepted and d.tts_text == "привет без команды"
 
 
+def test_command_boundary_and_whitespace_parsing() -> None:
+    cfg = Config.model_validate({"allow_roles": {"all": True}})
+    not_command = evaluate_message(
+        make_msg(text="!ttsfoo привет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert not not_command.accepted and not_command.reason == "no_command"
+
+    tabbed = evaluate_message(
+        make_msg(text="!tts\tf1\tпривет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert tabbed.accepted and tabbed.voice == "f1" and tabbed.tts_text == "привет"
+
+    space_tab = evaluate_message(
+        make_msg(text="!tts f1\tпривет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert space_tab.accepted and space_tab.voice == "f1" and space_tab.tts_text == "привет"
+
+    nbsp = evaluate_message(
+        make_msg(text="!tts\u00a0f1\u00a0привет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert nbsp.accepted and nbsp.voice == "f1" and nbsp.tts_text == "привет"
+
+
 def test_voice_prefix_and_user_voice() -> None:
     cfg = Config()
     d = evaluate_message(make_msg(text="!tts natasha привет мир"), cfg, UserEntry("viewer", voice="irina"), VOICES, {}, 100.0)
@@ -69,9 +92,37 @@ def test_voice_prefix_and_user_voice() -> None:
 
 
 def test_first_msg_voice_override() -> None:
-    cfg = Config.model_validate({"special_rules": {"first_msg_voice": "denis"}})
+    cfg = Config.model_validate(
+        {"allow_roles": {"all": True}, "special_rules": {"first_msg_voice": "denis"}}
+    )
     d = evaluate_message(make_msg(is_first_msg=True), cfg, UserEntry("viewer"), VOICES, {}, 100.0)
     assert d.accepted and d.voice == "denis"
+
+    # Явный голос в команде и персональный голос важнее спец-голоса первого сообщения.
+    explicit = evaluate_message(
+        make_msg(is_first_msg=True, text="!tts natasha привет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert explicit.accepted and explicit.voice == "natasha"
+    personal = evaluate_message(
+        make_msg(is_first_msg=True, text="!tts привет"),
+        cfg,
+        UserEntry("viewer", voice="irina"),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert personal.accepted and personal.voice == "irina"
+
+
+def test_first_msg_without_command_ignores_roles() -> None:
+    cfg = Config.model_validate(
+        {
+            "allow_roles": {"all": False},
+            "special_rules": {"first_msg_without_command": True},
+        }
+    )
+    d = evaluate_message(make_msg(is_first_msg=True, text="привет"), cfg, None, VOICES, {}, 100.0)
+    assert d.accepted and d.voice == "f1"
 
 
 def test_random_default_voice_uses_all_available_voices_including_cloud() -> None:
@@ -219,6 +270,20 @@ def test_speak_nick_prefix() -> None:
         100.0,
     )
     assert d2.speak_text == "привет"
+
+
+def test_max_chars_limits_message_text_not_nick_prefix() -> None:
+    cfg = Config.model_validate({"max_chars": {"whitelist": 5}, "speak_nick_prefix": True})
+    d = evaluate_message(
+        make_msg(text="!tts привет мир"),
+        cfg,
+        UserEntry("viewer", speak_nick=True),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert d.accepted and d.tts_text == "приве" and d.truncated is True
+    assert d.speak_text == "viewer пишет: приве"
 
 def test_all_messages_mode_voices_plain_messages_and_keeps_command_voice() -> None:
     cfg = Config.model_validate(

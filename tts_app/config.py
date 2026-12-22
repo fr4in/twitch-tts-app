@@ -85,12 +85,14 @@ class FastChatConfig(BaseModel):
     max_queue: int = Field(default=5, ge=1, le=500)
 
 
-def _normalize_level_map(values: dict[str, Any], defaults: dict[str, int]) -> dict[str, int]:
+def _normalize_level_map(
+    values: dict[str, Any], defaults: dict[str, int], *, minimum: int = 0
+) -> dict[str, int]:
     out = dict(defaults)
     for level in LEVELS:
         if level in values:
             try:
-                out[level] = max(0, int(values[level]))
+                out[level] = max(minimum, int(values[level]))
             except (TypeError, ValueError):
                 pass
     return out
@@ -156,7 +158,7 @@ class Config(BaseModel):
     @field_validator("max_chars")
     @classmethod
     def _clean_max_chars(cls, value: dict[str, Any]) -> dict[str, int]:
-        return _normalize_level_map(value or {}, DEFAULT_MAX_CHARS)
+        return _normalize_level_map(value or {}, DEFAULT_MAX_CHARS, minimum=1)
 
     @field_validator("supertonic_speeds")
     @classmethod
@@ -237,7 +239,7 @@ def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data.get("cooldown"), dict):
         out["cooldown"] = _normalize_level_map(data["cooldown"], DEFAULT_COOLDOWN)
     if isinstance(data.get("max_chars"), dict):
-        out["max_chars"] = _normalize_level_map(data["max_chars"], DEFAULT_MAX_CHARS)
+        out["max_chars"] = _normalize_level_map(data["max_chars"], DEFAULT_MAX_CHARS, minimum=1)
 
     if isinstance(data.get("allow_roles"), dict):
         for role in ("all", "subscriber", "vip", "mod"):

@@ -22,7 +22,7 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 ## Быстрый старт
 
 1. Откройте [Releases](https://github.com/fr4in/twitch-tts-app/releases/latest) и скачайте `TwitchTTS-vX.Y.Z-win64.zip`.
-2. Распакуйте архив в отдельную папку и запустите `TwitchTTS.exe` — Python и Node.js не нужны.
+2. Распакуйте архив в отдельную папку с доступом на запись (не в `Program Files`) и запустите `TwitchTTS.exe` — Python и Node.js не нужны.
 3. В приложении откройте **Настройки → Вход в Twitch** и нажмите **«Войти с Twitch»**, затем подтвердите вход на `twitch.tv/activate`.
 4. Локальные голоса необязательны: без них работают облачные TTS-сервисы, а для 15 локальных голосов выполните команду из раздела **«Модели и облачный TTS»** ниже (подсказка также появится в разделе «Голоса»).
 

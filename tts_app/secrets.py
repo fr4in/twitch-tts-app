@@ -4,6 +4,11 @@ DPAPI привязывает шифрование к текущей учётно
 файл на другой ПК/под другого пользователя можно, но расшифровать — нет.
 Секреты хранятся в JSON с префиксом ``dpapi:``; старые значения без префикса
 читаются как plaintext и при первой загрузке переписываются зашифрованными.
+
+Вне Windows (разработка и кроссплатформенные тесты) DPAPI недоступен:
+``encrypt_secret`` возвращает строку как есть, а ``decrypt_secret`` для
+``dpapi:``-строк возвращает пустую строку. Этот контракт закреплён в
+``tests/test_security.py``; релизное приложение работает только на Windows.
 """
 
 from __future__ import annotations
@@ -114,7 +119,8 @@ def encrypt_secret(value: str) -> str:
     if not text or text.startswith(PREFIX):
         return text
     if os.name != "nt":
-        # Вне Windows (разработка/тесты на другой ОС) шифрование недоступно.
+        # Контракт dev/test вне Windows: plaintext без префикса dpapi:
+        # (см. tests/test_security.py).
         return text
     try:
         token = _dpapi(True, text.encode("utf-8"))
@@ -136,6 +142,7 @@ def decrypt_secret(value: str) -> str:
     if not text.startswith(PREFIX):
         return text
     if os.name != "nt":
+        # Зашифрованные на Windows значения вне Windows расшифровать нельзя.
         return ""
     try:
         raw = base64.b64decode(text[len(PREFIX):].encode("ascii"), validate=True)

@@ -116,6 +116,10 @@ try {
         if ((Test-Path $sourceModels) -and -not (Test-Path (Join-Path $Target "models"))) {
             Copy-Item -Recurse -Force $sourceModels (Join-Path $Target "models")
         }
+        foreach ($extra in @("install_models.ps1", "MODELS.txt", "LICENSE")) {
+            $srcExtra = Join-Path $Source $extra
+            if (Test-Path $srcExtra) { Copy-Item -Force $srcExtra (Join-Path $Target $extra) }
+        }
         Remove-Item -Recurse -Force $backup -ErrorAction SilentlyContinue
         Write-Log "update applied"
     } catch {

@@ -13,6 +13,8 @@
     List,
     ChevronDown,
     X,
+    Copy,
+    Terminal,
   } from '@lucide/svelte'
   import CloudVoiceCard from '../components/CloudVoiceCard.svelte'
   import FishVoiceSettings from '../components/FishVoiceSettings.svelte'
@@ -257,6 +259,28 @@
   })
 
   const configuredCount = $derived(app.providers.filter((provider) => provider.configured).length)
+  const models = $derived(app.modelsStatus)
+  const missingModelsCount = $derived(
+    (models?.missing_supertonic.length ?? 0) + (models?.missing_piper.length ?? 0),
+  )
+  let copiedCommand = $state(false)
+  let copyResetTimer: number | null = null
+
+  async function copyInstallCommand(): Promise<void> {
+    if (!models?.command) return
+    try {
+      await navigator.clipboard.writeText(models.command)
+      copiedCommand = true
+      if (copyResetTimer !== null) window.clearTimeout(copyResetTimer)
+      copyResetTimer = window.setTimeout(() => {
+        copiedCommand = false
+        copyResetTimer = null
+      }, 1800)
+      app.toast('Команда установки скопирована', 'success')
+    } catch {
+      app.toast('Не удалось скопировать — выделите команду вручную', 'error')
+    }
+  }
 
   function cardInitial(voice: Voice): string {
     return voice.voice_id.toUpperCase().slice(0, 2)
@@ -339,6 +363,88 @@
       <Check size={13} /> По умолчанию: {defaultVoiceRandom ? 'случайный голос' : defaultVoiceSetting || '—'}
     </div>
   </section>
+
+  {#if models && !models.installed}
+    <section class="card p-4">
+      <div class="flex flex-wrap items-start gap-3">
+        <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300">
+          <Terminal size={17} />
+        </div>
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-semibold text-zinc-100">
+              {missingModelsCount >= models.total_voices
+                ? 'Локальные голоса не установлены'
+                : 'Не хватает локальных голосов'}
+            </h2>
+            <span class="chip chip-gray tabular-nums">{missingModelsCount} из {models.total_voices}</span>
+          </div>
+          <p class="mt-1 text-[12px] text-zinc-500">
+            {#if models.missing_supertonic.length === models.total_supertonic}
+              Supertonic 3 — все {models.total_supertonic} голосов
+            {:else if models.missing_supertonic.length > 0}
+              Supertonic 3: {models.missing_supertonic.join(', ')}
+            {/if}
+            {#if models.missing_supertonic.length > 0 && models.missing_piper.length > 0}
+              <span class="text-zinc-600"> · </span>
+            {/if}
+            {#if models.missing_piper.length === models.total_piper}
+              Piper — все {models.total_piper} голосов
+            {:else if models.missing_piper.length > 0}
+              Piper: {models.missing_piper.join(', ')}
+            {/if}
+          </p>
+          <p class="mt-2 text-[12px] text-zinc-400">
+            Локальные модели необязательны и не входят в архив (≈ 0,7 ГБ). Скачивание запускается только вашей командой: откройте PowerShell в папке приложения, выполните её и перезапустите TwitchTTS.
+          </p>
+          <div class="mt-2 flex flex-wrap items-stretch gap-2">
+            <code
+              class="mono min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-[#0d0d12] px-3 py-2 text-[11.5px] text-zinc-200"
+            >{models.command}</code>
+            <button type="button" class="btn btn-outline btn-sm shrink-0" onclick={copyInstallCommand}>
+              {#if copiedCommand}
+                <Check size={13} /> Скопировано
+              {:else}
+                <Copy size={13} /> Скопировать
+              {/if}
+            </button>
+          </div>
+          <div class="mt-2.5 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 text-[11.5px] leading-relaxed text-zinc-500">
+            <p class="font-medium text-zinc-300">Что скачивает скрипт и почему это безопасно</p>
+            <ul class="mt-1 space-y-0.5">
+              <li>
+                • <span class="mono text-zinc-400">install_models.ps1</span> — обычный текстовый скрипт из комплекта, его можно открыть в Блокноте и проверить.
+              </li>
+              <li>
+                • Скачиваются только веса голосов с официальных репозиториев Hugging Face: Supertonic 3 (4 ONNX-модели и 10 стилей) и 5 голосов Piper (ONNX + JSON), плюс карточки лицензий. Никаких exe, dll и установщиков.
+              </li>
+              <li>
+                • Скрипт ничего не устанавливает в Windows и реестр и не отправляет ваши данные: файлы сохраняются в папку <span class="mono text-zinc-400">models\</span> рядом с приложением, её можно удалить в любой момент.
+              </li>
+              <li>
+                • <span class="mono text-zinc-400">-ExecutionPolicy Bypass</span> разрешает запуск только этой команды и не меняет политику PowerShell в системе.
+              </li>
+            </ul>
+          </div>
+          {#if models.sources.length > 0}
+            <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+              <span>Источники и лицензии:</span>
+              {#each models.sources as source (source.url)}
+                <a
+                  class="underline decoration-white/20 underline-offset-2 hover:text-zinc-300"
+                  href={source.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {source.label} · {source.license}
+                </a>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </div>
+    </section>
+  {/if}
 
   <section class="card flex flex-col gap-3 p-4">
     <div class="flex flex-wrap items-center gap-2">
@@ -694,7 +800,9 @@
     <div class="card flex flex-col items-center gap-3 p-8 text-center">
       <p class="text-sm font-medium text-zinc-300">Ничего не найдено</p>
       <p class="max-w-md text-xs text-zinc-500">
-        {#if allRows.length === 0 && configuredCount === 0}
+        {#if models && !models.installed && allRows.length === 0}
+          Локальные голоса не установлены — выполните команду выше и перезапустите приложение.
+        {:else if allRows.length === 0 && configuredCount === 0}
           Облачные сервисы не подключены. Включите и добавьте API-ключ в разделе «Настройки → Облачные TTS-сервисы».
         {:else if allRows.length === 0}
           Подключённые сервисы пока без голосов. Нажмите «Обновить голоса» в настройках облачных TTS.

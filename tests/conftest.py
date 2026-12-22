@@ -13,6 +13,8 @@ from tts_app.config import Config, ConfigStore  # noqa: E402
 from tts_app.events import EventBus  # noqa: E402
 from tts_app.service import TTSService  # noqa: E402
 
+from helpers import create_stub_models  # noqa: E402
+
 
 @pytest.fixture()
 def tmp_config(tmp_path: Path) -> ConfigStore:
@@ -35,6 +37,7 @@ def service(tmp_path: Path) -> TTSService:
     svc = TTSService(
         config_path=tmp_path / "config.json",
         db_path=tmp_path / "tts.db",
+        models_dir=create_stub_models(tmp_path / "models"),
         tokens_path=tmp_path / "tokens.json",
         logs_dir=tmp_path / "logs",
         legacy_users_path=tmp_path / "missing_users.json",

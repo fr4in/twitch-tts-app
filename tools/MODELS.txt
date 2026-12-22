@@ -1,0 +1,47 @@
+﻿Twitch TTS — локальные модели TTS
+=================================
+
+В архиве приложения нет локальных моделей (≈ 0,7 ГБ). Без них доступны
+только облачные TTS-сервисы — модели необязательны и скачиваются только по
+вашей команде. Чтобы включить 15 локальных голосов
+(Supertonic 3: F1–F5, M1–M5; Piper: natasha, irina, ruslan, dmitri, denis):
+
+1. Откройте PowerShell в папке с TwitchTTS.exe
+   (в Проводнике: Shift + правый клик по пустому месту → «Открыть окно PowerShell здесь»).
+2. Вставьте и выполните одну команду:
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1
+
+3. Перезапустите TwitchTTS.exe.
+
+Скрипт скачивает закреплённые версии моделей с Hugging Face, проверяет
+SHA-256 каждого файла и кладёт их в папку models\ рядом с TwitchTTS.exe.
+Уже скачанные файлы повторно не загружаются. После установки в разделе
+«Голоса» появится 15 локальных голосов.
+
+Это безопасно:
+  - install_models.ps1 — обычный текстовый файл из комплекта; его можно
+    открыть в Блокноте и проверить.
+  - Скачиваются только веса голосов: Supertonic 3 (4 ONNX-модели, 10 стилей
+    и служебные JSON) и 5 голосов Piper (ONNX + JSON), плюс карточки лицензий.
+    Среди файлов нет exe, dll и установщиков.
+  - Скрипт ничего не устанавливает в Windows и реестр, не создаёт служб и
+    автозапуска, не отправляет ваши данные. Он только сохраняет файлы в
+    models\ — эту папку можно удалить в любой момент.
+  - -ExecutionPolicy Bypass разрешает запуск только этой команды и не меняет
+    политику PowerShell в системе.
+  - Каждый файл сверяется по SHA-256; при несовпадении он не сохраняется.
+
+Дополнительные параметры:
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1 -Only supertonic
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1 -Only piper
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1 -Force
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1 -ModelsDir D:\models
+
+Источники и лицензии:
+  Supertonic 3 — https://huggingface.co/supertone-oss-archive/supertonic-3
+                 лицензия OpenRAIL-M (файл models\supertonic-3\LICENSE)
+  Piper voices — https://huggingface.co/rhasspy/piper-voices
+                 лицензии указаны в models\piper\*.MODEL_CARD:
+                 natasha — CC BY 4.0, dmitri и denis — CC0,
+                 ruslan — CC BY-NC-SA 4.0, irina — не указана.

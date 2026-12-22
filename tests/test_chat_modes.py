@@ -4,6 +4,8 @@ import asyncio
 import time
 from pathlib import Path
 
+from helpers import create_stub_models
+
 from tts_app.config import Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.service import TTSService
@@ -36,6 +38,7 @@ def _service(tmp_path: Path, config: dict) -> TTSService:
     return TTSService(
         config_path=tmp_path / "config.json",
         db_path=tmp_path / "tts.db",
+        models_dir=create_stub_models(tmp_path / "models"),
         tokens_path=tmp_path / "tokens.json",
         logs_dir=tmp_path / "logs",
         legacy_users_path=tmp_path / "missing.json",

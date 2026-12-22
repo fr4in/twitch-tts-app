@@ -4,6 +4,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from helpers import requires_models
+
 from tts_app.config import Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.hotkeys import parse_hotkey
@@ -29,6 +31,7 @@ def make_client(svc: TTSService) -> TestClient:
     return TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token})
 
 
+@requires_models
 def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
     svc = make_service(tmp_path)
     with make_client(svc) as client:
@@ -88,6 +91,7 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
         assert start.json()["detail"]
 
 
+@requires_models
 def test_voice_test_endpoint_returns_wav(tmp_path: Path) -> None:
     svc = make_service(tmp_path)
     with make_client(svc) as client:
@@ -106,6 +110,7 @@ def test_voice_test_endpoint_returns_wav(tmp_path: Path) -> None:
         )
 
 
+@requires_models
 def test_voice_test_logs_bypass_flag(tmp_path: Path) -> None:
     svc = make_service(tmp_path)
     with make_client(svc) as client:
@@ -118,6 +123,7 @@ def test_voice_test_logs_bypass_flag(tmp_path: Path) -> None:
     assert any("[тест]" in line and "без обработки" in line for line in test_logs)
 
 
+@requires_models
 def test_audio_fx_processing_bypass_and_test_endpoint(tmp_path: Path) -> None:
     import numpy as np
 

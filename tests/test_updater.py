@@ -44,6 +44,12 @@ def manifest(version: str, sha256: str, *, url: str = "https://example.test/upda
     return data
 
 
+def test_updater_script_refreshes_release_extras() -> None:
+    assert "install_models.ps1" in updater.UPDATER_SCRIPT
+    assert "MODELS.txt" in updater.UPDATER_SCRIPT
+    assert "LICENSE" in updater.UPDATER_SCRIPT
+
+
 def test_loopback_urls_bypass_system_proxy() -> None:
     assert updater.is_loopback_url("http://127.0.0.1:52798/update.json")
     assert updater.is_loopback_url("http://localhost:8000/update.json")

@@ -4,6 +4,8 @@ import asyncio
 import time
 from pathlib import Path
 
+from helpers import create_stub_models, requires_models
+
 from tts_app.config import Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.service import TTSService
@@ -32,6 +34,7 @@ def test_real_first_msg_flag_controls_first_message(tmp_path: Path) -> None:
     svc = TTSService(
         config_path=tmp_path / "config.json",
         db_path=tmp_path / "tts.db",
+        models_dir=create_stub_models(tmp_path / "models"),
         tokens_path=tmp_path / "tokens.json",
         logs_dir=tmp_path / "logs",
         legacy_users_path=tmp_path / "missing.json",
@@ -69,6 +72,7 @@ def test_chat_consumer_waits_for_irc_first_msg(tmp_path: Path) -> None:
     svc = TTSService(
         config_path=tmp_path / "config.json",
         db_path=tmp_path / "tts.db",
+        models_dir=create_stub_models(tmp_path / "models"),
         tokens_path=tmp_path / "tokens.json",
         logs_dir=tmp_path / "logs",
         legacy_users_path=tmp_path / "missing.json",
@@ -109,6 +113,7 @@ def test_chat_consumer_waits_for_irc_first_msg(tmp_path: Path) -> None:
         svc.users.close()
 
 
+@requires_models
 def test_overlay_pipeline_generates_audio_and_marks_done(tmp_path: Path) -> None:
     """Полный путь: сообщение -> правила -> очередь -> синтез -> overlay -> ack."""
     store = ConfigStore(tmp_path / "config.json")

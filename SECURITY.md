@@ -18,6 +18,9 @@
   средствами Windows DPAPI. В репозиторий и релизные сборки они не попадают.
 - `config.json`, `data/`, `logs/`, `users.json`, `models/`, `dist/` и
   `dist_clean/` исключены из git.
-- Для релизов используйте только `build.ps1 -Clean`; обычная сборка
+- Релизный архив собирается через `tools/release.py --build` (внутри —
+  `build.ps1 -Clean`): в него попадают только `TwitchTTS.exe`, `_internal/`,
+  `install_models.ps1`, `MODELS.txt` и `LICENSE`. Локальные модели и
+  пользовательские данные в архив не включаются. Обычная сборка
   `dist\TwitchTTS` содержит пользовательские данные и не предназначена для
   распространения.

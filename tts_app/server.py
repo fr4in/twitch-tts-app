@@ -264,6 +264,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         return {
             "default": cfg.default_voice,
             "voices": svc.registry.catalog_list(),
+            "models": svc.registry.models_status(),
         }
 
     @app.post("/api/voices/test")

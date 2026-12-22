@@ -1,8 +1,8 @@
 {
-  "version": "0.5.0",
-  "url": "",
-  "sha256": "",
-  "size": 0,
-  "notes_ru": "Текущая версия.",
-  "notes_en": "Current version."
+  "version": "0.6.0",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.6.0/TwitchTTS-v0.6.0-win64.zip",
+  "sha256": "1cb675c3a6520c326d93071aa5fa5a7e83f24fac267915b0cff37150307a8387",
+  "size": 124103725,
+  "notes_ru": "• Автоустановка моделей одной командой: install_models.ps1 скачивает Supertonic 3 и Piper с проверкой SHA-256\n• В разделе «Голоса» появилась подсказка с командой установки и ссылками на источники, если моделей не хватает\n• Единый релизный архив без моделей: приложение, инструкция, скрипт установки и лицензия\n• Автообновление также обновляет install_models.ps1, MODELS.txt и LICENSE\n• CI на GitHub Actions: сборка панели, svelte-check и pytest без локальных моделей\n• Скриншот интерфейса в README и шаблоны issue/PR",
+  "notes_en": "• One-command model setup: install_models.ps1 downloads Supertonic 3 and Piper with SHA-256 verification\n• Voices page shows an install hint with a copyable command and source links when models are missing\n• Single lightweight release archive without bundled models: app, instructions, install script and license\n• Updater also refreshes install_models.ps1, MODELS.txt and LICENSE\n• GitHub Actions CI: frontend build, svelte-check and pytest without local models\n• README screenshot and issue/PR templates"
 }

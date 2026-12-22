@@ -10,6 +10,7 @@ import type {
   JobTimings,
   LocalVoiceOption,
   LogItem,
+  ModelsStatus,
   ProviderInfo,
   ProvidersResponse,
   Status,
@@ -34,6 +35,7 @@ class AppState {
   logs = $state<LogItem[]>([])
   config = $state<Config | null>(null)
   voices = $state<Voice[]>([])
+  modelsStatus = $state<ModelsStatus | null>(null)
   users = $state<UserEntry[]>([])
   devices = $state<Device[]>([])
   autostart = $state<AutostartStatus | null>(null)
@@ -192,8 +194,9 @@ class AppState {
 
   async refreshVoices(): Promise<void> {
     try {
-      const data = await api<{ default: string; voices: Voice[] }>('/api/voices')
+      const data = await api<{ default: string; voices: Voice[]; models?: ModelsStatus }>('/api/voices')
       this.voices = data.voices
+      this.modelsStatus = data.models ?? null
     } catch {
       /* ignore */
     }

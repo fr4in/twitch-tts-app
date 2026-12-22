@@ -127,6 +127,23 @@ export interface Voice {
   available: boolean
 }
 
+export interface ModelSource {
+  label: string
+  url: string
+  license: string
+}
+
+export interface ModelsStatus {
+  installed: boolean
+  command: string
+  missing_supertonic: string[]
+  missing_piper: string[]
+  total_supertonic: number
+  total_piper: number
+  total_voices: number
+  sources: ModelSource[]
+}
+
 export interface ProviderModel {
   id: string
   label: string

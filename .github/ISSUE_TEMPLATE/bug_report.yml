@@ -1,0 +1,53 @@
+name: Баг-репорт
+description: Сообщить об ошибке в Twitch TTS
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Не прикладывайте токены, API-ключи, `config.json`, `data/` и полные логи с персональными данными.
+        Уязвимости не публикуйте здесь — используйте приватный Security Advisory (см. `SECURITY.md`).
+  - type: input
+    id: version
+    attributes:
+      label: Версия приложения
+      description: Видна в заголовке окна / в `Настройки → Обновления` (или `TwitchTTS.exe --version`)
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: launch
+    attributes:
+      label: Как запущено
+      options:
+        - TwitchTTS.exe из релизного архива
+        - Из исходников (main.py)
+        - Сборка build.ps1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Открыл …
+        2. Нажал …
+        3. Увидел …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое и фактическое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Лог из раздела «Логи» (без персональных данных)
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Windows и звуковое устройство
+      placeholder: "Windows 11 23H2, OBS Overlay / VB-Cable"

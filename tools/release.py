@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Подготовка релизных архивов и манифеста обновлений.
+"""Подготовка релизного архива и манифеста обновлений.
 
 Пример:
     .\\.venv\\Scripts\\python.exe tools\\release.py --build --notes-ru "Что нового"
@@ -22,7 +22,14 @@ if str(ROOT) not in sys.path:
 
 DEFAULT_REPO = "fr4in/twitch-tts-app"
 FORBIDDEN_TOP_LEVEL = ("config.json", "users.json", "data", "logs", "audio_cache", ".tmp")
-RUNTIME_FILES = ("TwitchTTS.exe", "_internal")
+# Локальные модели в публичный архив не входят: они скачиваются install_models.ps1.
+EXCLUDED_TOP_LEVEL = ("models",)
+# (имя в архиве, путь относительно корня репозитория)
+RELEASE_EXTRAS = (
+    ("install_models.ps1", "tools/install_models.ps1"),
+    ("MODELS.txt", "tools/MODELS.txt"),
+    ("LICENSE", "LICENSE"),
+)
 
 
 class ReleaseError(RuntimeError):
@@ -41,6 +48,16 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def release_extras(root: Path = ROOT) -> list[tuple[str, Path]]:
+    extras: list[tuple[str, Path]] = []
+    for arcname, rel in RELEASE_EXTRAS:
+        path = Path(root) / rel
+        if not path.is_file():
+            raise ReleaseError(f"не найден файл для релиза: {path}")
+        extras.append((arcname, path))
+    return extras
+
+
 def validate_clean_build(app_dir: Path) -> None:
     if not (app_dir / "TwitchTTS.exe").is_file():
         raise ReleaseError(f"в {app_dir} нет TwitchTTS.exe — сначала выполните build.ps1 -Clean")
@@ -53,60 +70,66 @@ def validate_clean_build(app_dir: Path) -> None:
             )
 
 
-def _add_tree(archive: zipfile.ZipFile, source: Path, arc_prefix: str) -> None:
+def _add_tree(
+    archive: zipfile.ZipFile,
+    source: Path,
+    arc_prefix: str,
+    *,
+    exclude_top: tuple[str, ...] = (),
+) -> None:
     for path in sorted(source.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(source)
+        if exclude_top and rel.parts and rel.parts[0] in exclude_top:
+            continue
         archive.write(path, (Path(arc_prefix) / rel).as_posix())
 
 
-def build_release_archives(
+def build_release_archive(
     app_dir: Path,
     release_dir: Path,
     version: str,
-) -> tuple[Path, Path]:
+    *,
+    extras: list[tuple[str, Path]] | None = None,
+) -> Path:
     app_dir = Path(app_dir)
     release_dir = Path(release_dir)
     validate_clean_build(app_dir)
+    if extras is None:
+        extras = release_extras(ROOT)
+    for arcname, source in extras:
+        if not Path(source).is_file():
+            raise ReleaseError(f"не найден файл для архива: {arcname} ({source})")
+
     release_dir.mkdir(parents=True, exist_ok=True)
-    full_zip = release_dir / f"TwitchTTS-v{version}-win64.zip"
-    update_zip = release_dir / f"TwitchTTS-v{version}-update.zip"
-
-    tmp_full = full_zip.with_suffix(full_zip.suffix + ".part")
-    with zipfile.ZipFile(tmp_full, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        _add_tree(archive, app_dir, "TwitchTTS")
-    os.replace(tmp_full, full_zip)
-
-    tmp_update = update_zip.with_suffix(update_zip.suffix + ".part")
-    with zipfile.ZipFile(tmp_update, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for name in RUNTIME_FILES:
-            source = app_dir / name
-            if source.is_dir():
-                _add_tree(archive, source, name)
-            elif source.is_file():
-                archive.write(source, name)
-    os.replace(tmp_update, update_zip)
-    return full_zip, update_zip
+    archive_path = release_dir / f"TwitchTTS-v{version}-win64.zip"
+    tmp_path = archive_path.with_suffix(archive_path.suffix + ".part")
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        _add_tree(archive, app_dir, "TwitchTTS", exclude_top=EXCLUDED_TOP_LEVEL)
+        for arcname, source in extras:
+            archive.write(Path(source), (Path("TwitchTTS") / arcname).as_posix())
+    os.replace(tmp_path, archive_path)
+    return archive_path
 
 
 def write_update_manifest(
     root: Path,
     version: str,
-    update_zip: Path,
+    archive: Path,
     *,
     repo: str = DEFAULT_REPO,
     notes_ru: str = "",
     notes_en: str = "",
 ) -> Path:
-    update_zip = Path(update_zip)
+    archive = Path(archive)
     manifest = {
         "version": version,
         "url": (
-            f"https://github.com/{repo}/releases/download/v{version}/{update_zip.name}"
+            f"https://github.com/{repo}/releases/download/v{version}/{archive.name}"
         ),
-        "sha256": sha256_file(update_zip),
-        "size": update_zip.stat().st_size,
+        "sha256": sha256_file(archive),
+        "size": archive.stat().st_size,
         "notes_ru": notes_ru,
         "notes_en": notes_en,
     }
@@ -116,13 +139,13 @@ def write_update_manifest(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Собрать релизные zip и update.json")
+    parser = argparse.ArgumentParser(description="Собрать релизный архив и update.json")
     parser.add_argument("--version", default=load_version(ROOT), help="версия (по умолчанию из VERSION)")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub-репозиторий owner/name")
     parser.add_argument("--build", action="store_true", help="сначала выполнить build.ps1 -Clean")
     parser.add_argument("--notes-ru", default="", help="заметки к релизу (RU)")
     parser.add_argument("--notes-en", default="", help="заметки к релизу (EN)")
-    parser.add_argument("--manifest-only", action="store_true", help="не пересобирать архивы")
+    parser.add_argument("--manifest-only", action="store_true", help="не пересобирать архив")
     args = parser.parse_args(argv)
     if args.build:
         subprocess.run(
@@ -133,26 +156,25 @@ def main(argv: list[str] | None = None) -> int:
     dist_clean = ROOT / "dist_clean" / "TwitchTTS"
     release_dir = ROOT / "dist_release"
     version = str(args.version).strip().lstrip("v")
-    full_zip = release_dir / f"TwitchTTS-v{version}-win64.zip"
-    update_zip = release_dir / f"TwitchTTS-v{version}-update.zip"
+    archive = release_dir / f"TwitchTTS-v{version}-win64.zip"
     if not args.manifest_only:
-        full_zip, update_zip = build_release_archives(dist_clean, release_dir, version)
-    if not update_zip.is_file():
-        print(f"Нет архива обновления {update_zip}; сначала соберите релиз без --manifest-only.")
+        archive = build_release_archive(dist_clean, release_dir, version)
+    if not archive.is_file():
+        print(f"Нет релизного архива {archive}; сначала соберите релиз без --manifest-only.")
         return 1
     manifest_path = write_update_manifest(
         ROOT,
         version,
-        update_zip,
+        archive,
         repo=args.repo,
         notes_ru=args.notes_ru,
         notes_en=args.notes_en,
     )
-    print(f"Full archive:   {full_zip} ({full_zip.stat().st_size / 1024**3:.2f} GB)")
-    print(f"Update archive: {update_zip} ({update_zip.stat().st_size / 1024**3:.2f} GB)")
-    print(f"Manifest:       {manifest_path}")
+    print(f"Release archive: {archive} ({archive.stat().st_size / 1024**2:.1f} МБ)")
+    print(f"SHA-256:         {sha256_file(archive)}")
+    print(f"Manifest:        {manifest_path}")
     print(
-        "Дальше: загрузите оба архива в GitHub Release "
+        "Дальше: загрузите архив в GitHub Release "
         f"v{version} и закоммитьте update.json."
     )
     return 0

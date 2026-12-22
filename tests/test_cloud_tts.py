@@ -13,6 +13,8 @@ import httpx
 import numpy as np
 import pytest
 
+from helpers import requires_models
+
 from tts_app.tts.audio_utils import OUTPUT_RATE, pcm16_duration, pcm16_resample, wav_to_pcm16
 from tts_app.tts.providers import (
     AzureProvider,
@@ -629,6 +631,7 @@ def _chat_event(text: str, message_id: str) -> dict:
     }
 
 
+@requires_models
 def test_service_falls_back_to_local_when_cloud_fails(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"message": "fish exploded"})
@@ -701,6 +704,7 @@ def test_fish_unavailable_voice_hidden_but_kept_and_revived_by_calibration(tmp_p
     assert len(reloaded.catalog_entries()) == 1
 
 
+@requires_models
 def test_service_revoices_unavailable_voice_even_with_fallback_disabled(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, json={"message": "Reference not found"})
@@ -764,6 +768,7 @@ def test_service_reports_error_when_fallback_disabled(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@requires_models
 def test_server_provider_endpoints(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 

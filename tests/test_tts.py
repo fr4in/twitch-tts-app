@@ -7,11 +7,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tts_app import paths
+from helpers import requires_models
+
 from tts_app.tts.audio_utils import OUTPUT_RATE, float_to_pcm16_mono, pcm16_duration, pcm16_to_wav
 from tts_app.tts.registry import VoiceRegistry
-
-HAS_MODELS = (paths.MODELS_DIR / "supertonic-3").is_dir() and (paths.MODELS_DIR / "piper").is_dir()
 
 
 def test_resample_and_wav_header() -> None:
@@ -24,6 +23,7 @@ def test_resample_and_wav_header() -> None:
     assert len(wav) == len(pcm) + 44
 
 
+@requires_models
 def test_registry_catalog_lists_voices() -> None:
     registry = VoiceRegistry()
     aliases = set(registry.available_aliases())
@@ -35,7 +35,7 @@ def test_registry_catalog_lists_voices() -> None:
     assert registry.resolve("robot") is None
 
 
-@pytest.mark.skipif(not HAS_MODELS, reason="модели TTS не установлены")
+@requires_models
 def test_supertonic_synthesizes_pcm() -> None:
     registry = VoiceRegistry()
     t0 = time.time()
@@ -46,7 +46,7 @@ def test_supertonic_synthesizes_pcm() -> None:
     print(f"supertonic f1: {pcm16_duration(pcm):.2f}s audio за {elapsed:.2f}s")
 
 
-@pytest.mark.skipif(not HAS_MODELS, reason="модели TTS не установлены")
+@requires_models
 def test_piper_synthesizes_pcm_and_respects_stop() -> None:
     registry = VoiceRegistry()
     t0 = time.time()

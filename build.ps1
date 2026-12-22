@@ -88,16 +88,19 @@ if (-not (Test-Path $dist)) { throw "Build output not found: $dist" }
 Restore-DistRuntime
 
 # Models are not embedded into exe: copy once if missing (~680 MB).
-$modelsDst = Join-Path $dist "models"
-if (-not (Test-Path $modelsDst)) {
-    Write-Host "Copying TTS models next to exe..."
-    Copy-Item -Recurse -Force (Join-Path $root "models") $modelsDst
+# Clean builds for release never include models (see tools/release.py and install_models.ps1).
+if (-not $Clean) {
+    $modelsDst = Join-Path $dist "models"
+    if (-not (Test-Path $modelsDst)) {
+        Write-Host "Copying TTS models next to exe..."
+        Copy-Item -Recurse -Force (Join-Path $root "models") $modelsDst
+    }
 }
 
 if ($Clean) {
     Write-Host ""
-    Write-Host "Clean build (no config.json / users.json / data / logs): $dist\TwitchTTS.exe"
-    Write-Host "Add models\ separately if you zip it for another PC (already copied here if present)."
+    Write-Host "Clean build (no config.json / users.json / data / logs / models): $dist\TwitchTTS.exe"
+    Write-Host "Release archive without models: tools\release.py --build"
 } else {
     # First build on a clean machine: copy local settings and tokens from the repo.
     foreach ($file in @("config.json", "users.json")) {

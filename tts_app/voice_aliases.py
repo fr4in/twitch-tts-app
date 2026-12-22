@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 SUPERTONIC_VOICES = [f"F{i}" for i in range(1, 6)] + [f"M{i}" for i in range(1, 6)]
+PIPER_VOICES = ["natasha", "irina", "ruslan", "dmitri", "denis"]
 
 # Старые алиасы из voices.py. Пустая строка — голос удалён (онлайн gTTS).
 LEGACY_ALIASES = {

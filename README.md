@@ -12,9 +12,7 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 
 </div>
 
-<!-- Рекомендуется добавить реальный скриншот окна вместо баннера:
 ![Интерфейс Twitch TTS](docs/screenshot.png)
--->
 
 ---
 
@@ -27,10 +25,10 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 | **Чат и правила** | Команда `!tts` (настраивается), `!tts <голос> текст`, роли (`all`, `subscriber`, `vip`, `mod`, `broadcaster`), whitelist, персональные голоса, префикс «ник пишет:» |
 | **Режимы** | Озвучка по команде, все сообщения без команды или только первое сообщение зрителя |
 | **Защита** | Кулдауны, лимиты длины и очереди, пауза при быстром чате, автоостановка при серии ошибок синтеза |
-| **Голоса** | 15 локальных голосов (10 Supertonic 3 с настройкой скорости + 5 Piper) и случайный выбор из всех доступных |
+| **Голоса** | 15 локальных голосов (10 Supertonic 3 с настройкой скорости + 5 Piper) и случайный выбор из всех доступных; подсказка с командой установки, если модели ещё не скачаны |
 | **Облачный TTS** | Подключение внешних провайдеров с резервным переключением на локальный голос при сбое |
 | **Звук и контроль** | Пост-обработка речи (по умолчанию выключена), A/B-прослушивание, замер задержки в очереди и логах |
-| **Приложение** | Панель (обзор, голоса, пользователи, очередь, логи SSE, настройки), защита от второго экземпляра, миграция `config.json` / `users.json` |
+| **Приложение** | Панель (обзор, голоса, пользователи, очередь, логи SSE, настройки), защита от второго экземпляра, проверка и установка обновлений с GitHub, миграция `config.json` / `users.json` |
 
 ## Запуск из исходников
 
@@ -45,6 +43,9 @@ cd frontend
 npm install
 npm run build
 cd ..
+
+# локальные модели TTS (~0,7 ГБ, в git не входят)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install_models.ps1
 
 # запуск
 .\.venv\Scripts\python.exe main.py
@@ -97,15 +98,48 @@ cd ..
 
 ## Модели и облачный TTS
 
-Локальные модели складываются в `models/` (в git не входят):
+Локальные модели в релизный архив и git **не входят** (около 0,7 ГБ). Без них доступны только облачные TTS-сервисы. Чтобы включить 15 локальных голосов, откройте PowerShell в папке с `TwitchTTS.exe` (или в корне репозитория при запуске из исходников) и выполните одну команду:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1
+```
+
+В репозитории скрипт лежит в `tools\install_models.ps1`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install_models.ps1
+```
+
+Скрипт работает на встроенном Windows PowerShell 5.1 и не требует Python: скачивает закреплённые версии файлов с Hugging Face, проверяет SHA-256 каждого файла, кладёт их в `models\` рядом с exe и пропускает уже установленные файлы. После установки перезапустите приложение. Параметры: `-Only supertonic`, `-Only piper`, `-Force`, `-ModelsDir <путь>`.
+
+**Почему это безопасно:**
+
+- Локальные модели необязательны: приложение не скачивает их само и может работать только с облачными TTS-сервисами. Загрузка запускается только вручную вашей командой.
+- `install_models.ps1` — обычный текстовый скрипт из комплекта (лежит рядом с exe или в `tools\` репозитория): его можно открыть в Блокноте и построчно проверить.
+- Скачиваются только файлы моделей из официальных репозиториев Hugging Face — [supertone-oss-archive/supertonic-3](https://huggingface.co/supertone-oss-archive/supertonic-3) (4 ONNX-модели, 10 стилей голосов, служебные JSON) и [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) (5 голосов: ONNX + JSON), плюс `LICENSE`/`MODEL_CARD`. Среди них нет `.exe`, `.dll` и установщиков.
+- Каждый файл сверяется по SHA-256 с закреплённым значением; при несовпадении он не сохраняется.
+- Скрипт ничего не устанавливает в Windows и реестр, не создаёт служб и автозапуска, не отправляет ваши данные. Он только создаёт папку `models\` рядом с приложением — её можно удалить в любой момент.
+- `-ExecutionPolicy Bypass` в команде разрешает запуск только этого скрипта и не меняет политику PowerShell в системе.
+
+Если модели не найдены или не хватает части голосов, в разделе **«Голоса»** показывается компактный блок с той же командой, кнопкой **«Скопировать»**, списком недостающих голосов и ссылками на источники. Когда все 15 голосов на месте, блок скрывается.
+
+Итоговая структура:
 
 ```text
 models/
-├─ supertonic-3/   # onnx/, voice_styles/F1..F5, M1..M5, tts.json (~383 МБ)
-└─ piper/          # ru_RU-natasha-medium.onnx (+ .json), irina, ruslan, dmitri, denis (~60 МБ каждый)
+├─ supertonic-3/   # config.json, LICENSE, onnx/ (tts.json, unicode_indexer.json, 4 ONNX-модели), voice_styles/F1..F5, M1..M5 (~383 МБ)
+└─ piper/          # ru_RU-{natasha,irina,ruslan,dmitri,denis}-medium.onnx (+ .onnx.json, .MODEL_CARD) (~60 МБ на голос)
 ```
 
-> Лицензии: Supertonic 3 — OpenRAIL-M (репозиторий архивирован); Piper `natasha` — CC BY 4.0; для остальных голосов Piper лицензия в карточках не указана.
+| Модель / голос | Источник | Лицензия (по файлам в источнике) |
+| :--- | :--- | :--- |
+| Supertonic 3 (10 голосов) | [supertone-oss-archive/supertonic-3](https://huggingface.co/supertone-oss-archive/supertonic-3) | OpenRAIL-M (`models\supertonic-3\LICENSE`) |
+| Piper `natasha` | [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/natasha/medium) | CC BY 4.0 (SOVA TTS) |
+| Piper `dmitri`, `denis` | [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU) | CC0 |
+| Piper `ruslan` | [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/ruslan/medium) | CC BY-NC-SA 4.0 |
+| Piper `irina` | [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/irina/medium) | в `MODEL_CARD` не указана (`Unknown`) |
+
+Точные URL с закреплёнными коммитами и SHA-256 перечислены в `tools\install_models.ps1`; полные карточки голосов Piper сохраняются рядом с моделями (`*.MODEL_CARD`).
 
 **Облачные сервисы** (Fish Audio, ElevenLabs, OpenAI, Google Cloud TTS, Azure Speech, Edge TTS, Yandex SpeechKit) настраиваются в **Настройки → Облачные TTS-сервисы**. Ключи хранятся локально в `data/cloud_tts.json` и не попадают в `config.json`, логи и ответы API. Голоса подключаются в разделе **Голоса** (алиасы вида `fish_<имя>`, `elevenlabs_<имя>`, `openai_alloy`).
 
@@ -130,8 +164,12 @@ models/
 
 ```powershell
 .\build.ps1                           # сборка dist\TwitchTTS\TwitchTTS.exe (frontend + PyInstaller)
-.\.venv\Scripts\python.exe -m pytest  # тесты
+.\build.ps1 -Clean                    # чистая сборка dist_clean\TwitchTTS без config/data/logs/models
+.\.venv\Scripts\python.exe tools\release.py --build --notes-ru "Что нового"  # релизный архив + update.json
+.\.venv\Scripts\python.exe -m pytest  # тесты (без models/ тесты реального синтеза пропускаются)
 ```
+
+Релизный архив `dist_release\TwitchTTS-vX.Y.Z-win64.zip` содержит `TwitchTTS.exe`, `_internal\`, `install_models.ps1`, `MODELS.txt` и `LICENSE`; локальные модели в него не попадают. CI (`.github/workflows/ci.yml`) на `windows-latest` собирает фронтенд, запускает `svelte-check` и `pytest` без локальных моделей.
 
 <details>
 <summary><b>Структура проекта</b></summary>
@@ -157,7 +195,11 @@ tts_app/
 frontend/                   # Svelte 5 + TS + Vite + Tailwind v4
 overlay/index.html          # OBS Browser Source (vanilla JS + SSE)
 tools/fish_benchmark.py     # стенд для прослушивания и оценки голосов Fish Audio
-tools/release.py            # сборка релизных zip и update.json
+tools/install_models.ps1    # закреплённая загрузка моделей TTS с проверкой SHA-256
+tools/MODELS.txt            # краткая инструкция по моделям (кладётся в релизный архив)
+tools/release.py            # сборка релизного архива и update.json
+docs/screenshot.png         # скриншот интерфейса для README
+.github/                    # CI, шаблоны issue/PR
 update.json                 # манифест последней версии для автообновления
 models/                     # локальные модели TTS (не в git)
 tests/                      # pytest
@@ -179,14 +221,15 @@ tests/                      # pytest
   скачивается в фоне при запуске и устанавливается после полного закрытия
   приложения; плашка в этом режиме не показывается;
 - ручная кнопка **«Проверить обновления»** и заметки к новой версии;
-- загрузка архива обновления с проверкой SHA-256, распаковка во временную папку
-  и замена `TwitchTTS.exe` / `_internal` после выхода приложения (пользовательские
-  `config.json`, `data/`, `logs/` и `models/` сохраняются);
+- загрузка релизного архива `TwitchTTS-vX.Y.Z-win64.zip` с проверкой SHA-256,
+  распаковка во временную папку и замена `TwitchTTS.exe` / `_internal` после
+  выхода приложения (пользовательские `config.json`, `data/`, `logs/` и `models/`
+  сохраняются; `install_models.ps1`, `MODELS.txt` и `LICENSE` обновляются);
 - установка доступна только в собранной версии приложения (не при запуске из
   исходников).
 
-Манифест обновления лежит в корне репозитория (`update.json`), релизные архивы
-публикуются на странице Releases. Для подготовки релиза используйте
+Манифест обновления лежит в корне репозитория (`update.json`), релизный архив
+публикуется на странице Releases. Для подготовки релиза используйте
 `tools/release.py`. Для локальной проверки обновления можно указать другой URL
 манифеста через переменную окружения `TTS_UPDATE_URL`.
 
@@ -194,9 +237,11 @@ tests/                      # pytest
 
 - Это личный проект; код развивается с помощью ИИ-ассистента. API и внутренние
   форматы могут меняться без обратной совместимости, гарантии поддержки нет.
+  Issues и pull requests рассматриваются по возможности (best effort).
 - Код распространяется по лицензии **MIT** (см. `LICENSE`).
-- Локальные TTS-модели в репозиторий не входят и распространяются по своим
+- Локальные TTS-модели в репозиторий и релизный архив не входят; их можно
+  скачать скриптом `install_models.ps1`. Модели распространяются по своим
   лицензиям (Supertonic 3 — OpenRAIL-M, Piper — лицензии соответствующих
-  голосов).
+  голосов, см. `*.MODEL_CARD`).
 - Сообщения об уязвимостях — через приватный GitHub Security Advisory (см.
   `SECURITY.md`).

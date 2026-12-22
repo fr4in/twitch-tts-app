@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -11,7 +12,7 @@ from typing import Any, Iterator
 import httpx
 
 from .. import paths
-from ..voice_aliases import SUPERTONIC_VOICES, normalize_voice_alias
+from ..voice_aliases import PIPER_VOICES, SUPERTONIC_VOICES, normalize_voice_alias
 from .audio_utils import OUTPUT_RATE, pcm16_to_wav
 from .piper import PiperEngine
 from .providers import (
@@ -167,6 +168,35 @@ class VoiceRegistry:
             {"alias": alias, "label": catalog[alias].label}
             for alias in self.local_available_aliases()
         ]
+
+    def models_status(self) -> dict[str, Any]:
+        """Состояние локальных моделей для подсказки об установке в панели."""
+        supertonic_available = set(self.supertonic.available_voices())
+        missing_supertonic = [voice for voice in SUPERTONIC_VOICES if voice not in supertonic_available]
+        piper_available = set(self.piper.available_voices())
+        missing_piper = [voice for voice in PIPER_VOICES if voice not in piper_available]
+        script = "install_models.ps1" if getattr(sys, "frozen", False) else r"tools\install_models.ps1"
+        return {
+            "installed": not missing_supertonic and not missing_piper,
+            "command": f"powershell -NoProfile -ExecutionPolicy Bypass -File .\\{script}",
+            "missing_supertonic": missing_supertonic,
+            "missing_piper": missing_piper,
+            "total_supertonic": len(SUPERTONIC_VOICES),
+            "total_piper": len(PIPER_VOICES),
+            "total_voices": len(SUPERTONIC_VOICES) + len(PIPER_VOICES),
+            "sources": [
+                {
+                    "label": "Supertonic 3",
+                    "url": "https://huggingface.co/supertone-oss-archive/supertonic-3",
+                    "license": "OpenRAIL-M",
+                },
+                {
+                    "label": "Piper voices",
+                    "url": "https://huggingface.co/rhasspy/piper-voices",
+                    "license": "см. MODEL_CARD",
+                },
+            ],
+        }
 
     def choose_fallback_voice(self, preferred: str = "") -> str | None:
         local = self.local_available_aliases()

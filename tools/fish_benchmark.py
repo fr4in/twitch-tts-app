@@ -34,12 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tts_app.tts.audio_fx import PRESETS, process_pcm as process_audio_fx
+from tts_app.tts.audio_fx import PRESETS
+from tts_app.tts.audio_fx import process_pcm as process_audio_fx
 from tts_app.tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
-from tts_app.tts.fish_auto import (
-    DEFAULT_AUTO_PROFILE,
-    process_pcm as process_fish_pcm,
-)
+from tts_app.tts.fish_auto import DEFAULT_AUTO_PROFILE
+from tts_app.tts.fish_auto import process_pcm as process_fish_pcm
 from tts_app.tts.providers import (
     CloudTtsStore,
     FishProvider,

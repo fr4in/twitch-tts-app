@@ -9,11 +9,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from helpers import create_stub_models  # noqa: E402
+
 from tts_app.config import Config, ConfigStore  # noqa: E402
 from tts_app.events import EventBus  # noqa: E402
 from tts_app.service import TTSService  # noqa: E402
-
-from helpers import create_stub_models  # noqa: E402
 
 
 @pytest.fixture()

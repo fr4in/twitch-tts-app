@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import random
 import threading
-import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 

@@ -17,7 +17,14 @@ from tts_app.config import Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.server import create_app
 from tts_app.service import TTSService
-from tts_app.updater import UpdateError, UpdateManager, download_and_stage, fetch_manifest, is_newer, parse_version
+from tts_app.updater import (
+    UpdateError,
+    UpdateManager,
+    download_and_stage,
+    fetch_manifest,
+    is_newer,
+    parse_version,
+)
 
 
 def make_update_zip(*, top_folder: bool = False, extra: tuple[str, bytes] | None = None) -> bytes:

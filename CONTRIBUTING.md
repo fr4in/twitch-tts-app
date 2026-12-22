@@ -9,8 +9,9 @@ requests рассматриваются по возможности, без га
 # зависимости для тестов и сборки
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 
-# Python-тесты
+# Python-тесты и линтер
 .\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check .
 
 # фронтенд
 cd frontend

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import httpx
 import numpy as np
 import pytest
-
 from helpers import requires_models
 
 from tts_app.tts.audio_utils import OUTPUT_RATE, pcm16_duration, pcm16_resample, wav_to_pcm16

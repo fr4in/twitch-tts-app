@@ -103,7 +103,6 @@ def test_deesser_reduces_high_band_without_touching_low_voice() -> None:
 
 
 def test_analyze_and_build_profile_detects_fast_rate_and_clipping() -> None:
-    rate = OUTPUT_RATE
     samples = make_tone(1.0, 0.6, 440.0)
     pcm_array = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
     pcm_array[1000:1050] = 32767  # клиппинг
@@ -128,7 +127,6 @@ def test_analyze_and_build_profile_detects_fast_rate_and_clipping() -> None:
 
 
 def test_profile_selects_deesser_by_sibilance() -> None:
-    rate = OUTPUT_RATE
     high = to_pcm(make_tone(0.5, 0.2, 7000.0))
     low = to_pcm(make_tone(0.5, 0.2, 200.0))
     high_metrics = analyze_pcm(high, "тест")

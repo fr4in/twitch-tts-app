@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import webbrowser
-from pathlib import Path
 from typing import Any
 
 from . import __version__, paths

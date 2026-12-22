@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tts_app.config import Config, ConfigStore, DEFAULT_TWITCH_CLIENT_ID, public_config_dict
+from tts_app.config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore, public_config_dict
 from tts_app.events import EventBus
 from tts_app.server import create_app
 from tts_app.service import REFRESH_KEEPALIVE_AGE, TTSService

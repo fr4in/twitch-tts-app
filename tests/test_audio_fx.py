@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from tts_app.config import Config, ConfigStore, migrate_legacy_config
-from tts_app.tts.audio_fx import PRESETS, PRESET_KEYS, _trim_silence, process_pcm
+from tts_app.tts.audio_fx import PRESET_KEYS, PRESETS, _trim_silence, process_pcm
 from tts_app.tts.audio_utils import OUTPUT_RATE
 
 CEILING = 10.0 ** (-1.0 / 20.0)

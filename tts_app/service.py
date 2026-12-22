@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import queue
 import threading
@@ -14,19 +13,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, paths
-from .config import Config, ConfigStore, DEFAULT_TWITCH_CLIENT_ID, public_config_dict
-from .secrets import load_or_create_api_token
+from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore, public_config_dict
 from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
 from .models import TtsJob
 from .rules import evaluate_message
-from .tts.audio import list_output_devices, play_pcm, resolve_output_device
+from .secrets import load_or_create_api_token
+from .tts.audio import list_output_devices, play_pcm
 from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
 from .tts.providers import CloudTtsStore, VoiceUnavailableError
 from .tts.registry import VoiceRegistry
-from .updater import UpdateError, UpdateManager
 from .twitch.auth import (
     DEVICE_IDLE_STATUS,
     AuthError,
@@ -38,6 +36,7 @@ from .twitch.auth import (
 from .twitch.chat import parse_chat_event
 from .twitch.eventsub import EventSubClient
 from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
+from .updater import UpdateError, UpdateManager
 from .users import UserStore
 from .voice_aliases import normalize_voice_alias
 

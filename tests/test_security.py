@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tts_app.config import Config, ConfigStore, public_config_dict
+from tts_app.events import EventBus
 from tts_app.secrets import (
     decrypt_secret,
     encrypt_secret,
@@ -22,7 +23,6 @@ from tts_app.secrets import (
 )
 from tts_app.server import create_app
 from tts_app.service import TTSService
-from tts_app.events import EventBus
 from tts_app.tts.providers import CloudTtsStore, ProviderSettings
 from tts_app.tts.providers.base import CloudProvider
 from tts_app.twitch.auth import REQUIRED_SCOPES, TokenManager, TokenStore
@@ -501,8 +501,9 @@ def test_chat_queue_is_bounded_drops_oldest_and_logs(tmp_path: Path) -> None:
 
 
 def test_fish_rejects_oversized_stream(monkeypatch, tmp_path: Path) -> None:
-    import httpx
     import threading
+
+    import httpx
 
     from tts_app.tts.providers import FishProvider, ProviderError
     from tts_app.tts.providers import fish as fish_module

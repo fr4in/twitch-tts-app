@@ -7,6 +7,7 @@
 
 import json
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Optional
@@ -14,8 +15,6 @@ from unicodedata import normalize
 
 import numpy as np
 import onnxruntime as ort
-
-import re
 
 AVAILABLE_LANGS = ["en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi", "na"]
 

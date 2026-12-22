@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 
 import numpy as np
 import pytest
-
 from helpers import requires_models
 
 from tts_app.tts.audio_utils import OUTPUT_RATE, float_to_pcm16_mono, pcm16_duration, pcm16_to_wav

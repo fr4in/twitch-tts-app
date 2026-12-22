@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-
 from helpers import requires_models
 
 from tts_app.config import Config, ConfigStore

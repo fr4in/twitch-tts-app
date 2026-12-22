@@ -110,13 +110,20 @@ class EventSubClient:
         self._seen: OrderedDict[str, bool] = OrderedDict()
 
     def _set_state(self, state: str, message: str) -> None:
+        previous = self.state
         self.state = state
-        if self.state == "connected":
+        if state == "connected":
             log.info("[twitch] %s", message)
-        elif state in ("connecting", "reconnecting"):
-            log.info("[twitch] %s", message)
-        elif state in ("unauthorized", "error"):
+        elif state == "connecting":
+            if previous != "connecting":
+                log.info("[twitch] %s", message)
+        elif state == "reconnecting":
+            if previous != "reconnecting":
+                log.warning("[twitch] %s", message)
+        elif state == "unauthorized":
             log.warning("[twitch] %s", message)
+        elif state == "error":
+            log.error("[twitch] %s", message)
         if self.on_state is not None:
             try:
                 self.on_state(state, message)
@@ -153,7 +160,7 @@ class EventSubClient:
     async def _connect_loop(self, url: str, tokens: dict[str, Any], is_reconnect: bool) -> None:
         from websockets.asyncio.client import connect
 
-        if not is_reconnect:
+        if not is_reconnect and self.state != "reconnecting":
             self._set_state("connecting", f"Подключение к чату #{self.channel_login}…")
         async with connect(
             url,

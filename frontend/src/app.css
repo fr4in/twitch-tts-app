@@ -250,12 +250,11 @@ body {
   color: #ececf2;
 }
 .nav-item.active {
-  background: var(--accent-soft);
-  color: #d9c6ff;
-  box-shadow: inset 0 0 0 1px rgba(145, 70, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ececf2;
 }
 .nav-item.active svg {
-  color: #b48cff;
+  color: #c4a7ff;
 }
 
 .mono {

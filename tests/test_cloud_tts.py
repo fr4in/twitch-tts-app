@@ -25,6 +25,7 @@ from tts_app.tts.providers import (
     OpenAIProvider,
     ProviderError,
     ProviderSettings,
+    VoiceUnavailableError,
     YandexProvider,
 )
 from tts_app.tts.providers.fish import DEFAULT_SETTINGS
@@ -122,7 +123,8 @@ def test_fish_synthesize_request_and_pcm(tmp_path: Path) -> None:
     provider.update_voice("fish_vasya", {"speed": 1.2, "volume": 2, "latency": "balanced"})
 
     chunks = list(provider.synthesize("Привет, чат!", FISH_ID, __import__("threading").Event()))
-    assert b"".join(chunks) == pcm
+    out = b"".join(chunks)
+    assert out and out != pcm  # авто-чистка применяется к сырому PCM Fish
     assert provider.stats == {"spoken": 1, "failed": 0}
 
     assert seen["method"] == "POST"
@@ -571,12 +573,15 @@ def test_registry_includes_cloud_voices_only_when_configured(tmp_path: Path) -> 
     assert registry.is_cloud_alias("fish_vasya") is True
     assert registry.is_cloud_alias("natasha") is False
 
-    out = registry.synthesize_pcm("fish_vasya", "Привет")
-    assert out == pcm
+    long_text = "Съешь же ещё этих мягких французских булок, да выпей чаю."
+    out = registry.synthesize_pcm("fish_vasya", long_text)
+    assert out and out != pcm  # ленивая автокалибровка на длинной фразе + авто-чистка
     fish_provider = registry.get_provider("fish")
     assert fish_provider.latency_stats["last_ms"] > 0
     assert fish_provider.latency_stats["avg_ms"] > 0
-    assert registry.provider_describe("fish")["latency"]["last_ms"] > 0
+    described = registry.provider_describe("fish")
+    assert described["latency"]["last_ms"] > 0
+    assert described["library"][0]["auto"] is not None
 
 
 # --------------------------------------------------------------------------- Service / API
@@ -652,6 +657,80 @@ def test_service_falls_back_to_local_when_cloud_fails(tmp_path: Path) -> None:
             logs = [item["message"] for item in svc.ring_log.snapshot(200)]
             assert any("говорю локальным natasha" in line for line in logs)
             assert svc.stats["errors"] == 0
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_fish_unavailable_voice_hidden_but_kept_and_revived_by_calibration(tmp_path: Path) -> None:
+    state = {"missing": True}
+    pcm = make_pcm(0.2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["missing"]:
+            return httpx.Response(400, json={"message": "Reference not found"})
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    assert len(provider.catalog_entries()) == 1
+
+    with pytest.raises(VoiceUnavailableError):
+        list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+
+    # Голос не удалён из библиотеки, но скрыт из каталога и помечен недоступным.
+    assert provider.catalog_entries() == []
+    entry = provider.describe()["library"][0]
+    assert entry["unavailable"] is True
+    assert "Reference not found" in entry["unavailable_reason"]
+    assert entry["alias"] == "fish_vasya"
+
+    # После перезапуска флаг сохраняется.
+    reloaded = FishProvider(tmp_path, make_transport(handler))
+    reloaded.configure(enabled())
+    assert reloaded.catalog_entries() == []
+    assert reloaded.describe()["library"][0]["unavailable"] is True
+
+    # Успешная калибровка возвращает голос в каталог.
+    state["missing"] = False
+    revived = reloaded.calibrate_voice("fish_vasya")
+    assert revived["unavailable"] is False
+    assert revived["unavailable_reason"] == ""
+    assert len(reloaded.catalog_entries()) == 1
+
+
+def test_service_revoices_unavailable_voice_even_with_fallback_disabled(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"message": "Reference not found"})
+
+    svc = _cloud_service(tmp_path, handler, fallback=False)
+
+    async def scenario() -> None:
+        await svc.startup()
+        try:
+            svc.handle_chat_event(_chat_event("!tts fish_vasya привет", "msg-unavailable-1"))
+            deadline = time.time() + 20.0
+            job = None
+            while time.time() < deadline:
+                job = next((j for j in svc.jobs_snapshot() if j["id"] == "msg-unavailable-1"), None)
+                if job and job["status"] == "playing":
+                    break
+                time.sleep(0.05)
+            assert job is not None and job["status"] == "playing", job
+            assert job.get("fallback_from") == "fish_vasya"
+            assert job.get("fallback_voice")
+            assert "Reference not found" in (job.get("fallback_error") or "")
+            wav = svc.get_overlay_audio("msg-unavailable-1")
+            assert wav is not None and wav[:4] == b"RIFF"
+            # Голос скрыт из доступного каталога и случайного выбора, но остался в библиотеке.
+            assert "fish_vasya" not in svc.registry.available_aliases()
+            library = svc.registry.get_provider("fish").describe()["library"]
+            assert any(item["alias"] == "fish_vasya" and item["unavailable"] for item in library)
+            logs = [item["message"] for item in svc.ring_log.snapshot(200)]
+            assert any("недоступен" in line and "переозвучиваю" in line for line in logs)
+            svc.overlay_played("msg-unavailable-1")
         finally:
             await svc.shutdown()
 
@@ -752,7 +831,11 @@ def test_server_provider_endpoints(tmp_path: Path) -> None:
             json={"name": "Новый Голос", "voice_id": "1234567890abcdef1234567890abcdef"},
         )
         assert added.status_code == 200
-        assert any(item["alias"] == "fish_novyy_golos" for item in added.json()["library"])
+        added_entry = next(item for item in added.json()["library"] if item["alias"] == "fish_novyy_golos")
+        assert added_entry["auto"] is not None  # калибровка выполняется сразу при добавлении
+        calibrated = client.post("/api/tts/providers/fish/voices/fish_novyy_golos/calibrate")
+        assert calibrated.status_code == 200
+        assert client.post("/api/tts/providers/fish/voices/missing/calibrate").status_code == 404
         dup = client.post(
             "/api/tts/providers/fish/voices",
             json={"name": "Дубль", "voice_id": "1234567890abcdef1234567890abcdef"},

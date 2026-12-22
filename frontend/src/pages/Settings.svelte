@@ -25,11 +25,16 @@
   import { LEVEL_LABELS, LEVEL_ORDER } from '../lib/format'
   import type { Config, Level } from '../lib/types'
 
+  const RANDOM_VOICE = '__random_voice__'
+
   const FALLBACK: Config = {
     version: 2,
     channel: '',
     command: '!tts',
     default_voice: 'f1',
+    default_voice_random: false,
+    supertonic_speed: 0.9,
+    supertonic_speeds: {},
     server_port: 52741,
     twitch_client_id: 'ygcckbrf7xfdmd12gwh2uxcyrn7r1h',
     twitch_client_secret: '',
@@ -41,7 +46,9 @@
     audio: { output: 'device', device: null },
     audio_fx: { enabled: false, preset: 'level' },
     latency: { warn_enabled: true, warn_ms: 3000, show_after_each: false },
-    special_rules: { first_msg_without_command: false, first_msg_voice: '' },
+    special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
+    all_messages: { enabled: false },
+    fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5 },
     hotkeys: { enabled: false, start: '', stop: '', skip: '' },
     max_queue: 30,
   }
@@ -113,6 +120,24 @@
 
   function undoRemoveSecret(): void {
     clearClientSecret = false
+  }
+
+  function setDefaultVoiceChoice(value: string): void {
+    if (value === RANDOM_VOICE) {
+      draft.default_voice_random = true
+      return
+    }
+    draft.default_voice_random = false
+    draft.default_voice = value
+  }
+
+  function setFirstMsgVoiceChoice(value: string): void {
+    if (value === RANDOM_VOICE) {
+      draft.special_rules.first_msg_random = true
+      return
+    }
+    draft.special_rules.first_msg_random = false
+    draft.special_rules.first_msg_voice = value
   }
 
   async function save(): Promise<void> {
@@ -225,21 +250,43 @@
           <input id="set-channel" class="input" bind:value={draft.channel} placeholder="например, testchan" />
         </div>
         <div>
-          <label class="label mb-1.5 block" for="set-command">Команда</label>
-          <input id="set-command" class="input mono" bind:value={draft.command} placeholder="!tts" />
-        </div>
-        <div>
           <label class="label mb-1.5 block" for="set-default-voice">Голос по умолчанию</label>
-          <select id="set-default-voice" class="select" bind:value={draft.default_voice}>
+          <select
+            id="set-default-voice"
+            class="select"
+            value={draft.default_voice_random ? RANDOM_VOICE : draft.default_voice}
+            onchange={(event) => setDefaultVoiceChoice(event.currentTarget.value)}
+          >
+            <option value={RANDOM_VOICE}>Случайный голос</option>
             {#each availableVoices as voice}
               <option value={voice.alias}>{voice.label}</option>
             {/each}
           </select>
+          {#if draft.default_voice_random}
+            <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+              Случайный из всех доступных голосов — локальных и подключённых облачных. Личные голоса и голос, указанный в команде, не меняются.
+            </p>
+          {/if}
         </div>
-        <div>
-          <label class="label mb-1.5 block" for="set-max-queue">Максимум сообщений в очереди</label>
-          <input id="set-max-queue" type="number" min="1" max="500" class="input" bind:value={draft.max_queue} />
+      </div>
+      <div class="mt-4">
+        <div class="mb-1.5 flex items-center justify-between gap-3">
+          <label class="label block" for="set-command">Команда</label>
+          <div
+            class="flex items-center gap-2"
+            title="Озвучивать все сообщения без команды (команда остаётся для ручного выбора голоса)"
+          >
+            <span class="text-[11.5px] text-zinc-400">Без команды</span>
+            <Toggle checked={draft.all_messages.enabled} onchange={(value) => (draft.all_messages.enabled = value)} />
+          </div>
         </div>
+        <input
+          id="set-command"
+          class="input mono disabled:cursor-not-allowed disabled:opacity-40"
+          bind:value={draft.command}
+          placeholder="!tts"
+          disabled={draft.all_messages.enabled}
+        />
       </div>
       <div class="mt-4 flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
         <div>
@@ -316,15 +363,44 @@
           <select
             id="set-first-voice"
             class="select max-w-xs"
-            value={draft.special_rules.first_msg_voice}
-            onchange={(event) => (draft.special_rules.first_msg_voice = event.currentTarget.value)}
+            value={draft.special_rules.first_msg_random ? RANDOM_VOICE : draft.special_rules.first_msg_voice}
+            onchange={(event) => setFirstMsgVoiceChoice(event.currentTarget.value)}
           >
             <option value="">Как обычно</option>
+            <option value={RANDOM_VOICE}>Случайный голос</option>
             {#each availableVoices as voice}
               <option value={voice.alias}>{voice.label}</option>
             {/each}
           </select>
         </div>
+      </div>
+      <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <div class="max-w-[220px]">
+          <label class="label mb-1.5 block" for="set-max-queue">Максимум сообщений в очереди</label>
+          <input id="set-max-queue" type="number" min="1" max="500" class="input" bind:value={draft.max_queue} />
+        </div>
+        <div class="divider"></div>
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Автоматически замедлять озвучку при быстром чате</p>
+            <p class="text-[11.5px] text-zinc-500">
+              Если подходящих сообщений больше порога за {draft.fast_chat.window_sec} с — пауза между озвучками, лишние сообщения пропускаются, очередь не растёт. Когда темп спадает, всё снова озвучивается как обычно. Работает и с командой, и в режиме без команды.
+            </p>
+          </div>
+          <Toggle checked={draft.fast_chat.enabled} onchange={(value) => (draft.fast_chat.enabled = value)} />
+        </div>
+        {#if draft.fast_chat.enabled}
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="label mb-1.5 block" for="set-fast-threshold">Порог: сообщений за {draft.fast_chat.window_sec} с</label>
+              <input id="set-fast-threshold" type="number" min="1" max="1000" class="input" bind:value={draft.fast_chat.threshold} />
+            </div>
+            <div>
+              <label class="label mb-1.5 block" for="set-fast-pause">Пауза между озвучками, с</label>
+              <input id="set-fast-pause" type="number" min="0" max="120" class="input" bind:value={draft.fast_chat.pause_sec} />
+            </div>
+          </div>
+        {/if}
       </div>
     </section>
 

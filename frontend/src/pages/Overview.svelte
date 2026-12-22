@@ -14,8 +14,7 @@
   import { app } from '../lib/state.svelte'
   import {
     STATUS_LABELS,
-    botStateLabel,
-    botStateTone,
+    formatClock,
     formatMs,
     formatTime,
     jobTone,
@@ -23,22 +22,76 @@
     timingsBreakdown,
     voiceLabel,
   } from '../lib/format'
+  import type { LogItem } from '../lib/types'
+
+  interface ParsedLog {
+    ts: number
+    time: string
+    level: string
+    tag: string
+    text: string
+  }
 
   const status = $derived(app.status)
   const current = $derived(status?.current_job ?? null)
   const active = $derived(status?.active_jobs ?? [])
-  const recentJobs = $derived([...app.jobs].reverse().slice(0, 8))
-  const recentLogs = $derived(app.logs.slice(-8).reverse())
+  const queuedJobs = $derived(active.slice(0, 8))
   const voices = $derived(app.voices)
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
+  const command = $derived(app.config?.command || '!tts')
 
-  const toneDot: Record<string, string> = {
-    green: 'bg-emerald-400',
-    amber: 'bg-amber-400',
-    red: 'bg-rose-400',
-    gray: 'bg-zinc-500',
+  let nowMs = $state(Date.now())
+  $effect(() => {
+    if (!current) return
+    nowMs = Date.now()
+    const timer = window.setInterval(() => {
+      nowMs = Date.now()
+    }, 250)
+    return () => window.clearInterval(timer)
+  })
+
+  const isSpeaking = $derived(Boolean(current && current.play_started_at))
+  const durationMs = $derived(current ? Math.max(0, Number(current.duration_ms ?? 0)) : 0)
+  const positionMs = $derived.by(() => {
+    if (!current || !current.play_started_at) return 0
+    const elapsed = nowMs - Number(current.play_started_at) * 1000
+    return Math.min(durationMs, Math.max(0, elapsed))
+  })
+
+  function lowerFirst(text: string): string {
+    if (!text) return text
+    return text.charAt(0).toLowerCase() + text.slice(1)
   }
+
+  function parseLog(entry: LogItem): ParsedLog {
+    const match = /^\[([^\]]+)\]\s*([\s\S]*)$/.exec(entry.message)
+    if (!match) {
+      return { ts: entry.ts, time: entry.time, level: entry.level, tag: '', text: lowerFirst(entry.message) }
+    }
+    return {
+      ts: entry.ts,
+      time: entry.time,
+      level: entry.level,
+      tag: `[${match[1]}]`,
+      text: lowerFirst(match[2] ?? ''),
+    }
+  }
+
+  function logTextClass(entry: ParsedLog): string {
+    if (entry.level === 'error') return 'text-rose-300'
+    if (entry.level === 'warning') return 'text-amber-300'
+    return 'text-zinc-300'
+  }
+
+  function logTagClass(entry: ParsedLog): string {
+    if (entry.level === 'error') return 'text-rose-300/90'
+    if (entry.level === 'warning') return 'text-amber-300/90'
+    if (entry.tag === '[twitch]') return 'text-[#c4a7ff]'
+    return 'text-zinc-500'
+  }
+
+  const recentLogs = $derived(app.logs.slice(-8).reverse().map(parseLog))
 </script>
 
 <div class="mx-auto flex max-w-6xl flex-col gap-5">
@@ -87,17 +140,25 @@
 
   <!-- Сейчас играет -->
   <section class="card relative overflow-hidden p-5">
-    <div class="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-[#9146ff]/15 blur-3xl"></div>
-    <div class="flex items-start justify-between gap-4">
-      <div>
+    {#if isSpeaking}
+      <div class="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-[#9146ff]/15 blur-3xl"></div>
+    {/if}
+    <div class="relative flex flex-wrap items-start justify-between gap-4">
+      <div class="min-w-0 flex-1">
         <p class="text-xs font-medium uppercase tracking-wider text-zinc-500">Сейчас в озвучке</p>
         {#if current}
           <div class="mt-3 flex items-start gap-4">
-            <div class="flex h-12 items-end gap-[3px] pt-1">
-              {#each [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as index}
-                <span class="wave-bar" style={`animation-delay: ${index * 90}ms`}></span>
-              {/each}
-            </div>
+            {#if isSpeaking}
+              <div class="flex h-12 shrink-0 items-end gap-[3px] pt-1">
+                {#each [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as index}
+                  <span class="wave-bar" style={`animation-delay: ${index * 90}ms`}></span>
+                {/each}
+              </div>
+            {:else}
+              <div class="flex h-12 w-11 shrink-0 items-center justify-center rounded-2xl bg-white/[0.04] text-zinc-500">
+                <AudioLines size={22} />
+              </div>
+            {/if}
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-semibold text-zinc-100">{current.display_name || current.nick}</span>
@@ -127,7 +188,7 @@
               <p class="text-[15px] font-medium text-zinc-300">Тишина в эфире</p>
               <p class="text-xs text-zinc-500">
                 {#if status?.running}
-                  Бот слушает чат #{status.channel} — команда {app.config?.command || '!tts'} запустит озвучку.
+                  Бот слушает чат #{status.channel} — команда {command} запустит озвучку.
                 {:else}
                   Запустите бота, чтобы он начал читать чат.
                 {/if}
@@ -136,14 +197,14 @@
           </div>
         {/if}
       </div>
-      <div class="hidden shrink-0 sm:block">
-        <span class="chip" class:chip-green={botStateTone(status?.bot_state || 'stopped') === 'green'}>
-          <span
-            class="h-1.5 w-1.5 rounded-full {toneDot[botStateTone(status?.bot_state || 'stopped')]}"
-            class:pulse-dot={status?.bot_state === 'connected'}
-          ></span>
-          {botStateLabel(status?.bot_state || 'stopped')}
-        </span>
+      <div class="flex shrink-0 flex-col items-end gap-1.5 text-right">
+        <p class="mono flex items-baseline gap-1.5 text-[20px] font-semibold leading-none tabular-nums text-zinc-100">
+          <span>{formatClock(positionMs)}</span>
+          <span class="text-zinc-500">/ {formatClock(durationMs)}</span>
+        </p>
+        <p class="text-[11.5px] {isSpeaking ? 'text-[#c4a7ff]' : 'text-zinc-500'}">
+          {isSpeaking ? 'Говорит' : 'Ожидание'}
+        </p>
       </div>
     </div>
   </section>
@@ -151,7 +212,7 @@
   <!-- Статистика -->
   <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">
     <div class="card flex items-center gap-3 p-4">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-400/10 text-amber-300">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.02] text-amber-300">
         <ListMusic size={19} />
       </div>
       <div>
@@ -160,7 +221,7 @@
       </div>
     </div>
     <div class="card flex items-center gap-3 p-4">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-400/10 text-emerald-300">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.02] text-emerald-300">
         <Volume2 size={19} />
       </div>
       <div>
@@ -169,7 +230,7 @@
       </div>
     </div>
     <div class="card flex items-center gap-3 p-4">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-zinc-400/10 text-zinc-300">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.02] text-zinc-300">
         <SkipForward size={19} />
       </div>
       <div>
@@ -178,7 +239,7 @@
       </div>
     </div>
     <div class="card flex items-center gap-3 p-4">
-      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-400/10 text-rose-300">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.02] text-rose-300">
         <TriangleAlert size={19} />
       </div>
       <div>
@@ -189,19 +250,21 @@
   </section>
 
   <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
-    <!-- Последние сообщения -->
+    <!-- Очередь сообщений -->
     <section class="card flex flex-col p-4">
       <div class="mb-3 flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-zinc-200">Последние сообщения</h2>
+        <h2 class="text-sm font-semibold text-zinc-200">Очередь сообщений</h2>
         <button type="button" class="btn btn-ghost btn-sm" onclick={() => app.navigate('queue')}>
           Вся очередь <ArrowRight size={14} />
         </button>
       </div>
-      {#if recentJobs.length === 0}
-        <p class="py-7 text-center text-sm text-zinc-500">Сообщений пока не было</p>
+      {#if queuedJobs.length === 0}
+        <p class="py-4 text-center text-sm text-zinc-500">
+          Очередь пуста. Команда <span class="mono text-zinc-400">{command} &lt;текст&gt;</span> добавит сообщение в очередь.
+        </p>
       {:else}
         <ul class="flex flex-col gap-1.5">
-          {#each recentJobs as job (job.id)}
+          {#each queuedJobs as job (job.id)}
             <li class="flex items-center gap-3 rounded-xl px-2 py-1.5 hover:bg-white/[0.03]">
               <span class="chip chip-{jobTone(job.status)} w-[92px] justify-center">{STATUS_LABELS[job.status] || job.status}</span>
               <div class="min-w-0 flex-1">
@@ -233,18 +296,14 @@
         </button>
       </div>
       {#if recentLogs.length === 0}
-        <p class="py-7 text-center text-sm text-zinc-500">Логов пока нет</p>
+        <p class="py-4 text-center text-sm text-zinc-500">Логов пока нет</p>
       {:else}
         <ul class="mono flex flex-col gap-1 text-[11.5px] leading-relaxed">
           {#each recentLogs as entry, index (entry.ts + '-' + index)}
-            <li class="flex gap-2">
-              <span class="shrink-0 text-zinc-600">{entry.time}</span>
-              <span
-                class="min-w-0 break-words"
-                class:text-rose-300={entry.level === 'error'}
-                class:text-amber-300={entry.level === 'warning'}
-                class:text-zinc-300={entry.level !== 'error' && entry.level !== 'warning'}
-              >{entry.message}</span>
+            <li class="flex items-start gap-2">
+              <span class="w-[52px] shrink-0 tabular-nums text-zinc-600">{entry.time}</span>
+              <span class="w-[88px] shrink-0 truncate {logTagClass(entry)}" title={entry.tag}>{entry.tag}</span>
+              <span class="min-w-0 flex-1 break-words {logTextClass(entry)}">{entry.text}</span>
             </li>
           {/each}
         </ul>

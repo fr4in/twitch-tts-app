@@ -3,6 +3,9 @@
   "channel": "",
   "command": "!tts",
   "default_voice": "f1",
+  "default_voice_random": false,
+  "supertonic_speed": 0.9,
+  "supertonic_speeds": {},
   "server_port": 52741,
   "twitch_client_id": "ygcckbrf7xfdmd12gwh2uxcyrn7r1h",
   "twitch_client_secret": "",
@@ -45,7 +48,18 @@
   },
   "special_rules": {
     "first_msg_without_command": false,
-    "first_msg_voice": ""
+    "first_msg_voice": "",
+    "first_msg_random": false
+  },
+  "all_messages": {
+    "enabled": false
+  },
+  "fast_chat": {
+    "enabled": true,
+    "threshold": 5,
+    "window_sec": 10,
+    "pause_sec": 3,
+    "max_queue": 5
   },
   "hotkeys": {
     "enabled": false,

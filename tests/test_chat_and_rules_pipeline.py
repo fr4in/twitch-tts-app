@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -92,6 +93,79 @@ def test_handle_chat_event_whitelist_voice_and_first_msg(tmp_path: Path) -> None
         assert job.text == "viewer пишет: привет без команды"
         # пользователь уже виден -> второй раз не first-msg
         assert svc.users.get_user("viewer") is not None
+    finally:
+        svc.users.close()
+
+
+def test_service_combines_eventsub_and_irc_states_and_counts_connection_errors(tmp_path: Path) -> None:
+    svc = make_service(tmp_path)
+    try:
+        svc._bot_running = lambda: True  # type: ignore[method-assign]
+        svc._eventsub_state = "connecting"
+        svc._irc_state = "connecting"
+
+        svc._on_twitch_state("connected", "Чат #testchan подключён")
+        assert svc.bot_state == "reconnecting"  # EventSub готов, IRC ещё подключается
+
+        svc._on_irc_state("connected", "IRC подключён к #testchan")
+        assert svc.bot_state == "connected"
+
+        errors = svc.stats["errors"]
+        svc._on_irc_state("reconnecting", "IRC: соединение потеряно, переподключаюсь…")
+        assert svc.bot_state == "reconnecting"
+        assert svc.stats["errors"] == errors + 1
+
+        # Повторные попытки в том же эпизоде обрыва не увеличивают счётчик.
+        svc._on_irc_state("reconnecting", "IRC: соединение потеряно, переподключаюсь…")
+        assert svc.stats["errors"] == errors + 1
+
+        svc._on_irc_state("connected", "IRC подключён к #testchan")
+        assert svc.bot_state == "connected"
+
+        svc._on_twitch_state("reconnecting", "Соединение с Twitch потеряно")
+        assert svc.bot_state == "reconnecting"
+        assert svc.stats["errors"] == errors + 2
+
+        svc._on_twitch_state("connected", "Чат #testchan подключён")
+        assert svc.bot_state == "connected"
+    finally:
+        svc.users.close()
+
+
+def test_overlay_started_sets_playback_fields_and_clears_after_played(tmp_path: Path) -> None:
+    svc = make_service(tmp_path, allow_roles={"all": True})
+    try:
+        svc.handle_chat_event(make_event(nick="testchan", text="!tts привет", message_id="m30"))
+        job = svc.jobs_snapshot()[0]
+        svc._update_job(job["id"], status="playing", duration_ms=4200, play_started_at=None)
+        waiting = svc.get_status()["current_job"]
+        assert waiting is not None
+        assert waiting["duration_ms"] == 4200
+        assert waiting["play_started_at"] is None
+
+        svc.overlay_started(job["id"])
+        speaking = svc.get_status()["current_job"]
+        assert speaking is not None
+        assert isinstance(speaking["play_started_at"], float)
+        assert speaking["duration_ms"] == 4200
+
+        svc.overlay_played(job["id"])
+        assert svc.get_status()["current_job"] is None
+    finally:
+        svc.users.close()
+
+
+def test_service_applies_supertonic_speed_to_engine(tmp_path: Path) -> None:
+    svc = make_service(tmp_path, supertonic_speed=0.85, supertonic_speeds={"f1": 0.8})
+    try:
+        engine = svc.registry.supertonic
+        assert engine.speed == 0.85
+        assert engine.voice_speeds == {"F1": 0.8}
+        asyncio.run(svc.apply_config({"supertonic_speed": 1.1, "supertonic_speeds": {"m1": 1.0}}))
+        assert engine.speed == 1.1
+        # deep_merge сохраняет ранее настроенную скорость F1 и добавляет M1.
+        assert engine.voice_speeds == {"F1": 0.8, "M1": 1.0}
+        assert svc.store.get().supertonic_speed == 1.1
     finally:
         svc.users.close()
 

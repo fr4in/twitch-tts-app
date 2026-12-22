@@ -16,6 +16,7 @@
   } from '@lucide/svelte'
   import CloudVoiceCard from '../components/CloudVoiceCard.svelte'
   import FishVoiceSettings from '../components/FishVoiceSettings.svelte'
+  import SupertonicVoiceSettings from '../components/SupertonicVoiceSettings.svelte'
   import { app } from '../lib/state.svelte'
   import type { FishLibraryEntry, Voice } from '../lib/types'
 
@@ -124,12 +125,16 @@
     expandedAlias = expandedAlias === alias ? null : alias
   }
 
-  const defaultVoice = $derived(app.config?.default_voice ?? app.status?.default_voice ?? '')
+  const defaultVoiceSetting = $derived(app.config?.default_voice ?? app.status?.default_voice ?? '')
+  const defaultVoiceRandom = $derived(Boolean(app.config?.default_voice_random))
+  const defaultVoice = $derived(defaultVoiceRandom ? '' : defaultVoiceSetting)
   const loading = $derived(app.voiceTestLoading)
   const fishProvider = $derived(app.providers.find((provider) => provider.id === 'fish') ?? null)
   const fishEntries = $derived(
     new Map((fishProvider?.library ?? []).map((entry) => [entry.alias, entry])),
   )
+  const unavailableFish = $derived((fishProvider?.library ?? []).filter((entry) => entry.unavailable))
+  let checkingAlias = $state<string | null>(null)
 
   function providerName(engine: string): string {
     if (engine === 'supertonic') return 'Supertonic 3'
@@ -269,6 +274,25 @@
     return error instanceof Error ? error.message : String(error)
   }
 
+  async function retryUnavailable(alias: string): Promise<void> {
+    if (checkingAlias !== null) return
+    checkingAlias = alias
+    try {
+      const provider = await app.calibrateFishVoice(alias)
+      const stillUnavailable = Boolean(provider.library?.find((entry) => entry.alias === alias)?.unavailable)
+      await Promise.all([app.refreshProviders(), app.refreshVoices()])
+      app.toast(
+        stillUnavailable ? 'Голос всё ещё недоступен в Fish Audio' : `Голос ${alias} снова доступен`,
+        stillUnavailable ? 'error' : 'success',
+      )
+    } catch (error) {
+      await Promise.all([app.refreshProviders(), app.refreshVoices()])
+      app.toast(errorText(error), 'error')
+    } finally {
+      checkingAlias = null
+    }
+  }
+
   async function addFishVoice(): Promise<void> {
     const name = fishName.trim()
     const id = fishId.trim()
@@ -312,7 +336,7 @@
       </label>
     </div>
     <div class="shrink-0 chip chip-purple h-9 px-3">
-      <Check size={13} /> По умолчанию: {defaultVoice || '—'}
+      <Check size={13} /> По умолчанию: {defaultVoiceRandom ? 'случайный голос' : defaultVoiceSetting || '—'}
     </div>
   </section>
 
@@ -403,7 +427,7 @@
                 <tr class="border-b border-white/[0.04] align-middle last:border-0 hover:bg-white/[0.02]">
                   <td class="px-4 py-2">
                     <div class="flex items-center gap-1.5">
-                      {#if row.engine === 'fish' && row.fishEntry}
+                      {#if (row.engine === 'fish' && row.fishEntry) || row.engine === 'supertonic'}
                         <button
                           type="button"
                           class="rounded-lg p-1 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200"
@@ -466,11 +490,17 @@
                     </div>
                   </td>
                 </tr>
-                {#if expandedAlias === row.voice.alias && row.engine === 'fish' && row.fishEntry}
+                {#if expandedAlias === row.voice.alias && ((row.engine === 'fish' && row.fishEntry) || row.engine === 'supertonic')}
                   <tr class="border-b border-white/[0.04] bg-white/[0.015] last:border-0">
                     <td colspan="4" class="px-4 py-3">
                       <div class="pl-6">
-                        <FishVoiceSettings entry={row.fishEntry} />
+                        {#if row.engine === 'fish' && row.fishEntry}
+                          <FishVoiceSettings entry={row.fishEntry} />
+                        {:else if row.engine === 'supertonic'}
+                          <div class="max-w-xs">
+                            <SupertonicVoiceSettings alias={row.voice.alias} />
+                          </div>
+                        {/if}
                       </div>
                     </td>
                   </tr>
@@ -575,6 +605,11 @@
                       </p>
                     </div>
                   </div>
+                  {#if group.key === 'supertonic'}
+                    <div class="border-t border-white/[0.06] pt-3">
+                      <SupertonicVoiceSettings alias={row.voice.alias} />
+                    </div>
+                  {/if}
                   <div class="flex items-center gap-2">
                     <button
                       type="button"
@@ -614,6 +649,41 @@
         {/if}
       </section>
     {/each}
+  {/if}
+
+  {#if unavailableFish.length > 0}
+    <section class="card p-4">
+      <div class="mb-2 flex flex-wrap items-center gap-2">
+        <h2 class="text-sm font-semibold text-zinc-300">Недоступные голоса</h2>
+        <span class="chip chip-red">{unavailableFish.length}</span>
+        <p class="ml-auto text-[11px] text-zinc-500">
+          Скрыты из выбора и случайного голоса; библиотека сохранена
+        </p>
+      </div>
+      <div class="flex flex-col divide-y divide-white/[0.05]">
+        {#each unavailableFish as entry (entry.alias)}
+          <div class="flex flex-wrap items-center gap-3 py-2.5 opacity-55">
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-[13px] font-medium text-zinc-300">{entry.name}</p>
+              <p class="truncate text-[11px] text-zinc-500" title={entry.unavailable_reason || ''}>
+                <span class="mono">{entry.alias}</span>
+                · {entry.unavailable_reason || 'голос удалён или недоступен в Fish Audio'}
+              </p>
+            </div>
+            <span class="chip chip-red">Недоступен</span>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm"
+              disabled={checkingAlias !== null}
+              title="Проверить голос в Fish Audio заново"
+              onclick={() => retryUnavailable(entry.alias)}
+            >
+              {checkingAlias === entry.alias ? 'Проверка…' : 'Проверить'}
+            </button>
+          </div>
+        {/each}
+      </div>
+    </section>
   {/if}
 
   {#if app.voices.length === 0}

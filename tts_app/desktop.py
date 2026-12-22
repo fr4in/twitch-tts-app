@@ -264,6 +264,9 @@ def run_main(argv: list[str] | None = None) -> int:
     cfg = service.store.get()
     port = cfg.server_port
     url = f"http://127.0.0.1:{port}/"
+    # WebView2 кэширует index.html между пересборками; уникальный query заставляет
+    # загрузить свежую панель со ссылками на актуальные assets.
+    window_url = f"{url}?v={int(time.time())}"
     app = create_app(service)
     server = ServerThread(app, "127.0.0.1", port)
     try:
@@ -293,7 +296,7 @@ def run_main(argv: list[str] | None = None) -> int:
             quitting = threading.Event()
 
             def on_open_browser() -> None:
-                webbrowser.open(url)
+                webbrowser.open(window_url)
 
             def on_quit_tray(icon=None, item=None) -> None:
                 quitting.set()
@@ -313,7 +316,7 @@ def run_main(argv: list[str] | None = None) -> int:
                 _cleanup(service, hotkeys, server)
             return 0
         service.log.warning("[окно] pywebview недоступен (%s), открываю в браузере", exc)
-        webbrowser.open(url)
+        webbrowser.open(window_url)
         try:
             server.thread.join()
         except KeyboardInterrupt:
@@ -347,7 +350,7 @@ def run_main(argv: list[str] | None = None) -> int:
 
     def on_open() -> None:
         if not show_window():
-            webbrowser.open(url)
+            webbrowser.open(window_url)
 
     def on_quit(icon=None, item=None) -> None:
         state["quitting"] = True
@@ -372,7 +375,7 @@ def run_main(argv: list[str] | None = None) -> int:
         # а окно появляется по клику на иконку или при повторном запуске exe.
         window = webview.create_window(
             "Twitch TTS",
-            url,
+            window_url,
             width=1220,
             height=800,
             min_size=(980, 660),
@@ -397,7 +400,15 @@ def run_main(argv: list[str] | None = None) -> int:
         state["tray"] = tray
         tray.run_detached()
         state["tray_started"] = True
-        webview.start(gui="edgechromium")
+        # Постоянная папка WebView2: private_mode=True в pywebview использует
+        # TemporaryDirectory().name, который сразу удаляется сборщиком мусора,
+        # и окно иногда остаётся серым без запуска WebView2.
+        webview_data_dir = paths.DATA_DIR / "webview2"
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=str(webview_data_dir),
+        )
     except Exception as exc:  # noqa: BLE001
         service.log.warning("[окно] не удалось открыть окно приложения (%s)", exc)
         state["window"] = None

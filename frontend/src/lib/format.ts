@@ -41,6 +41,77 @@ export function botStateTone(state: string): 'green' | 'amber' | 'red' | 'gray' 
   return 'gray'
 }
 
+export function connectionStateLabel(state: string): string {
+  if (state === 'connected') return 'Подключено'
+  if (state === 'connecting' || state === 'reconnecting') return 'Переподключение'
+  return 'Отключено'
+}
+
+const HOTKEY_MODIFIERS: Record<string, string> = {
+  ctrl: 'Ctrl',
+  control: 'Ctrl',
+  alt: 'Alt',
+  shift: 'Shift',
+  win: 'Win',
+  super: 'Win',
+}
+
+const HOTKEY_KEYS: Record<string, string> = {
+  space: 'Space',
+  enter: 'Enter',
+  return: 'Enter',
+  tab: 'Tab',
+  esc: 'Esc',
+  escape: 'Esc',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  del: 'Delete',
+  insert: 'Insert',
+  home: 'Home',
+  end: 'End',
+  pgup: 'PgUp',
+  pageup: 'PgUp',
+  pgdn: 'PgDn',
+  pagedown: 'PgDn',
+  left: '←',
+  up: '↑',
+  right: '→',
+  down: '↓',
+  plus: '+',
+  minus: '-',
+  comma: ',',
+  period: '.',
+}
+
+export function formatHotkey(value: string | null | undefined): string {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  const parts = raw
+    .split('+')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+  if (parts.length === 0) return ''
+  const key = parts[parts.length - 1]
+  let keyLabel = ''
+  const numpad = /^(?:kp_|num)(\d)$/.exec(key)
+  if (numpad) keyLabel = `Num ${numpad[1]}`
+  else if (/^f([1-9]|1[0-9]|2[0-4])$/.test(key)) keyLabel = key.toUpperCase()
+  else if (key.length === 1) keyLabel = key.toUpperCase()
+  else keyLabel = HOTKEY_KEYS[key] || key.charAt(0).toUpperCase() + key.slice(1)
+  const mods = parts
+    .slice(0, -1)
+    .map((part) => HOTKEY_MODIFIERS[part] || part.charAt(0).toUpperCase() + part.slice(1))
+  return [...mods, keyLabel].join('+')
+}
+
+export function formatClock(ms: number | null | undefined): string {
+  const value = Number.isFinite(Number(ms)) ? Math.max(0, Number(ms)) : 0
+  const totalSeconds = Math.floor(value / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
 export function jobTone(status: string): 'green' | 'amber' | 'red' | 'gray' | 'purple' {
   if (status === 'done') return 'green'
   if (status === 'playing') return 'purple'

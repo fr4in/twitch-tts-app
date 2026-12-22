@@ -9,7 +9,7 @@ import queue
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +23,7 @@ from .rules import evaluate_message
 from .tts.audio import list_output_devices, play_pcm, resolve_output_device
 from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
-from .tts.providers import CloudTtsStore
+from .tts.providers import CloudTtsStore, VoiceUnavailableError
 from .tts.registry import VoiceRegistry
 from .twitch.auth import (
     DEVICE_IDLE_STATUS,
@@ -45,6 +45,9 @@ MAX_HISTORY_JOBS = 120
 MAX_OVERLAY_AUDIO = 40
 OVERLAY_AUDIO_TTL = 900.0
 MAX_CHAT_QUEUE = 1000
+FAST_CHAT_LOG_INTERVAL = 5.0
+SYNTH_ERROR_WINDOW = 60.0
+SYNTH_ERROR_LIMIT = 3
 # Публичный refresh-токен Twitch живёт 30 дней, но каждый refresh выдаёт новый
 # токен с новым сроком. Фоновое продление раз в 6 часов не даёт сессии истечь,
 # пока приложение запущено (в том числе в трее).
@@ -89,6 +92,7 @@ class TTSService:
             transport=http_transport,
             provider_settings=self.cloud_store.get(),
         )
+        self._apply_supertonic_speeds(self.store.get())
         self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
         self._auth_transport = auth_transport
 
@@ -106,6 +110,10 @@ class TTSService:
 
         self.bot_state = "stopped"
         self.bot_message = "Бот остановлен"
+        self._eventsub_state = "stopped"
+        self._eventsub_message = ""
+        self._irc_state = "stopped"
+        self._irc_message = ""
 
         self.gen_queue: queue.Queue = queue.Queue()
         self.play_queue: queue.Queue = queue.Queue()
@@ -120,6 +128,12 @@ class TTSService:
         self._current_play_job: str | None = None
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
+        self._fast_chat_times: deque[float] = deque()
+        self._fast_chat_skips = 0
+        self._fast_chat_last_log_at = 0.0
+        self._last_voiced_at: float | None = None
+        self._synthesis_error_times: deque[float] = deque()
+        self._emergency_stop_scheduled = False
 
         self.stats: dict[str, Any] = {
             "accepted": 0,
@@ -286,8 +300,13 @@ class TTSService:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
             self.bus.bind_loop(self._loop)
+        self._reset_chat_guards()
         self._start_workers()
         self.log.info("[бот] запуск для канала #%s", cfg.channel)
+        self._eventsub_state = "connecting"
+        self._eventsub_message = "Подключение к Twitch…"
+        self._irc_state = "connecting"
+        self._irc_message = "Подключение к IRC…"
         self._set_bot_state("connecting", "Подключение к Twitch…")
         self._chat_queue = asyncio.Queue(maxsize=MAX_CHAT_QUEUE)
         self._chat_consumer_task = asyncio.create_task(
@@ -337,7 +356,12 @@ class TTSService:
             self.first_msg_resolver.set_connected(False)
 
     async def _run_irc(self, token_manager: TokenManager, channel: str) -> None:
-        client = IrcFirstMsgClient(token_manager, channel, self.first_msg_resolver)
+        client = IrcFirstMsgClient(
+            token_manager,
+            channel,
+            self.first_msg_resolver,
+            on_state=self._on_irc_state,
+        )
         try:
             await client.run()
         except asyncio.CancelledError:
@@ -378,8 +402,53 @@ class TTSService:
             except Exception as exc:  # noqa: BLE001
                 self.log.exception("[twitch] ошибка обработки сообщения: %s", exc)
 
+    def _apply_component_state(self, source: str, state: str, message: str) -> None:
+        if source == "eventsub":
+            previous, self._eventsub_state, self._eventsub_message = (
+                self._eventsub_state,
+                state,
+                message,
+            )
+        else:
+            previous, self._irc_state, self._irc_message = (
+                self._irc_state,
+                state,
+                message,
+            )
+        failure_states = ("reconnecting", "error", "unauthorized")
+        if state in failure_states and previous not in failure_states:
+            # Считаем один сбой на эпизод, а не каждую попытку переподключения.
+            self.stats["errors"] += 1
+        self._recompute_bot_state()
+
     def _on_twitch_state(self, state: str, message: str) -> None:
-        self._set_bot_state(state, message)
+        self._apply_component_state("eventsub", state, message)
+
+    def _on_irc_state(self, state: str, message: str) -> None:
+        self._apply_component_state("irc", state, message)
+
+    def _recompute_bot_state(self) -> None:
+        if not self._bot_running():
+            return
+        es_state = self._eventsub_state
+        if es_state in ("connecting", "reconnecting", "unauthorized", "error"):
+            self._set_bot_state(
+                es_state, self._eventsub_message or "Подключение к Twitch…"
+            )
+            return
+        if es_state == "connected":
+            irc_state = self._irc_state
+            if irc_state in ("connecting", "reconnecting", "unauthorized", "error"):
+                # Основной канал EventSub работает, но IRC для first-msg ещё не готов.
+                self._set_bot_state(
+                    "reconnecting", self._irc_message or "IRC: переподключение…"
+                )
+            else:
+                self._set_bot_state(
+                    "connected", self._eventsub_message or "Чат подключён"
+                )
+            return
+        self._set_bot_state(es_state or "connecting", self._eventsub_message)
 
     async def _stop_twitch_task(self) -> None:
         tasks = [
@@ -412,6 +481,11 @@ class TTSService:
         was_running = self._bot_running() or self.bot_state not in ("stopped",)
         await self._stop_twitch_task()
         self.skip(announce=False)
+        self._reset_chat_guards()
+        self._eventsub_state = "stopped"
+        self._eventsub_message = ""
+        self._irc_state = "stopped"
+        self._irc_message = ""
         if was_running:
             self.log.info("[бот] остановлен")
         self._set_bot_state("stopped", "Бот остановлен")
@@ -571,6 +645,7 @@ class TTSService:
             patch.pop("twitch_client_secret", None)
         old = self.store.get()
         new = self.store.update(patch)
+        self._apply_supertonic_speeds(new)
         self._publish("config", public_config_dict(new))
         self.log.info("[настройки] сохранены")
         for listener in list(self._config_listeners):
@@ -600,6 +675,15 @@ class TTSService:
         return new
 
     # ------------------------------------------------------------------ облачные TTS
+
+    def _apply_supertonic_speeds(self, cfg: Config) -> None:
+        engine = self.registry.supertonic
+        engine.speed = float(cfg.supertonic_speed)
+        engine.voice_speeds = {
+            alias.upper(): float(speed)
+            for alias, speed in cfg.supertonic_speeds.items()
+            if alias
+        }
 
     def _apply_cloud_settings(self) -> None:
         self.registry.configure_cloud(self.cloud_store.get())
@@ -669,6 +753,30 @@ class TTSService:
         entry = provider.add_voice(name, voice_id)
         self.registry.refresh_catalog()
         self.log.info("[облако] Fish Audio: добавлен голос «%s» (%s)", entry["name"], entry["alias"])
+        try:
+            # Новый голос сразу получает авто-профиль; если Fish недоступен,
+            # остаётся безопасная чистка по умолчанию и калибровка при первом синтезе.
+            profile_entry = provider.calibrate_voice(entry["alias"])
+            self.log.info(
+                "[облако] Fish Audio: автонастройка «%s» — скорость %.2f×, громкость %.1f дБ",
+                entry["name"],
+                float(profile_entry["settings"]["speed"]),
+                float(profile_entry["settings"]["volume"]),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "[облако] Fish Audio: автокалибровка «%s» не удалась: %s",
+                entry["name"],
+                exc,
+            )
+        self.publish_status()
+        return self.registry.provider_describe("fish")
+
+    def calibrate_fish_voice(self, alias: str) -> dict[str, Any]:
+        provider = self.registry.get_provider("fish")
+        provider.calibrate_voice(alias)
+        self.registry.refresh_catalog()
+        self.log.info("[облако] Fish Audio: голос «%s» перекалиброван", alias)
         self.publish_status()
         return self.registry.provider_describe("fish")
 
@@ -688,6 +796,28 @@ class TTSService:
         return self.registry.provider_describe("fish")
 
     # ------------------------------------------------------------------ chat pipeline
+
+    def _reset_chat_guards(self) -> None:
+        self._fast_chat_times.clear()
+        self._fast_chat_skips = 0
+        self._fast_chat_last_log_at = 0.0
+        self._last_voiced_at = None
+        self._synthesis_error_times.clear()
+        self._emergency_stop_scheduled = False
+
+    def _skip_fast_message(self, event_time: float) -> None:
+        self.stats["skipped"] += 1
+        self._fast_chat_skips += 1
+        if (
+            self._fast_chat_last_log_at <= 0.0
+            or event_time - self._fast_chat_last_log_at >= FAST_CHAT_LOG_INTERVAL
+        ):
+            self.log.info(
+                "[бот] чат слишком быстрый: пропущено %d сообщений", self._fast_chat_skips
+            )
+            self._fast_chat_last_log_at = event_time
+            self._fast_chat_skips = 0
+            self.publish_status()
 
     def handle_chat_event(
         self,
@@ -725,17 +855,46 @@ class TTSService:
         if not decision.accepted:
             return
 
+        event_time = float(received_at) if received_at is not None else time.time()
+        effective_limit = cfg.max_queue
+        fast_mode = False
+        fast_cfg = cfg.fast_chat
+        if fast_cfg.enabled:
+            self._fast_chat_times.append(event_time)
+            cutoff = event_time - float(fast_cfg.window_sec)
+            while self._fast_chat_times and self._fast_chat_times[0] < cutoff:
+                self._fast_chat_times.popleft()
+            fast_mode = len(self._fast_chat_times) > fast_cfg.threshold
+            if fast_mode:
+                effective_limit = fast_cfg.max_queue
+                pause = float(fast_cfg.pause_sec)
+                if (
+                    pause > 0
+                    and self._last_voiced_at is not None
+                    and event_time - self._last_voiced_at < pause
+                ):
+                    self._skip_fast_message(event_time)
+                    return
+        elif self._fast_chat_times:
+            self._fast_chat_times.clear()
+
         pending = self.gen_queue.qsize() + self.play_queue.qsize()
-        if pending >= cfg.max_queue:
-            self.stats["skipped"] += 1
-            self.log.info(
-                "[бот] %s: очередь переполнена (%d), сообщение пропущено", msg.nick, cfg.max_queue
-            )
-            self.publish_status()
+        if pending >= effective_limit:
+            if fast_mode:
+                self._skip_fast_message(event_time)
+            else:
+                self.stats["skipped"] += 1
+                self.log.info(
+                    "[бот] %s: очередь переполнена (%d), сообщение пропущено",
+                    msg.nick,
+                    effective_limit,
+                )
+                self.publish_status()
             return
 
-        now = float(received_at) if received_at is not None else time.time()
+        now = event_time
         self.last_used[msg.nick.lower()] = now
+        self._last_voiced_at = now
         job_id = msg.message_id or uuid.uuid4().hex[:12]
         cancel_event = threading.Event()
         job = TtsJob(
@@ -872,12 +1031,17 @@ class TTSService:
 
     def overlay_started(self, job_id: str) -> None:
         """Overlay сообщил, что реально начал воспроизводить фразу."""
+        now = time.time()
         with self._jobs_lock:
             entry = self.jobs.get(job_id)
             if entry is None or entry.get("status") != "playing":
                 return
-            created_at = float(entry.get("created_at") or time.time())
-        self._record_first_sound(job_id, (time.time() - created_at) * 1000.0)
+            created_at = float(entry.get("created_at") or now)
+            if not entry.get("play_started_at"):
+                entry["play_started_at"] = now
+                entry["updated_at"] = now
+        self._record_first_sound(job_id, (now - created_at) * 1000.0)
+        self.publish_status()
 
     def _fallback_voice_for(self, voice: str) -> str | None:
         """Локальный голос для резерва, если отказал облачный синтез."""
@@ -888,6 +1052,39 @@ class TTSService:
             return None
         preferred = settings.fallback_voice or self.store.get().default_voice
         return self.registry.choose_fallback_voice(preferred)
+
+    def _record_synthesis_error(self, message: str) -> None:
+        now = time.time()
+        self._synthesis_error_times.append(now)
+        cutoff = now - SYNTH_ERROR_WINDOW
+        while self._synthesis_error_times and self._synthesis_error_times[0] < cutoff:
+            self._synthesis_error_times.popleft()
+        if self._emergency_stop_scheduled or len(self._synthesis_error_times) < SYNTH_ERROR_LIMIT:
+            return
+        self._emergency_stop_scheduled = True
+        reason = (
+            f"частые ошибки синтеза ({len(self._synthesis_error_times)} за "
+            f"{int(SYNTH_ERROR_WINDOW)} с): {message[:200]}"
+        )
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._emergency_stop(reason), loop)
+        else:
+            self.log.error("[бот] остановлен: %s", reason)
+            self._set_bot_state("error", f"Остановлен: {reason}")
+
+    async def _emergency_stop(self, reason: str) -> None:
+        try:
+            await self._stop_twitch_task()
+        except Exception:
+            pass
+        self.skip(announce=False)
+        self._eventsub_state = "stopped"
+        self._eventsub_message = ""
+        self._irc_state = "stopped"
+        self._irc_message = ""
+        self.log.error("[бот] остановлен: %s", reason)
+        self._set_bot_state("error", f"Остановлен: {reason}")
 
     def _generation_loop(self) -> None:
         while not self._workers_stop.is_set():
@@ -907,20 +1104,41 @@ class TTSService:
             try:
                 pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
             except Exception as exc:  # noqa: BLE001
+                unavailable = isinstance(exc, VoiceUnavailableError)
+                if not unavailable:
+                    self._record_synthesis_error(str(exc))
                 fallback_voice = self._fallback_voice_for(job.voice)
+                if fallback_voice is None and unavailable:
+                    # Голос удалён/недоступен у провайдера: переозвучиваем локальным
+                    # голосом даже если общий резерв облака выключен.
+                    settings = self.cloud_store.get()
+                    preferred = settings.fallback_voice or self.store.get().default_voice
+                    fallback_voice = self.registry.choose_fallback_voice(preferred)
                 if fallback_voice is None:
                     self.stats["errors"] += 1
                     self.log.error("[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc)
                     self._update_job(job.id, status="error", error=str(exc))
+                    if unavailable:
+                        self._publish("providers", {})
                     self.publish_status()
                     continue
-                self.log.warning(
-                    "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
-                    job.nick,
-                    job.voice,
-                    exc,
-                    fallback_voice,
-                )
+                if unavailable:
+                    self.log.warning(
+                        "[озвучка] %s: голос %s недоступен (%s) — переозвучиваю голосом %s",
+                        job.nick,
+                        job.voice,
+                        exc,
+                        fallback_voice,
+                    )
+                    self._publish("providers", {})
+                else:
+                    self.log.warning(
+                        "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
+                        job.nick,
+                        job.voice,
+                        exc,
+                        fallback_voice,
+                    )
                 try:
                     pcm = self.registry.synthesize_pcm(fallback_voice, job.text, job.cancel_event)
                 except Exception as exc2:  # noqa: BLE001
@@ -1018,11 +1236,15 @@ class TTSService:
             timing_fields: dict[str, Any] = (
                 {"engine": engine, "timings": timings} if timings else {}
             )
+            duration_ms = max(0, int(round((len(pcm) / 2.0 / OUTPUT_RATE) * 1000.0)))
+            playback_fields = {"duration_ms": duration_ms, "play_started_at": None}
 
             if cfg.audio.output == "overlay":
                 wav = pcm16_to_wav(pcm, OUTPUT_RATE)
                 self._store_overlay_audio(job_id, wav)
-                self._update_job(job_id, status="playing", **timing_fields)
+                self._update_job(
+                    job_id, status="playing", **playback_fields, **timing_fields
+                )
                 self._current_play_job = job_id
                 self._publish(
                     "overlay_play",
@@ -1033,7 +1255,7 @@ class TTSService:
                 self.publish_status()
                 continue
 
-            self._update_job(job_id, status="playing", **timing_fields)
+            self._update_job(job_id, status="playing", **playback_fields, **timing_fields)
             self._current_play_job = job_id
             if timings:
                 self._announce_latency(job_entry, engine, timings)
@@ -1041,8 +1263,11 @@ class TTSService:
             job_info = self._job_public(job_id) or job_entry
 
             def on_started() -> None:
-                created_at = float(job_info.get("created_at") or time.time())
-                self._record_first_sound(job_id, (time.time() - created_at) * 1000.0)
+                now = time.time()
+                self._update_job(job_id, play_started_at=now)
+                created_at = float(job_info.get("created_at") or now)
+                self._record_first_sound(job_id, (now - created_at) * 1000.0)
+                self.publish_status()
 
             try:
                 finished = play_pcm(

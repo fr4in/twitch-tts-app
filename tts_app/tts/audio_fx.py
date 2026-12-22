@@ -131,12 +131,15 @@ def _trim_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     peak_rms = float(np.max(rms))
     if peak_rms <= 1e-7:
         return samples
-    threshold = max(peak_rms * 0.02, _db_to_linear(-50.0))
+    # Порог должен ловить тихие окончания слов: 2% от пика (~-34 дБ)
+    # обрезали тихие хвосты фраз. Берём ~-50 дБ от пика и пол -70 dBFS,
+    # а после последнего активного кадра оставляем 150 мс естественного хвоста.
+    threshold = max(peak_rms * 0.003, _db_to_linear(-70.0))
     active = np.flatnonzero(rms >= threshold)
     if len(active) == 0:
         return samples
-    lead = int(sample_rate * 0.030)
-    tail = int(sample_rate * 0.080)
+    lead = int(sample_rate * 0.040)
+    tail = int(sample_rate * 0.150)
     start = max(0, int(active[0]) * frame - lead)
     end = min(len(samples), (int(active[-1]) + 1) * frame + tail)
     if end - start < frame:

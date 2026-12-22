@@ -314,9 +314,18 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     @app.post("/api/tts/providers/fish/voices")
     async def api_fish_voice_add(body: FishVoiceBody) -> dict[str, Any]:
         try:
-            return svc.add_fish_voice(body.name, body.voice_id)
+            return await asyncio.to_thread(svc.add_fish_voice, body.name, body.voice_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tts/providers/fish/voices/{alias}/calibrate")
+    async def api_fish_voice_calibrate(alias: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(svc.calibrate_fish_voice, alias)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.delete("/api/tts/providers/fish/voices/{alias}")
     async def api_fish_voice_remove(alias: str) -> dict[str, Any]:
@@ -526,7 +535,11 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         index_file = web_dist / "index.html"
         if index_file.is_file():
             return _with_session_cookie(
-                FileResponse(index_file, media_type="text/html; charset=utf-8")
+                FileResponse(
+                    index_file,
+                    media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-store, max-age=0"},
+                )
             )
         return _with_session_cookie(
             HTMLResponse(
@@ -536,6 +549,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
                 "<p>Выполните <code>npm install &amp;&amp; npm run build</code> в папке <code>frontend</code> "
                 "(или запустите <code>build.ps1</code>).</p></body></html>",
                 status_code=200,
+                headers={"Cache-Control": "no-store, max-age=0"},
             )
         )
 

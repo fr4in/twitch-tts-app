@@ -111,6 +111,10 @@ class AppState {
     source.addEventListener('users', () => {
       void this.refreshUsers()
     })
+    source.addEventListener('providers', () => {
+      void this.refreshProviders()
+      void this.refreshVoices()
+    })
     source.addEventListener('latency', (event) => {
       try {
         const data = JSON.parse((event as MessageEvent).data) as {
@@ -302,6 +306,15 @@ class AppState {
     return provider
   }
 
+  async calibrateFishVoice(alias: string): Promise<ProviderInfo> {
+    const provider = await api<ProviderInfo>(
+      `/api/tts/providers/fish/voices/${encodeURIComponent(alias)}/calibrate`,
+      { method: 'POST' },
+    )
+    this.replaceProvider(provider)
+    return provider
+  }
+
   async patchConfig(patch: Record<string, unknown>): Promise<Config> {
     const cfg = await api<Config>('/api/config', { method: 'PATCH', body: JSON.stringify(patch) })
     this.config = cfg
@@ -384,6 +397,8 @@ class AppState {
       await audio.play()
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
+      void this.refreshProviders()
+      void this.refreshVoices()
     } finally {
       this.voiceTestLoading = null
     }
@@ -391,7 +406,7 @@ class AppState {
 
   async setDefaultVoice(voice: string): Promise<void> {
     try {
-      await this.patchConfig({ default_voice: voice })
+      await this.patchConfig({ default_voice: voice, default_voice_random: false })
       this.toast('Голос по умолчанию изменён', 'success')
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')

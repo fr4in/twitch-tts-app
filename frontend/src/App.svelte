@@ -22,7 +22,7 @@
   import Logs from './pages/Logs.svelte'
   import SettingsPage from './pages/Settings.svelte'
   import { app, type PageId } from './lib/state.svelte'
-  import { botStateLabel, botStateTone } from './lib/format'
+  import { botStateTone, connectionStateLabel, formatHotkey } from './lib/format'
 
   onMount(() => {
     void app.init()
@@ -38,7 +38,7 @@
   ]
 
   const titles: Record<PageId, { title: string; subtitle: string }> = {
-    overview: { title: 'Обзор', subtitle: 'Что происходит в эфире прямо сейчас' },
+    overview: { title: 'Обзор', subtitle: '' },
     voices: { title: 'Голоса', subtitle: 'Локальные голоса и подключённые облачные TTS-сервисы' },
     users: { title: 'Пользователи', subtitle: 'Whitelist, роли и персональные голоса' },
     queue: { title: 'Очередь', subtitle: 'Активные сообщения и история озвучки' },
@@ -52,13 +52,11 @@
   const running = $derived(
     Boolean(app.status?.running) || ['connecting', 'reconnecting', 'connected'].includes(botState),
   )
-
-  const toneClasses: Record<string, string> = {
-    green: 'chip-green',
-    amber: 'chip-amber',
-    red: 'chip-red',
-    gray: 'chip-gray',
-  }
+  const channel = $derived(app.status?.channel || '')
+  const version = $derived(app.status?.version || '')
+  const hotkeys = $derived(app.status?.hotkeys ?? app.config?.hotkeys ?? null)
+  const skipHotkey = $derived(hotkeys?.enabled ? formatHotkey(hotkeys.skip) : '')
+  const stopHotkey = $derived(hotkeys?.enabled ? formatHotkey(hotkeys.stop) : '')
 
   const toastClasses: Record<string, string> = {
     info: 'border-sky-400/25 text-sky-100',
@@ -75,7 +73,7 @@
       </div>
       <div class="min-w-0">
         <p class="truncate text-[15px] font-semibold tracking-tight text-zinc-100">Twitch TTS</p>
-        <p class="text-[11px] text-zinc-500">озвучка чата · v{app.status?.version || '0.1.0'}</p>
+        <p class="text-[11px] text-zinc-500">озвучка чата</p>
       </div>
     </div>
 
@@ -96,16 +94,18 @@
       {/each}
     </nav>
 
-    <div class="m-3 rounded-2xl border border-white/[0.06] bg-white/[0.025] p-3">
-      <div class="flex items-center gap-2">
+    <div class="mx-4 mb-3 border-t border-white/[0.06] pb-1 pt-3">
+      <div class="flex items-center gap-2 text-[12px]">
         <span
-          class="pulse-dot h-2 w-2 rounded-full {tone === 'green' ? 'bg-emerald-400' : tone === 'amber' ? 'bg-amber-400' : tone === 'red' ? 'bg-rose-400' : 'bg-zinc-500'}"
+          class="h-2 w-2 shrink-0 rounded-full {tone === 'green' ? 'bg-emerald-400' : tone === 'amber' ? 'bg-amber-400' : tone === 'red' ? 'bg-rose-400' : 'bg-zinc-500'} {botState === 'connected' ? 'pulse-dot' : ''}"
         ></span>
-        <span class="text-[12.5px] font-medium text-zinc-200">{botStateLabel(botState)}</span>
+        <span class="min-w-0 truncate font-medium text-zinc-200">
+          {#if channel}#{channel}{:else}Канал не выбран{/if}
+        </span>
+        <span class="ml-auto shrink-0 text-[11px] text-zinc-500">{connectionStateLabel(botState)}</span>
       </div>
-      <p class="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-500">{app.status?.bot_message || 'Запуск…'}</p>
-      {#if app.status?.channel}
-        <p class="mt-2 truncate text-[11px] text-zinc-400">#{app.status.channel}</p>
+      {#if version}
+        <p class="mt-1 pl-4 text-[10.5px] text-zinc-600">v{version}</p>
       {/if}
     </div>
   </aside>
@@ -114,19 +114,23 @@
     <header class="flex h-16 shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#0b0b0f]/80 px-6 backdrop-blur">
       <div class="min-w-0">
         <h1 class="truncate text-[17px] font-semibold tracking-tight text-zinc-100">{titles[app.page].title}</h1>
-        <p class="truncate text-[11.5px] text-zinc-500">{titles[app.page].subtitle}</p>
+        {#if titles[app.page].subtitle}
+          <p class="truncate text-[11.5px] text-zinc-500">{titles[app.page].subtitle}</p>
+        {/if}
       </div>
       <div class="ml-auto flex items-center gap-2">
-        <span class="chip {toneClasses[tone]} hidden sm:inline-flex">
-          <span
-            class="h-1.5 w-1.5 rounded-full {tone === 'green' ? 'bg-emerald-400' : tone === 'amber' ? 'bg-amber-400' : tone === 'red' ? 'bg-rose-400' : 'bg-zinc-500'}"
-            class:pulse-dot={botState === 'connected'}
-          ></span>
-          {botStateLabel(botState)}
-        </span>
-        <button type="button" class="btn btn-outline btn-sm" onclick={() => app.skip()} title="Пропустить текущую озвучку и очистить очередь">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          onclick={() => app.skip()}
+          disabled={activeCount === 0}
+          title={activeCount === 0 ? 'Очередь пуста' : 'Пропустить текущую озвучку и очистить очередь'}
+        >
           <SkipForward size={15} />
           <span class="hidden md:inline">Пропустить</span>
+          {#if skipHotkey}
+            <kbd class="mono hidden rounded-md border border-white/10 bg-black/20 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-400 sm:inline-flex">{skipHotkey}</kbd>
+          {/if}
         </button>
         {#if running}
           <button
@@ -134,9 +138,13 @@
             class="btn btn-danger btn-sm"
             disabled={app.busyAction !== null}
             onclick={() => app.stopBot()}
+            title="Остановить бота и отключиться от чата"
           >
             <Square size={13} />
-            <span class="hidden md:inline">Стоп</span>
+            <span class="hidden md:inline">Остановить бота</span>
+            {#if stopHotkey}
+              <kbd class="mono hidden rounded-md border border-white/10 bg-black/20 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-300 sm:inline-flex">{stopHotkey}</kbd>
+            {/if}
           </button>
         {:else}
           <button
@@ -144,9 +152,10 @@
             class="btn btn-primary btn-sm"
             disabled={app.busyAction !== null}
             onclick={() => app.startBot()}
+            title="Запустить бота и подключиться к чату"
           >
             <Play size={14} />
-            <span class="hidden md:inline">Старт</span>
+            <span class="hidden md:inline">Запустить бота</span>
           </button>
         {/if}
       </div>

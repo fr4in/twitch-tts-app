@@ -4,6 +4,29 @@
   import type { FishLibraryEntry } from '../lib/types'
 
   let { entry }: { entry: FishLibraryEntry } = $props()
+  let calibrating = $state(false)
+
+  const autoText = $derived.by(() => {
+    const profile = entry.auto
+    if (!profile) return 'Автопрофиль появится после первого синтеза'
+    const cleanup = profile.cleanup ?? {}
+    const parts: string[] = []
+    if (cleanup.deess === 'mild') parts.push('мягкий de-esser')
+    else if (cleanup.deess === 'strong') parts.push('усиленный de-esser')
+    if (cleanup.declick) parts.push('де-клик')
+    if (cleanup.normalize !== false) parts.push('лимитер')
+    return `Автопрофиль: ${parts.join(' · ') || 'базовая чистка'}`
+  })
+
+  const autoTitle = $derived.by(() => {
+    const m = entry.auto?.metrics
+    if (!m) return autoText
+    const chunks: string[] = []
+    if (m.letters_per_s) chunks.push(`темп ${m.letters_per_s} букв/с`)
+    if (m.sibilance_db !== undefined) chunks.push(`шипящие ${m.sibilance_db} дБ`)
+    if (m.peak_dbfs !== undefined) chunks.push(`пик ${m.peak_dbfs} dBFS`)
+    return chunks.length ? `${autoText} · ${chunks.join(' · ')}` : autoText
+  })
 
   function errorText(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
@@ -25,6 +48,19 @@
     } catch (error) {
       app.toast(errorText(error), 'error')
       await app.refreshProviders()
+    }
+  }
+
+  async function calibrateVoice(): Promise<void> {
+    if (calibrating) return
+    calibrating = true
+    try {
+      await app.calibrateFishVoice(entry.alias)
+      app.toast(`Голос «${entry.name}» откалиброван`, 'success')
+    } catch (error) {
+      app.toast(errorText(error), 'error')
+    } finally {
+      calibrating = false
     }
   }
 </script>
@@ -72,7 +108,7 @@
     </div>
   </div>
   <div class="flex items-center justify-between gap-3">
-    <span class="truncate text-[10.5px] text-zinc-600" title={entry.voice_id}>
+    <span class="min-w-0 truncate text-[10.5px] text-zinc-600" title={autoTitle}>
       {entry.own ? 'своя модель' : 'из каталога'} · {entry.voice_id}
     </span>
     <button
@@ -81,6 +117,20 @@
       onclick={() => removeFishVoice(entry)}
     >
       <Trash2 size={13} /> Убрать
+    </button>
+  </div>
+  <div class="flex items-center justify-between gap-3">
+    <span class="min-w-0 truncate text-[10.5px] text-zinc-500" title={autoTitle}>
+      {autoText}{entry.manual_settings ? ' · ручные настройки' : ''}
+    </span>
+    <button
+      type="button"
+      class="btn btn-outline btn-sm !px-2 !py-1"
+      disabled={calibrating}
+      title="Сделать короткий тестовый синтез и обновить авто-профиль голоса"
+      onclick={calibrateVoice}
+    >
+      {calibrating ? 'Калибровка…' : 'Калибровать'}
     </button>
   </div>
 </div>

@@ -60,6 +60,21 @@ class SpecialRules(BaseModel):
     model_config = ConfigDict(extra="ignore")
     first_msg_without_command: bool = False
     first_msg_voice: str = ""
+    first_msg_random: bool = False
+
+
+class AllMessagesConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = False
+
+
+class FastChatConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = True
+    threshold: int = Field(default=5, ge=1, le=1000)
+    window_sec: int = Field(default=10, ge=1, le=300)
+    pause_sec: int = Field(default=3, ge=0, le=120)
+    max_queue: int = Field(default=5, ge=1, le=500)
 
 
 def _normalize_level_map(values: dict[str, Any], defaults: dict[str, int]) -> dict[str, int]:
@@ -80,6 +95,9 @@ class Config(BaseModel):
     channel: str = ""
     command: str = "!tts"
     default_voice: str = "f1"
+    default_voice_random: bool = False
+    supertonic_speed: float = Field(default=0.9, ge=0.75, le=1.25)
+    supertonic_speeds: dict[str, float] = Field(default_factory=dict)
 
     server_port: int = 52741
 
@@ -96,6 +114,8 @@ class Config(BaseModel):
     audio_fx: AudioFxConfig = Field(default_factory=AudioFxConfig)
     latency: LatencyConfig = Field(default_factory=LatencyConfig)
     special_rules: SpecialRules = Field(default_factory=SpecialRules)
+    all_messages: AllMessagesConfig = Field(default_factory=AllMessagesConfig)
+    fast_chat: FastChatConfig = Field(default_factory=FastChatConfig)
     hotkeys: HotkeysConfig = Field(default_factory=HotkeysConfig)
 
     max_queue: int = 30
@@ -125,6 +145,20 @@ class Config(BaseModel):
     @classmethod
     def _clean_max_chars(cls, value: dict[str, Any]) -> dict[str, int]:
         return _normalize_level_map(value or {}, DEFAULT_MAX_CHARS)
+
+    @field_validator("supertonic_speeds")
+    @classmethod
+    def _clean_supertonic_speeds(cls, value: dict[str, Any]) -> dict[str, float]:
+        cleaned: dict[str, float] = {}
+        for alias, speed in (value or {}).items():
+            key = normalize_voice_alias(alias)
+            if not key:
+                continue
+            number = float(speed)
+            if not 0.75 <= number <= 1.25:
+                raise ValueError("supertonic speed must be between 0.75 and 1.25")
+            cleaned[key] = round(number, 2)
+        return cleaned
 
     @field_validator("twitch_client_id")
     @classmethod
@@ -178,6 +212,15 @@ def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
     voice = normalize_voice_alias(data.get("default_voice"))
     if voice:
         out["default_voice"] = voice
+    if "default_voice_random" in data:
+        out["default_voice_random"] = bool(data["default_voice_random"])
+    if "supertonic_speed" in data:
+        try:
+            out["supertonic_speed"] = min(1.25, max(0.75, float(data["supertonic_speed"])))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(data.get("supertonic_speeds"), dict):
+        out["supertonic_speeds"] = data["supertonic_speeds"]
 
     if isinstance(data.get("cooldown"), dict):
         out["cooldown"] = _normalize_level_map(data["cooldown"], DEFAULT_COOLDOWN)
@@ -203,6 +246,8 @@ def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
             out["special_rules"]["first_msg_without_command"] = bool(rules["first_msg_without_command"])
         if "first_msg_voice" in rules:
             out["special_rules"]["first_msg_voice"] = normalize_voice_alias(rules["first_msg_voice"])
+        if "first_msg_random" in rules:
+            out["special_rules"]["first_msg_random"] = bool(rules["first_msg_random"])
 
     mode = str(data.get("audio_output_mode") or "").strip().lower()
     if mode in ("localhost", "overlay"):

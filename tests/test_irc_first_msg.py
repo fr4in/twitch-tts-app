@@ -180,8 +180,11 @@ def test_irc_client_handshake_ping_and_first_msg(caplog: pytest.LogCaptureFixtur
             "PING :tmi.twitch.tv",
             PRIVMSG_FIRST,
         )
+        connect_kwargs: dict = {}
+        states: list[tuple[str, str]] = []
 
         async def fake_connect(*args, **kwargs):
+            connect_kwargs.update(kwargs)
             return ws
 
         client = IrcFirstMsgClient(
@@ -190,6 +193,7 @@ def test_irc_client_handshake_ping_and_first_msg(caplog: pytest.LogCaptureFixtur
             resolver,
             url="wss://irc.example",
             connect_fn=fake_connect,
+            on_state=lambda state, message: states.append((state, message)),
         )
         task = asyncio.create_task(client.run())
         for _ in range(50):
@@ -204,6 +208,9 @@ def test_irc_client_handshake_ping_and_first_msg(caplog: pytest.LogCaptureFixtur
             "JOIN #testchan",
         ]
         assert "PONG :tmi.twitch.tv" in ws.sent
+        assert connect_kwargs["ping_interval"] == 20
+        assert connect_kwargs["ping_timeout"] == 20
+        assert [state for state, _ in states][:2] == ["connecting", "connected"]
         assert await resolver.resolve_event(make_event(), timeout=0.1) is True
         task.cancel()
         try:
@@ -215,6 +222,62 @@ def test_irc_client_handshake_ping_and_first_msg(caplog: pytest.LogCaptureFixtur
         assert "tok-secret-123" not in caplog.text
 
     asyncio.run(scenario())
+
+
+def test_irc_client_resets_backoff_after_successful_join(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tts_app.twitch import irc_first_msg as irc_module
+
+    class _RecvErrorWS(_FakeWS):
+        async def recv(self) -> str:
+            if self.incoming.empty():
+                raise ConnectionError("no close frame received or sent")
+            return await self.incoming.get()
+
+    async def scenario() -> list[float]:
+        real_sleep = asyncio.sleep
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(float(delay))
+            await real_sleep(0)
+
+        monkeypatch.setattr(irc_module.asyncio, "sleep", fake_sleep)
+        resolver = FirstMsgResolver()
+        connect_calls = 0
+        joined_ws = _RecvErrorWS()
+        joined_ws.feed(":testbot!testbot@testbot.tmi.twitch.tv JOIN #testchan")
+
+        async def fake_connect(*args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            if connect_calls == 1:
+                raise ConnectionError("fail-1")
+            if connect_calls == 2:
+                raise ConnectionError("fail-2")
+            if connect_calls == 3:
+                return joined_ws
+            raise asyncio.CancelledError()
+
+        states: list[str] = []
+        client = IrcFirstMsgClient(
+            _FakeTokenManager(),
+            "testchan",
+            resolver,
+            url="wss://irc.example",
+            connect_fn=fake_connect,
+            on_state=lambda state, _message: states.append(state),
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert states[:5] == ["connecting", "reconnecting", "reconnecting", "connected", "reconnecting"]
+        return sleeps
+
+    sleeps = asyncio.run(scenario())
+    # Две первые неудачи: 1 → 2; после реального JOIN и обрыва backoff снова 1.
+    assert sleeps[:3] == [1.0, 2.0, 1.0]
 
 
 def test_irc_client_handles_auth_failure_and_reconnect_notice() -> None:

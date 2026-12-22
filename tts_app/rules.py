@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import random
 from typing import Iterable
 
 from .config import Config
@@ -55,11 +56,20 @@ def evaluate_message(
     available_voices: Iterable[str],
     last_used: dict[str, float],
     now: float,
+    *,
+    rng: random.Random | None = None,
 ) -> Decision:
     voices = {normalize_voice_alias(v) for v in available_voices}
     voices.discard("")
+    # В случайный выбор входят все доступные голоса: локальные и подключённые облачные.
+    random_pool = sorted(voices)
 
-    command = cfg.command or "!tts"
+    def pick_random(pool: list[str]) -> str:
+        if not pool:
+            return ""
+        return (rng or random).choice(pool)
+
+    command = cfg.command.strip() or "!tts"
     text = msg.text or ""
     nick = msg.nick
     has_command = text.lower().startswith(command.lower())
@@ -67,11 +77,17 @@ def evaluate_message(
     user_no_command = bool(user_entry.no_command) if user_entry else False
     first_msg_no_command = bool(cfg.special_rules.first_msg_without_command and msg.is_first_msg)
     accepts_without_command = user_no_command or first_msg_no_command
+    all_messages = bool(cfg.all_messages.enabled)
+    plain_all = all_messages and not has_command
 
-    if not has_command and not accepts_without_command:
+    if not has_command and not accepts_without_command and not plain_all:
         return Decision(accepted=False, reason="no_command", silent=True)
 
     if not accepts_without_command and not can_use_command(msg, cfg, user_entry):
+        if plain_all:
+            # В режиме «все сообщения» чужие роли без доступа пропускаем тихо,
+            # чтобы не забивать лог на каждый сообщение чата.
+            return Decision(accepted=False, reason="no_permission", silent=True)
         return Decision(
             accepted=False,
             reason="no_permission",
@@ -115,13 +131,35 @@ def evaluate_message(
         if user_voice and user_voice not in voices:
             log_lines.append(f"[бот] {nick}: персональный голос {user_entry.voice} недоступен, использую дефолт")
             user_voice = ""
-        voice_alias = user_voice or fallback_voice
+        if user_voice:
+            voice_alias = user_voice
+        elif cfg.default_voice_random:
+            picked = pick_random(random_pool)
+            if picked:
+                voice_alias = picked
+            else:
+                voice_alias = fallback_voice
+                if voices:
+                    log_lines.append(
+                        "[бот] случайный голос недоступен: нет голосов, использую голос по умолчанию"
+                    )
+        else:
+            voice_alias = fallback_voice
         tts_text = args
 
     if msg.is_first_msg:
-        override = normalize_voice_alias(cfg.special_rules.first_msg_voice)
-        if override and override in voices:
-            voice_alias = override
+        if cfg.special_rules.first_msg_random:
+            picked = pick_random(random_pool)
+            if picked:
+                voice_alias = picked
+            elif voices:
+                log_lines.append(
+                    "[бот] случайный голос для первого сообщения недоступен: нет голосов, оставляю обычный выбор"
+                )
+        else:
+            override = normalize_voice_alias(cfg.special_rules.first_msg_voice)
+            if override and override in voices:
+                voice_alias = override
 
     if not voice_alias:
         return Decision(

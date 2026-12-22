@@ -37,6 +37,13 @@ _TRANSLIT = {
 class ProviderError(RuntimeError):
     """Ошибка облачного синтеза с текстом, который можно показать человеку."""
 
+    status: int | None = None
+    retry_after: str | None = None
+
+
+class VoiceUnavailableError(ProviderError):
+    """Голос/модель удалена или недоступна у облачного провайдера."""
+
 
 def slugify(value: str) -> str:
     """Транслитерация в безопасный для команды чата алиас."""
@@ -248,12 +255,14 @@ class CloudProvider:
 
     # ------------------------------------------------------------------ статистика
 
-    def note_failure(self, message: str) -> ProviderError:
+    def note_failure(self, message: str, *, unavailable: bool = False) -> ProviderError:
         clean = self._scrub(message)
         with self._lock:
             self.stats["failed"] += 1
             self.failures.insert(0, {"at": time.time(), "error": clean})
             del self.failures[12:]
+        if unavailable:
+            return VoiceUnavailableError(clean)
         return ProviderError(clean)
 
     def record_success(self) -> None:

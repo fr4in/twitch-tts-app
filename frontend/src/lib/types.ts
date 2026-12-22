@@ -12,6 +12,9 @@ export interface Config {
   channel: string
   command: string
   default_voice: string
+  default_voice_random: boolean
+  supertonic_speed: number
+  supertonic_speeds: Record<string, number>
   server_port: number
   twitch_client_id: string
   twitch_client_secret: string
@@ -24,7 +27,9 @@ export interface Config {
   audio: { output: 'device' | 'overlay'; device: string | null }
   audio_fx: { enabled: boolean; preset: 'level' | 'clean' | 'broadcast' }
   latency: { warn_enabled: boolean; warn_ms: number; show_after_each: boolean }
-  special_rules: { first_msg_without_command: boolean; first_msg_voice: string }
+  special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
+  all_messages: { enabled: boolean }
+  fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number }
   hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
   max_queue: number
 }
@@ -54,6 +59,8 @@ export interface Job {
   fallback_error?: string | null
   engine?: string | null
   timings?: JobTimings | null
+  duration_ms?: number | null
+  play_started_at?: number | null
   created_at: number
   updated_at: number
 }
@@ -127,6 +134,14 @@ export interface FishVoiceSettings {
   latency: 'normal' | 'balanced' | 'low'
 }
 
+export interface FishAutoProfile {
+  version?: number
+  cleanup?: Record<string, unknown>
+  recommended?: Record<string, number>
+  metrics?: Record<string, number>
+  calibrated_at?: number | null
+}
+
 export interface FishLibraryEntry {
   alias: string
   name: string
@@ -134,6 +149,11 @@ export interface FishLibraryEntry {
   own: boolean
   added: number
   settings: FishVoiceSettings
+  manual_settings?: boolean
+  auto?: FishAutoProfile | null
+  unavailable?: boolean
+  unavailable_reason?: string
+  unavailable_at?: number | null
 }
 
 export interface ProviderInfo {

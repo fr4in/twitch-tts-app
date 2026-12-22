@@ -204,6 +204,12 @@ class VoiceRegistry:
         try:
             yield from engine.synthesize(text, info.voice_id, stop)
             completed = True
+        except Exception:
+            if isinstance(engine, CloudProvider):
+                # Провайдер мог пометить голос недоступным/изменить каталог —
+                # сбрасываем кэш, чтобы голос сразу исчез из выбора и рандома.
+                self.refresh_catalog()
+            raise
         finally:
             if completed and isinstance(engine, CloudProvider) and not stop.is_set():
                 engine.record_timing((time.perf_counter() - started) * 1000.0)

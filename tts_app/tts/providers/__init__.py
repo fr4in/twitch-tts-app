@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 
 from .azure import AzureProvider
-from .base import CloudProvider, CloudVoice, ProviderError
+from .base import CloudProvider, CloudVoice, ProviderError, VoiceUnavailableError
 from .edge import EdgeProvider
 from .elevenlabs import ElevenLabsProvider
 from .fish import FishProvider
@@ -52,6 +52,7 @@ __all__ = [
     "PROVIDER_IDS",
     "ProviderError",
     "ProviderSettings",
+    "VoiceUnavailableError",
     "YandexProvider",
     "create_providers",
 ]

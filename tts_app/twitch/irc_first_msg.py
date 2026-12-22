@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -297,13 +296,24 @@ class IrcFirstMsgClient:
         *,
         url: str = IRC_URL,
         connect_fn: Callable[..., Awaitable[Any]] | None = None,
+        on_state: Callable[[str, str], None] | None = None,
     ) -> None:
         self.token_manager = token_manager
         self.channel_login = str(channel_login or "").strip().lstrip("#").lower()
         self.resolver = resolver
         self.url = url
         self._connect_fn = connect_fn or _open_ws
+        self.on_state = on_state
         self._auth_failures_logged = False
+        self._was_connected = False
+
+    def _emit_state(self, state: str, message: str) -> None:
+        if self.on_state is None:
+            return
+        try:
+            self.on_state(state, message)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _log_once_auth(self, exc: Exception) -> None:
         if not self._auth_failures_logged:
@@ -312,6 +322,7 @@ class IrcFirstMsgClient:
 
     async def run(self) -> None:
         backoff = 1.0
+        self._emit_state("connecting", "Подключение к IRC…")
         while True:
             try:
                 tokens = await self.token_manager.ensure_valid()
@@ -320,15 +331,23 @@ class IrcFirstMsgClient:
                 self._auth_failures_logged = False
             except asyncio.CancelledError:
                 self.resolver.set_connected(False)
+                self._was_connected = False
                 raise
             except AuthError as exc:
                 self.resolver.set_connected(False)
                 self._log_once_auth(exc)
+                self._was_connected = False
+                self._emit_state("reconnecting", "IRC: нет доступа — переподключение…")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 60.0)
             except Exception as exc:  # noqa: BLE001
                 self.resolver.set_connected(False)
                 log.warning("[irc] соединение потеряно: %s", exc)
+                self._emit_state("reconnecting", "IRC: соединение потеряно, переподключаюсь…")
+                if self._was_connected:
+                    # После реального подключения не копим backoff с прошлых попыток.
+                    backoff = 1.0
+                self._was_connected = False
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
             finally:
@@ -341,7 +360,8 @@ class IrcFirstMsgClient:
             raise AuthError("IRC: в токене нет access_token или login")
         async with await self._connect_fn(
             self.url,
-            ping_interval=None,
+            ping_interval=20,
+            ping_timeout=20,
             close_timeout=3,
             max_size=2**20,
             open_timeout=15,
@@ -351,7 +371,10 @@ class IrcFirstMsgClient:
             await ws.send(f"NICK {login}")
             await ws.send(f"JOIN #{self.channel_login}")
             while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=360.0)
+                # Liveness обеспечивает WebSocket ping/pong (ping_interval=20):
+                # прокси/NAT не считают соединение простаивающим, а мёртвый сокет
+                # закрывается по ping_timeout. Свой таймаут на recv() не нужен.
+                raw = await ws.recv()
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 for line in str(raw).split("\r\n"):
@@ -383,9 +406,12 @@ class IrcFirstMsgClient:
             prefix = str(parsed.get("prefix") or "")
             nick = prefix.split("!", 1)[0].strip().lower()
             if channel == self.channel_login and (not nick or nick == login):
+                self._was_connected = True
+                self._auth_failures_logged = False
                 if not self.resolver.connected:
                     self.resolver.set_connected(True)
                     log.info("[irc] подключён к #%s (тег first-msg)", self.channel_login)
+                    self._emit_state("connected", f"IRC подключён к #{self.channel_login}")
             return
         if command == "PRIVMSG":
             message = parse_privmsg(line)

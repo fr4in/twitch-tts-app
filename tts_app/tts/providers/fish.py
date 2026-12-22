@@ -8,6 +8,7 @@ data/fish_voices.json. Клонирование клипов из панели �
 
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
@@ -18,6 +19,13 @@ from typing import Any, Iterator
 import httpx
 
 from ..audio_utils import OUTPUT_RATE
+from ..fish_auto import (
+    DEFAULT_AUTO_PROFILE,
+    MIN_CALIBRATION_LETTERS,
+    calibrate_from_pcm,
+    count_letters,
+    process_pcm,
+)
 from .base import (
     MAX_AUDIO_BYTES,
     CloudProvider,
@@ -36,6 +44,10 @@ SPEAK_HEADER_TIMEOUT = 10.0
 STALL_TIMEOUT = 1.5
 HEALTH_TIMEOUT = 5.0
 MODELS_TIMEOUT = 10.0
+CALIBRATION_PHRASES = (
+    "Съешь же ещё этих мягких французских булок, да выпей чаю.",
+)
+log = logging.getLogger("tts_app")
 
 FISH_MODELS: list[dict[str, str]] = [
     {"id": "s3-pro-free", "label": "s3-pro-free", "note": "бесплатно по fair use; лимит не опубликован"},
@@ -90,6 +102,18 @@ class FishProvider(CloudProvider):
             alias = str(item.get("alias") or "").strip().lower()
             if not (voice_id and name and alias):
                 continue
+            auto_profile = item.get("auto_profile")
+            manual_settings = bool(item.get("manual_settings"))
+            settings = self._clean_settings(item.get("settings") or {}, strict=False)
+            # Профили старой версии калибровки (без числа букв) могли считать темп
+            # по короткой реплике — сбрасываем их авто-скорость/громкость.
+            if (
+                isinstance(auto_profile, dict)
+                and not manual_settings
+                and "letters" not in (auto_profile.get("metrics") or {})
+            ):
+                auto_profile = None
+                settings = dict(DEFAULT_SETTINGS)
             out.append(
                 {
                     "alias": alias,
@@ -97,7 +121,12 @@ class FishProvider(CloudProvider):
                     "id": voice_id,
                     "own": bool(item.get("own")),
                     "added": item.get("added") or int(time.time()),
-                    "settings": self._clean_settings(item.get("settings") or {}, strict=False),
+                    "settings": settings,
+                    "manual_settings": manual_settings,
+                    "auto_profile": auto_profile if isinstance(auto_profile, dict) else None,
+                    "unavailable": bool(item.get("unavailable")),
+                    "unavailable_reason": str(item.get("unavailable_reason") or ""),
+                    "unavailable_at": item.get("unavailable_at"),
                 }
             )
         return out
@@ -163,6 +192,18 @@ class FishProvider(CloudProvider):
                 return entry
         return None
 
+    @staticmethod
+    def _public_auto(profile: Any) -> dict[str, Any] | None:
+        if not isinstance(profile, dict):
+            return None
+        return {
+            "version": profile.get("version", 1),
+            "cleanup": dict(profile.get("cleanup") or {}),
+            "recommended": dict(profile.get("recommended") or {}),
+            "metrics": dict(profile.get("metrics") or {}),
+            "calibrated_at": profile.get("calibrated_at"),
+        }
+
     def _public_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
         return {
             "alias": entry["alias"],
@@ -171,6 +212,11 @@ class FishProvider(CloudProvider):
             "own": bool(entry["own"]),
             "added": entry["added"],
             "settings": dict(entry["settings"]),
+            "manual_settings": bool(entry.get("manual_settings")),
+            "auto": self._public_auto(entry.get("auto_profile")),
+            "unavailable": bool(entry.get("unavailable")),
+            "unavailable_reason": str(entry.get("unavailable_reason") or ""),
+            "unavailable_at": entry.get("unavailable_at"),
         }
 
     def add_voice(self, name: str, voice_id: str) -> dict[str, Any]:
@@ -191,6 +237,11 @@ class FishProvider(CloudProvider):
             "own": False,
             "added": int(time.time()),
             "settings": dict(DEFAULT_SETTINGS),
+            "manual_settings": False,
+            "auto_profile": None,
+            "unavailable": False,
+            "unavailable_reason": "",
+            "unavailable_at": None,
         }
         self._library.append(entry)
         self._save_library()
@@ -212,6 +263,7 @@ class FishProvider(CloudProvider):
         for key in ("speed", "volume", "latency"):
             if key in (patch or {}) and patch[key] is not None:
                 merged[key] = patch[key]
+                entry["manual_settings"] = True
         entry["settings"] = self._clean_settings(merged, strict=True)
         self._save_library()
         return self._public_entry(entry)
@@ -233,6 +285,7 @@ class FishProvider(CloudProvider):
                 CloudVoice(entry["id"], entry["name"], description, meta={"alias": entry["alias"]}),
             )
             for entry in self._library
+            if not entry.get("unavailable")
         ]
 
     def describe(self) -> dict[str, Any]:
@@ -271,6 +324,11 @@ class FishProvider(CloudProvider):
                     "own": True,
                     "added": model.get("created_at") or int(time.time()),
                     "settings": dict(DEFAULT_SETTINGS),
+                    "manual_settings": False,
+                    "auto_profile": None,
+                    "unavailable": False,
+                    "unavailable_reason": "",
+                    "unavailable_at": None,
                 }
                 self._library.append(entry)
                 known_ids.add(model_id)
@@ -299,6 +357,35 @@ class FishProvider(CloudProvider):
         if words:
             return f"{prefix} {status}: {words}"
         return f"{prefix} {status}"
+
+    def _mark_unavailable(self, voice_id: str, reason: str) -> None:
+        entry = self._find_entry_by_id(voice_id)
+        if entry is None:
+            return
+        changed = not entry.get("unavailable")
+        entry["unavailable"] = True
+        entry["unavailable_reason"] = self._scrub(reason)[:300]
+        if not entry.get("unavailable_at"):
+            entry["unavailable_at"] = time.time()
+        if changed:
+            try:
+                self._save_library()
+            except Exception:
+                pass
+            log.warning(
+                "[облако] Fish Audio: голос «%s» помечен недоступным — %s",
+                entry["name"],
+                entry["unavailable_reason"],
+            )
+
+    def _is_missing_voice(self, voice_id: str, result: HttpResult) -> bool:
+        if not voice_id:
+            return False
+        words = self._words(result)
+        return result.status in (403, 404) or (
+            result.status == 400
+            and bool(re.search(r"reference|not found|model", words, re.IGNORECASE))
+        )
 
     def _error_for_voice(self, name: str, voice_id: str, result: HttpResult) -> str:
         reason = self._reason(result)
@@ -345,18 +432,15 @@ class FishProvider(CloudProvider):
 
     # ------------------------------------------------------------------ синтез
 
-    def synthesize(
+    def _request_pcm(
         self,
         text: str,
         voice_id: str,
+        display_name: str,
+        settings: dict[str, Any],
         stop_event: threading.Event,
-    ) -> Iterator[bytes]:
-        problem = self.credentials_problem()
-        if problem:
-            raise ProviderError(f"Fish Audio: {problem}")
-        entry = self._find_entry_by_id(voice_id)
-        settings = dict(entry["settings"]) if entry else dict(DEFAULT_SETTINGS)
-        display_name = entry["name"] if entry else (voice_id or "по умолчанию")
+    ) -> bytes | None:
+        """Сырой PCM от Fish (без авто-очистки). None — запрос прерван."""
         body: dict[str, Any] = {
             "text": text,
             "format": "pcm",
@@ -382,7 +466,16 @@ class FishProvider(CloudProvider):
                     if response.status_code != 200:
                         data = response.read()
                         result = HttpResult(status=response.status_code, content=data)
-                        raise self.note_failure(self._error_for_voice(display_name, voice_id, result))
+                        message = self._error_for_voice(display_name, voice_id, result)
+                        missing = self._is_missing_voice(voice_id, result)
+                        if missing:
+                            self._mark_unavailable(voice_id, message)
+                        error = self.note_failure(message, unavailable=missing)
+                        error.status = response.status_code
+                        retry_after = response.headers.get("Retry-After")
+                        if retry_after:
+                            error.retry_after = retry_after
+                        raise error
 
                     events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
 
@@ -401,7 +494,7 @@ class FishProvider(CloudProvider):
                     while True:
                         if stop_event.is_set():
                             response.close()
-                            return
+                            return None
                         try:
                             kind, payload = events.get(timeout=self.stall_timeout)
                         except queue.Empty:
@@ -439,10 +532,120 @@ class FishProvider(CloudProvider):
         except httpx.HTTPError as exc:
             raise self.note_failure(f"Fish Audio недоступен: {self._scrub(str(exc))[:160]}") from None
         if stop_event.is_set():
-            return
+            return None
         try:
-            pcm = self.finish_pcm(b"".join(chunks), "Fish Audio")
+            return self.finish_pcm(b"".join(chunks), "Fish Audio")
         except ProviderError as exc:
             raise self.note_failure(str(exc)) from None
+
+    def calibrate_voice(
+        self,
+        alias: str,
+        phrases: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Автокалибровка голоса: тестовый синтез → метрики → профиль и настройки."""
+        entry = self._find_entry_by_alias(alias)
+        if entry is None:
+            raise ValueError("нет такого голоса в библиотеке Fish Audio")
+        problem = self.credentials_problem()
+        if problem:
+            raise ProviderError(f"Fish Audio: {problem}")
+        texts = [str(item).strip() for item in (phrases or CALIBRATION_PHRASES) if str(item).strip()]
+        if not texts:
+            raise ValueError("нужна хотя бы одна фраза для калибровки")
+        settings = dict(entry["settings"])
+        raw_items: list[bytes] = []
+        for text in texts:
+            raw = self._request_pcm(text, entry["id"], entry["name"], settings, threading.Event())
+            if raw is None:
+                raise ProviderError("Fish Audio: калибровка прервана")
+            raw_items.append(raw)
+        profile, recommended = calibrate_from_pcm(
+            raw_items,
+            texts,
+            settings,
+            manual_settings=bool(entry.get("manual_settings")),
+        )
+        entry["auto_profile"] = profile
+        if entry.get("unavailable"):
+            entry["unavailable"] = False
+            entry["unavailable_reason"] = ""
+            entry["unavailable_at"] = None
+        if not entry.get("manual_settings"):
+            merged = dict(entry["settings"])
+            merged.update({"speed": recommended["speed"], "volume": recommended["volume"]})
+            entry["settings"] = self._clean_settings(merged, strict=False)
+        self._save_library()
+        log.info(
+            "[облако] Fish Audio: автонастройка «%s» — скорость %.2f×, громкость %.1f дБ, de-esser %s",
+            entry["name"],
+            float(entry["settings"]["speed"]),
+            float(entry["settings"]["volume"]),
+            str(profile.get("cleanup", {}).get("deess", "mild")),
+        )
+        return self._public_entry(entry)
+
+    def _apply_auto_profile(self, entry: dict[str, Any], raw: bytes, text: str, settings: dict[str, Any]) -> dict[str, Any]:
+        profile = entry.get("auto_profile")
+        if isinstance(profile, dict):
+            return profile
+        if count_letters(text) < MIN_CALIBRATION_LETTERS:
+            # Короткая реплика не даёт надёжной оценки темпа/шипящих:
+            # используем безопасную чистку по умолчанию, профиль не сохраняем.
+            return DEFAULT_AUTO_PROFILE
+        profile, recommended = calibrate_from_pcm(
+            [raw],
+            [text],
+            settings,
+            manual_settings=bool(entry.get("manual_settings")),
+        )
+        entry["auto_profile"] = profile
+        if not entry.get("manual_settings"):
+            merged = dict(entry["settings"])
+            merged.update({"speed": recommended["speed"], "volume": recommended["volume"]})
+            entry["settings"] = self._clean_settings(merged, strict=False)
+        try:
+            self._save_library()
+        except Exception:
+            pass
+        log.info(
+            "[облако] Fish Audio: автонастройка «%s» — скорость %.2f×, громкость %.1f дБ, de-esser %s",
+            entry["name"],
+            float(entry["settings"]["speed"]),
+            float(entry["settings"]["volume"]),
+            str(profile.get("cleanup", {}).get("deess", "mild")),
+        )
+        return profile
+
+    def synthesize(
+        self,
+        text: str,
+        voice_id: str,
+        stop_event: threading.Event,
+    ) -> Iterator[bytes]:
+        problem = self.credentials_problem()
+        if problem:
+            raise ProviderError(f"Fish Audio: {problem}")
+        entry = self._find_entry_by_id(voice_id)
+        settings = dict(entry["settings"]) if entry else dict(DEFAULT_SETTINGS)
+        display_name = entry["name"] if entry else (voice_id or "по умолчанию")
+        raw = self._request_pcm(text, voice_id, display_name, settings, stop_event)
+        if raw is None:
+            return
+        if entry is not None:
+            if entry.get("unavailable"):
+                entry["unavailable"] = False
+                entry["unavailable_reason"] = ""
+                entry["unavailable_at"] = None
+                try:
+                    self._save_library()
+                except Exception:
+                    pass
+            profile = self._apply_auto_profile(entry, raw, text, settings)
+        else:
+            profile = DEFAULT_AUTO_PROFILE
+        cleaned = process_pcm(raw, profile)
+        if not cleaned:
+            cleaned = raw
         self.record_success()
-        yield pcm
+        yield cleaned

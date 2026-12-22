@@ -173,6 +173,7 @@ def test_local_api_requires_cookie_or_header_and_hides_secret(tmp_path: Path) ->
         # Загрузка панели выдаёт HttpOnly SameSite=Strict cookie.
         page = client.get("/")
         assert page.status_code == 200
+        assert page.headers.get("cache-control") == "no-store, max-age=0"
         assert "tts_session" in client.cookies
         assert page.headers.get("x-content-type-options") == "nosniff"
         assert page.headers.get("referrer-policy") == "no-referrer"

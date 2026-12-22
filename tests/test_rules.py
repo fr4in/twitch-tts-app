@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import random
+
 from tts_app.config import Config
 from tts_app.models import ChatMessage, UserEntry
 from tts_app.rules import evaluate_message
@@ -72,6 +74,116 @@ def test_first_msg_voice_override() -> None:
     assert d.accepted and d.voice == "denis"
 
 
+def test_random_default_voice_uses_all_available_voices_including_cloud() -> None:
+    cfg = Config.model_validate({"allow_roles": {"all": True}, "default_voice_random": True})
+    available = ["f1", "f2", "irina", "fish_cloud"]
+    rng = random.Random(7)
+    seen: set[str] = set()
+    for index in range(60):
+        decision = evaluate_message(
+            make_msg(text="!tts привет", message_id=f"m{index}"),
+            cfg,
+            None,
+            available,
+            {},
+            100.0,
+            rng=rng,
+        )
+        assert decision.accepted
+        assert decision.voice in available
+        seen.add(decision.voice)
+    assert len(seen) > 1  # это действительно случайный выбор, а не фиксированный голос
+    assert "fish_cloud" in seen  # облачные голоса тоже участвуют
+
+    # Явный голос в команде и персональный голос не рандомизируются.
+    explicit = evaluate_message(
+        make_msg(text="!tts fish_cloud привет"),
+        cfg,
+        None,
+        available,
+        {},
+        100.0,
+        rng=random.Random(1),
+    )
+    assert explicit.accepted and explicit.voice == "fish_cloud"
+    personal = evaluate_message(
+        make_msg(text="!tts привет"),
+        cfg,
+        UserEntry("viewer", voice="f2"),
+        available,
+        {},
+        100.0,
+        rng=random.Random(0),
+    )
+    assert personal.accepted and personal.voice == "f2"
+
+
+def test_first_msg_random_voice_and_usual() -> None:
+    cfg = Config.model_validate(
+        {
+            "allow_roles": {"all": True},
+            "default_voice": "irina",
+            "special_rules": {"first_msg_without_command": True, "first_msg_random": True},
+        }
+    )
+    available = ["f1", "f2", "irina", "fish_cloud"]
+    rng = random.Random(3)
+    first_voices: set[str] = set()
+    for index in range(30):
+        first = evaluate_message(
+            make_msg(is_first_msg=True, text="привет", message_id=f"f{index}"),
+            cfg,
+            None,
+            available,
+            {},
+            100.0,
+            rng=rng,
+        )
+        assert first.accepted and first.voice in available
+        first_voices.add(first.voice)
+    assert len(first_voices) > 1
+
+    regular = evaluate_message(
+        make_msg(is_first_msg=False, text="!tts привет"),
+        cfg,
+        None,
+        available,
+        {},
+        100.0,
+        rng=random.Random(3),
+    )
+    assert regular.accepted and regular.voice == "irina"
+
+    # «Как обычно» при глобальном случайном режиме тоже случайный.
+    cfg_random = Config.model_validate({"allow_roles": {"all": True}, "default_voice_random": True})
+    usual_first = evaluate_message(
+        make_msg(is_first_msg=True, text="!tts привет"),
+        cfg_random,
+        None,
+        available,
+        {},
+        100.0,
+        rng=random.Random(4),
+    )
+    assert usual_first.accepted and usual_first.voice in available
+
+
+def test_random_voice_without_available_voices_reports_no_voices() -> None:
+    cfg = Config.model_validate(
+        {"allow_roles": {"all": True}, "default_voice": "irina", "default_voice_random": True}
+    )
+    decision = evaluate_message(
+        make_msg(text="!tts привет"),
+        cfg,
+        None,
+        [],
+        {},
+        100.0,
+        rng=random.Random(0),
+    )
+    assert not decision.accepted and decision.reason == "no_voices"
+
+
 def test_cooldown_and_max_chars() -> None:
     cfg = Config()
     d = evaluate_message(make_msg(text="!tts " + "а" * 260), cfg, UserEntry("viewer"), VOICES, {}, 100.0)
@@ -107,3 +219,50 @@ def test_speak_nick_prefix() -> None:
         100.0,
     )
     assert d2.speak_text == "привет"
+
+def test_all_messages_mode_voices_plain_messages_and_keeps_command_voice() -> None:
+    cfg = Config.model_validate(
+        {"all_messages": {"enabled": True}, "allow_roles": {"all": True}}
+    )
+    plain = evaluate_message(make_msg(text="?????? ?????????"), cfg, None, VOICES, {}, 100.0)
+    assert plain.accepted and plain.tts_text == "?????? ?????????" and plain.voice == "f1"
+
+    explicit = evaluate_message(
+        make_msg(text="!tts natasha ?????? ???"), cfg, None, VOICES, {}, 100.0
+    )
+    assert explicit.accepted and explicit.voice == "natasha" and explicit.tts_text == "?????? ???"
+
+    off = Config.model_validate({"allow_roles": {"all": True}})
+    ignored = evaluate_message(make_msg(text="?????? ?????????"), off, None, VOICES, {}, 100.0)
+    assert not ignored.accepted and ignored.reason == "no_command" and ignored.silent
+
+
+def test_all_messages_mode_keeps_roles_cooldown_and_limits() -> None:
+    cfg = Config.model_validate({"all_messages": {"enabled": True}})
+    denied = evaluate_message(make_msg(text="??????"), cfg, None, VOICES, {}, 100.0)
+    assert not denied.accepted and denied.reason == "no_permission" and denied.silent
+
+    broadcaster = evaluate_message(
+        make_msg(text="??????", is_broadcaster=True), cfg, None, VOICES, {}, 100.0
+    )
+    assert broadcaster.accepted and broadcaster.level == "broadcaster"
+    assert broadcaster.tts_text == "??????"
+
+    whitelist = evaluate_message(make_msg(text="??????"), cfg, UserEntry("viewer"), VOICES, {}, 100.0)
+    assert whitelist.accepted and whitelist.level == "whitelist"
+
+    cfg_all = Config.model_validate(
+        {
+            "all_messages": {"enabled": True},
+            "allow_roles": {"all": True},
+            "max_chars": {"all": 5},
+        }
+    )
+    cool = evaluate_message(
+        make_msg(text="?????? ???"), cfg_all, None, VOICES, {"viewer": 95.0}, 100.0
+    )
+    assert not cool.accepted and cool.reason == "cooldown"
+
+    truncated = evaluate_message(make_msg(text="?????? ???"), cfg_all, None, VOICES, {}, 100.0)
+    assert truncated.accepted and truncated.tts_text == "?????" and truncated.truncated
+

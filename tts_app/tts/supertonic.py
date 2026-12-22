@@ -33,6 +33,8 @@ class SupertonicEngine:
         self.lang = lang
         self.steps = steps
         self.speed = speed
+        # Индивидуальные скорости голосов: {"F1": 0.85, ...}; иначе используется self.speed.
+        self.voice_speeds: dict[str, float] = {}
         self._onnx_dir = self.model_dir / "onnx" if (self.model_dir / "onnx").is_dir() else self.model_dir
         self._styles_dir = self.model_dir / "voice_styles"
         self._model = None
@@ -92,7 +94,8 @@ class SupertonicEngine:
                 return
             if index > 0:
                 yield silence_pcm(0.18, OUTPUT_RATE)
-            wav, duration = self._model._infer([part], [self.lang], style, self.steps, self.speed)
+            speed = float(self.voice_speeds.get(str(voice_id).upper(), self.speed))
+            wav, duration = self._model._infer([part], [self.lang], style, self.steps, speed)
             audio = np.asarray(wav).squeeze().astype(np.float32)
             dur_value = float(duration[0]) if hasattr(duration, "__len__") else float(duration)
             end = min(len(audio), max(0, int(dur_value * rate)))

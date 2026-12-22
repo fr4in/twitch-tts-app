@@ -117,6 +117,112 @@ def test_config_latency_defaults_and_validation(tmp_path: Path) -> None:
     assert legacy["latency"] == {"warn_enabled": True, "warn_ms": 3000, "show_after_each": False}
 
 
+def test_supertonic_speed_setting_defaults_and_validation(tmp_path: Path) -> None:
+    cfg = Config()
+    assert cfg.supertonic_speed == 0.9
+    assert cfg.supertonic_speeds == {}
+
+    path = tmp_path / "config.json"
+    store = ConfigStore(path)
+    store.save(cfg)
+    updated = store.update({"supertonic_speed": 0.85})
+    assert updated.supertonic_speed == 0.85
+    updated = store.update({"supertonic_speeds": {"F1": 0.8, "m2": 1.05}})
+    assert updated.supertonic_speeds == {"f1": 0.8, "m2": 1.05}
+    assert ConfigStore(path).get().supertonic_speeds == {"f1": 0.8, "m2": 1.05}
+    with pytest.raises(ValidationError):
+        store.update({"supertonic_speed": 0.5})
+    with pytest.raises(ValidationError):
+        store.update({"supertonic_speed": 2.0})
+    with pytest.raises(ValidationError):
+        store.update({"supertonic_speeds": {"f1": 2.0}})
+
+    migrated = migrate_legacy_config({"supertonic_speed": 0.8})
+    assert migrated["supertonic_speed"] == 0.8
+    migrated_high = migrate_legacy_config({"supertonic_speed": 9.0})
+    assert migrated_high["supertonic_speed"] == 1.25
+    migrated_map = migrate_legacy_config({"supertonic_speeds": {"f1": 0.85}})
+    assert migrated_map["supertonic_speeds"] == {"f1": 0.85}
+
+
+def test_all_messages_and_fast_chat_settings(tmp_path: Path) -> None:
+    cfg = Config()
+    assert cfg.all_messages.enabled is False
+    assert cfg.fast_chat.enabled is True
+    assert cfg.fast_chat.threshold == 5
+    assert cfg.fast_chat.window_sec == 10
+    assert cfg.fast_chat.pause_sec == 3
+    assert cfg.fast_chat.max_queue == 5
+
+    path = tmp_path / "config.json"
+    store = ConfigStore(path)
+    store.save(cfg)
+    updated = store.update(
+        {
+            "all_messages": {"enabled": True},
+            "fast_chat": {"threshold": 8, "pause_sec": 4},
+        }
+    )
+    assert updated.all_messages.enabled is True
+    assert updated.fast_chat.model_dump() == {
+        "enabled": True,
+        "threshold": 8,
+        "window_sec": 10,
+        "pause_sec": 4,
+        "max_queue": 5,
+    }
+    reloaded = ConfigStore(path).get()
+    assert reloaded.all_messages.enabled is True
+    assert reloaded.fast_chat.threshold == 8 and reloaded.fast_chat.pause_sec == 4
+
+    for bad in (
+        {"fast_chat": {"threshold": 0}},
+        {"fast_chat": {"window_sec": 0}},
+        {"fast_chat": {"pause_sec": -1}},
+        {"fast_chat": {"max_queue": 0}},
+    ):
+        with pytest.raises(ValidationError):
+            store.update(bad)
+
+    migrated = migrate_legacy_config({"channel": "test"})
+    assert migrated["all_messages"] == {"enabled": False}
+    assert migrated["fast_chat"] == {
+        "enabled": True,
+        "threshold": 5,
+        "window_sec": 10,
+        "pause_sec": 3,
+        "max_queue": 5,
+    }
+
+
+def test_random_voice_settings_defaults_and_roundtrip(tmp_path: Path) -> None:
+    cfg = Config()
+    assert cfg.default_voice_random is False
+    assert cfg.special_rules.first_msg_random is False
+
+    path = tmp_path / "config.json"
+    store = ConfigStore(path)
+    store.save(cfg)
+    updated = store.update(
+        {"default_voice_random": True, "special_rules": {"first_msg_random": True}}
+    )
+    assert updated.default_voice_random is True
+    assert updated.special_rules.first_msg_random is True
+    assert ConfigStore(path).get().special_rules.first_msg_random is True
+
+    # Старый config без новых полей читается как фиксированный голос.
+    path.write_text(json.dumps({"version": 2, "channel": "test", "default_voice": "f1"}), encoding="utf-8")
+    loaded = ConfigStore(path).get()
+    assert loaded.default_voice_random is False
+    assert loaded.special_rules.first_msg_random is False
+
+    migrated = migrate_legacy_config(
+        {"default_voice_random": True, "special_rules": {"first_msg_random": True}}
+    )
+    assert migrated["default_voice_random"] is True
+    assert migrated["special_rules"]["first_msg_random"] is True
+
+
 def test_config_migrates_from_repo_old_json(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     path.write_text(

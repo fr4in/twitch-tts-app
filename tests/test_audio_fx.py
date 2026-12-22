@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from tts_app.config import Config, ConfigStore, migrate_legacy_config
-from tts_app.tts.audio_fx import PRESETS, PRESET_KEYS, process_pcm
+from tts_app.tts.audio_fx import PRESETS, PRESET_KEYS, _trim_silence, process_pcm
 from tts_app.tts.audio_utils import OUTPUT_RATE
 
 CEILING = 10.0 ** (-1.0 / 20.0)
@@ -63,6 +63,22 @@ def test_level_preset_normalizes_trims_and_fades() -> None:
     # Плавные края: первый и последний отсчёты около нуля.
     assert abs(processed[0]) < 0.002
     assert abs(processed[-1]) < 0.002
+
+
+def test_trim_silence_keeps_quiet_word_tail() -> None:
+    rate = OUTPUT_RATE
+    loud = make_tone(0.5, 0.4)
+    # Тихая речь в конце фразы (~-52 dBFS): старый порог 2% от пика срезал её.
+    quiet_tail = make_tone(0.25, 0.003)
+    samples = np.concatenate([np.zeros(int(rate * 0.2)), loud, quiet_tail, np.zeros(int(rate * 0.5))])
+    trimmed = _trim_silence(samples, rate)
+    # Сохраняем громкую часть, тихий хвост и паузу после него, но режем длинную тишину.
+    assert len(trimmed) > int(rate * 0.85)
+    assert len(trimmed) < int(rate * 1.05)
+    # Тихий хвост не должен пропасть: энергия в его области осталась.
+    tail_start = int(rate * 0.52)
+    tail_end = int(rate * 0.75)
+    assert rms_db(trimmed[tail_start:tail_end]) > -80.0
 
 
 def test_quiet_and_loud_converge_to_same_level() -> None:

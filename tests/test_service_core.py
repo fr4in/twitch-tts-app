@@ -1,0 +1,43 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+
+def test_start_bot_requires_channel_and_authorization(service) -> None:
+    svc = service
+    svc.store.update({"channel": "", "auto_start": False})
+    with pytest.raises(ValueError, match="канал"):
+        asyncio.run(svc.start_bot())
+    assert svc.bot_state == "stopped"
+
+    svc.store.update({"channel": "testchan"})
+    with pytest.raises(ValueError, match="войдите"):
+        asyncio.run(svc.start_bot())
+    assert svc.bot_state == "unauthorized"
+    asyncio.run(svc.stop_bot())
+    assert svc.bot_state == "stopped"
+
+
+def test_provider_snapshot_and_fallback_validation(service) -> None:
+    svc = service
+    snapshot = svc.providers_snapshot()
+    assert [item["id"] for item in snapshot["providers"]] == [
+        "fish",
+        "elevenlabs",
+        "openai",
+        "google",
+        "azure",
+        "edge",
+        "yandex",
+    ]
+    assert snapshot["fallback"] == {"to_local": True, "voice": ""}
+    assert any(voice["alias"] == "f1" for voice in snapshot["local_voices"])
+
+    with pytest.raises(ValueError, match="Локальный голос недоступен"):
+        svc.update_fallback({"voice": "missing_voice"})
+
+    fallback = svc.update_fallback({"voice": "piper_natasha"})
+    assert fallback == {"to_local": True, "voice": "natasha"}
+    assert svc.cloud_store.get().fallback_voice == "natasha"

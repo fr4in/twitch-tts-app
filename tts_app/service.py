@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, paths
-from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore, public_config_dict
+from . import __version__, paths, twitch_runner
+from .config import Config, ConfigStore, public_config_dict
 from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
@@ -19,25 +18,16 @@ from .secrets import load_or_create_api_token
 from .tts.audio import list_output_devices
 from .tts.providers import CloudTtsStore
 from .tts.registry import VoiceRegistry
-from .twitch.auth import (
-    DEVICE_IDLE_STATUS,
-    AuthError,
-    DeviceCodeFlow,
-    NetworkError,
-    TokenManager,
-    TokenStore,
-)
-from .twitch.eventsub import EventSubClient
-from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
+from .twitch.auth import TokenStore
+from .twitch.irc_first_msg import IrcFirstMsgClient
+from .twitch_runner import TwitchRunner
 from .updater import UpdateError, UpdateManager
 from .users import UserStore
 
-MAX_CHAT_QUEUE = 1000
-# Публичный refresh-токен Twitch живёт 30 дней, но каждый refresh выдаёт новый
-# токен с новым сроком. Фоновое продление раз в 6 часов не даёт сессии истечь,
-# пока приложение запущено (в том числе в трее).
-REFRESH_KEEPALIVE_INTERVAL = 6 * 3600.0
-REFRESH_KEEPALIVE_AGE = 12 * 3600.0
+# Реэкспорт констант сохранён для совместимости существующих импортов.
+MAX_CHAT_QUEUE = twitch_runner.MAX_CHAT_QUEUE
+REFRESH_KEEPALIVE_INTERVAL = twitch_runner.REFRESH_KEEPALIVE_INTERVAL
+REFRESH_KEEPALIVE_AGE = twitch_runner.REFRESH_KEEPALIVE_AGE
 
 
 class _PipelineProperty:
@@ -57,6 +47,21 @@ class _PipelineProperty:
 
     def __set__(self, instance: TTSService, value: Any) -> None:
         setattr(self._target(instance), self._attr, value)
+
+
+class _RunnerProperty:
+    """Свойство-делегат к атрибуту TwitchRunner (чтение и присваивание)."""
+
+    def __init__(self, attr: str) -> None:
+        self._attr = attr
+
+    def __get__(self, instance: TTSService | None, owner: type[TTSService] | None = None) -> Any:
+        if instance is None:
+            return self
+        return getattr(instance._twitch, self._attr)
+
+    def __set__(self, instance: TTSService, value: Any) -> None:
+        setattr(instance._twitch, self._attr, value)
 
 
 class TTSService:
@@ -106,26 +111,6 @@ class TTSService:
             publish_status=self.publish_status,
         )
         self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
-        self._auth_transport = auth_transport
-
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._twitch_task: asyncio.Task | None = None
-        self._twitch_client: EventSubClient | None = None
-        self._oauth_flow: DeviceCodeFlow | None = None
-        self._token_keepalive_task: asyncio.Task | None = None
-        self._auth_lock: asyncio.Lock | None = None
-        self._auth_lock_loop: asyncio.AbstractEventLoop | None = None
-        self.first_msg_resolver = FirstMsgResolver()
-        self._chat_queue: asyncio.Queue | None = None
-        self._chat_consumer_task: asyncio.Task | None = None
-        self._irc_task: asyncio.Task | None = None
-
-        self.bot_state = "stopped"
-        self.bot_message = "Бот остановлен"
-        self._eventsub_state = "stopped"
-        self._eventsub_message = ""
-        self._irc_state = "stopped"
-        self._irc_message = ""
 
         self.stats: dict[str, Any] = {
             "accepted": 0,
@@ -134,6 +119,23 @@ class TTSService:
             "errors": 0,
             "started_at": time.time(),
         }
+        self._twitch = TwitchRunner(
+            store=self.store,
+            token_store=self.token_store,
+            log=self.log,
+            stats=self.stats,
+            auth_transport=auth_transport,
+            bind_loop=self.bus.bind_loop,
+            publish_status=self.publish_status,
+            publish_auth=self.publish_auth,
+            handle_chat_event=self.handle_chat_event,
+            skip=self.skip,
+            reset_chat_guards=self._reset_chat_guards,
+            start_workers=self._start_workers,
+            start_bot_callback=lambda: self.start_bot(),
+            stop_bot_callback=lambda: self.stop_bot(),
+            irc_client_factory=lambda *args, **kwargs: IrcFirstMsgClient(*args, **kwargs),
+        )
         self._pipeline = TtsPipeline(
             store=self.store,
             registry=self.registry,
@@ -154,10 +156,6 @@ class TTSService:
         self.on_quit_app: Callable[[], None] | None = None
         self.update_manager = update_manager or UpdateManager()
         self.update_manager.set_on_state(self._on_update_state)
-        # Назначается desktop.py для обычного запуска с окном: не запускать бота,
-        # пока не решён вопрос с доступным обновлением.
-        self.defer_autostart_for_updates = False
-        self._autostart_waiting_for_update = False
 
     # ------------------------------------------------------------------ pipeline compatibility
 
@@ -191,6 +189,32 @@ class TTSService:
     @_state.setter
     def _state(self, value: Any) -> None:
         self._pipeline.state = value
+
+    # ------------------------------------------------------------------ twitch compatibility
+
+    _loop = _RunnerProperty("_loop")
+    _twitch_task = _RunnerProperty("_twitch_task")
+    _twitch_client = _RunnerProperty("_twitch_client")
+    _oauth_flow = _RunnerProperty("_oauth_flow")
+    _token_keepalive_task = _RunnerProperty("_token_keepalive_task")
+    _auth_lock = _RunnerProperty("_auth_lock")
+    _auth_lock_loop = _RunnerProperty("_auth_lock_loop")
+    _auth_transport = _RunnerProperty("_auth_transport")
+    first_msg_resolver = _RunnerProperty("first_msg_resolver")
+    _chat_queue = _RunnerProperty("_chat_queue")
+    _chat_consumer_task = _RunnerProperty("_chat_consumer_task")
+    _irc_task = _RunnerProperty("_irc_task")
+    bot_state = _RunnerProperty("bot_state")
+    bot_message = _RunnerProperty("bot_message")
+    _eventsub_state = _RunnerProperty("_eventsub_state")
+    _eventsub_message = _RunnerProperty("_eventsub_message")
+    _irc_state = _RunnerProperty("_irc_state")
+    _irc_message = _RunnerProperty("_irc_message")
+    _bot_running = _RunnerProperty("_bot_running")
+    # Назначается desktop.py для обычного запуска с окном: не запускать бота,
+    # пока не решён вопрос с доступным обновлением.
+    defer_autostart_for_updates = _RunnerProperty("defer_autostart_for_updates")
+    _autostart_waiting_for_update = _RunnerProperty("_autostart_waiting_for_update")
 
     # ------------------------------------------------------------------ logging/events
 
@@ -232,54 +256,34 @@ class TTSService:
 
     def _auth_serial_lock(self) -> asyncio.Lock:
         """Общий lock токенов для бота, фонового продления и logout в текущем loop."""
-        loop = asyncio.get_running_loop()
-        if self._auth_lock is None or self._auth_lock_loop is not loop:
-            self._auth_lock = asyncio.Lock()
-            self._auth_lock_loop = loop
-        return self._auth_lock
+        return self._twitch._auth_serial_lock()
 
     async def startup(self) -> None:
         self._loop = asyncio.get_running_loop()
         self.bus.bind_loop(self._loop)
         self._start_workers()
-        if self._token_keepalive_task is None or self._token_keepalive_task.done():
-            self._token_keepalive_task = asyncio.create_task(
-                self._token_keepalive_loop(), name="token-keepalive"
-            )
+        self._twitch.start_token_keepalive()
         await self._auto_start()
 
     async def shutdown(self) -> None:
         await self._stop_token_keepalive()
         await self._cancel_oauth()
-        await self._stop_twitch_task()
-        self._stop_workers()
         try:
-            self.users.close()
-        except Exception:
-            pass
+            # Сначала штатно останавливаем бота и чистим очередь/задачи,
+            # затем останавливаем воркеры и только потом закрываем ресурсы.
+            await self.stop_bot()
+        finally:
+            self._stop_workers()
+            try:
+                self.users.close()
+            except Exception:
+                pass
 
     async def _stop_token_keepalive(self) -> None:
-        task, self._token_keepalive_task = self._token_keepalive_task, None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning("[oauth] ошибка фонового продления токена: %s", exc)
+        await self._twitch.stop_token_keepalive()
 
     async def _token_keepalive_loop(self) -> None:
-        while True:
-            try:
-                await self.refresh_token_if_due()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning(
-                    "[oauth] ошибка фонового продления входа: %s", exc.__class__.__name__
-                )
-            await asyncio.sleep(REFRESH_KEEPALIVE_INTERVAL)
+        await self._twitch._token_keepalive_loop()
 
     def _start_workers(self) -> None:
         self._pipeline.start_workers()
@@ -288,311 +292,57 @@ class TTSService:
         self._pipeline.stop_workers()
 
     async def _auto_start(self) -> None:
-        cfg = self.store.get()
-        try:
-            delay = float(os.environ.get("TTS_STARTUP_DELAY", "0") or 0)
-        except ValueError:
-            delay = 0.0
-        if delay > 0:
-            self.log.info("[бот] автозапуск: подключаюсь к Twitch через %.0f с", delay)
-            await asyncio.sleep(delay)
-        if not cfg.auto_start:
-            self._set_bot_state("stopped", "Бот остановлен (автозапуск бота выключен)")
-            return
-        if self.defer_autostart_for_updates and cfg.updates.auto_check:
-            self._autostart_waiting_for_update = True
-            self.defer_autostart_for_updates = False
-            self.log.info("[бот] автозапуск отложен до завершения проверки обновлений")
-            self._set_bot_state("stopped", "Проверка обновлений…")
-            return
-        if not cfg.channel:
-            self._set_bot_state("stopped", "Укажите канал в настройках")
-            return
-        if not cfg.twitch_client_id:
-            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
-            return
-        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
-            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
-            return
-        try:
-            await self.start_bot()
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[бот] автозапуск не удался: %s", exc)
+        await self._twitch.auto_start()
 
     def _release_deferred_autostart(self, reason: str) -> None:
-        if not self._autostart_waiting_for_update:
-            return
-        self._autostart_waiting_for_update = False
-        self.defer_autostart_for_updates = False
-        self.log.info("[бот] проверка обновлений завершена (%s) — запускаю автозапуск", reason)
-        loop = self._loop
-        if loop is not None and loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(self._resume_autostart(), loop)
-
-            def _done(done_future: Any) -> None:
-                try:
-                    done_future.result()
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning(
-                        "[бот] автозапуск после проверки обновлений не удался: %s", exc
-                    )
-
-            future.add_done_callback(_done)
-        else:
-            self._resume_autostart_threadsafe()
+        self._twitch.release_deferred_autostart(reason)
 
     def _resume_autostart_threadsafe(self) -> None:
-        try:
-            asyncio.run(self._resume_autostart())
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[бот] автозапуск после проверки обновлений не удался: %s", exc)
+        self._twitch._resume_autostart_threadsafe()
 
     async def _resume_autostart(self) -> None:
-        if self._bot_running():
-            return
-        await self._auto_start()
+        await self._twitch._resume_autostart()
 
     # ------------------------------------------------------------------ bot state / auth
 
     def _set_bot_state(self, state: str, message: str) -> None:
-        self.bot_state = state
-        self.bot_message = message
-        self.publish_status()
-
-    def _bot_running(self) -> bool:
-        return bool(self._twitch_task and not self._twitch_task.done())
+        self._twitch._set_bot_state(state, message)
 
     async def start_bot(self) -> None:
-        if self._bot_running():
-            return
-        self._autostart_waiting_for_update = False
-        self.defer_autostart_for_updates = False
-        cfg = self.store.get()
-        if not cfg.channel:
-            self._set_bot_state("stopped", "Укажите канал в настройках")
-            raise ValueError("Не указан канал Twitch")
-        if not cfg.twitch_client_id:
-            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
-            raise ValueError("Не задан Client ID приложения Twitch")
-        tokens_info = self.token_store.info(cfg.twitch_client_id)
-        if not tokens_info["authorized"]:
-            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
-            if tokens_info["client_mismatch"] or tokens_info["client_missing"]:
-                raise ValueError("Сохранённый токен Twitch относится к другому приложению — войдите с Twitch заново")
-            raise ValueError("Нет авторизации Twitch")
-        if self._loop is None:
-            self._loop = asyncio.get_running_loop()
-            self.bus.bind_loop(self._loop)
-        self._reset_chat_guards()
-        self._start_workers()
-        self.log.info("[бот] запуск для канала #%s", cfg.channel)
-        self._eventsub_state = "connecting"
-        self._eventsub_message = "Подключение к Twitch…"
-        self._irc_state = "connecting"
-        self._irc_message = "Подключение к IRC…"
-        self._set_bot_state("connecting", "Подключение к Twitch…")
-        self._chat_queue = asyncio.Queue(maxsize=MAX_CHAT_QUEUE)
-        self._chat_consumer_task = asyncio.create_task(
-            self._chat_consumer_loop(self._chat_queue), name="chat-consumer"
-        )
-        self._twitch_task = asyncio.create_task(self._run_twitch(cfg), name="twitch-eventsub")
+        await self._twitch.start_bot()
 
     async def _run_twitch(self, cfg: Config) -> None:
-        token_manager = TokenManager(
-            self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
-            transport=self._auth_transport,
-            lock=self._auth_serial_lock(),
-        )
-        client = EventSubClient(
-            token_manager,
-            cfg.twitch_client_id,
-            cfg.channel,
-            self._on_twitch_chat_event,
-            on_state=self._on_twitch_state,
-        )
-        self._twitch_client = client
-        irc_task = asyncio.create_task(
-            self._run_irc(token_manager, cfg.channel), name="twitch-irc"
-        )
-        self._irc_task = irc_task
-        try:
-            await client.run()
-        except asyncio.CancelledError:
-            self._set_bot_state("stopped", "Бот остановлен")
-            raise
-        except AuthError as exc:
-            self.log.warning("[twitch] %s", exc)
-            self._set_bot_state("unauthorized", str(exc))
-        except Exception as exc:  # noqa: BLE001
-            self.log.error("[twitch] клиент остановлен с ошибкой: %s", exc)
-            self._set_bot_state("error", str(exc))
-        finally:
-            self._irc_task = None
-            if not irc_task.done():
-                irc_task.cancel()
-            try:
-                await irc_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self.first_msg_resolver.set_connected(False)
+        await self._twitch._run_twitch(cfg)
 
-    async def _run_irc(self, token_manager: TokenManager, channel: str) -> None:
-        try:
-            client = IrcFirstMsgClient(
-                token_manager,
-                channel,
-                self.first_msg_resolver,
-                on_state=self._on_irc_state,
-            )
-            await client.run()
-        except asyncio.CancelledError:
-            raise
-        except (AuthError, ValueError) as exc:
-            self.log.warning("[irc] %s", exc)
-            self._on_irc_state("unauthorized", f"IRC: {exc}")
-        finally:
-            self.first_msg_resolver.set_connected(False)
+    async def _run_irc(self, token_manager: Any, channel: str) -> None:
+        await self._twitch._run_irc(token_manager, channel)
 
     def _on_twitch_chat_event(self, event: dict[str, Any]) -> None:
-        queue_obj = self._chat_queue
-        if queue_obj is None:
-            self.handle_chat_event(event)
-            return
-        item = (time.time(), event)
-        try:
-            queue_obj.put_nowait(item)
-        except asyncio.QueueFull:
-            # Защита памяти: отбрасываем самое старое событие, а не копим бесконечно.
-            try:
-                queue_obj.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            try:
-                queue_obj.put_nowait(item)
-            except asyncio.QueueFull:
-                pass
-            self.log.warning("[twitch] очередь событий переполнена — старейшее сообщение отброшено")
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[twitch] не удалось поставить сообщение в очередь: %s", exc)
+        self._twitch._on_twitch_chat_event(event)
 
     async def _chat_consumer_loop(self, chat_queue: asyncio.Queue) -> None:
-        while True:
-            received_at, event = await chat_queue.get()
-            try:
-                first_msg = await self.first_msg_resolver.resolve_event(event, FIRST_MSG_TIMEOUT)
-                self.handle_chat_event(event, first_msg=first_msg, received_at=received_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.log.exception("[twitch] ошибка обработки сообщения: %s", exc)
+        await self._twitch._chat_consumer_loop(chat_queue)
 
     def _apply_component_state(self, source: str, state: str, message: str) -> None:
-        if source == "eventsub":
-            previous, self._eventsub_state, self._eventsub_message = (
-                self._eventsub_state,
-                state,
-                message,
-            )
-        else:
-            previous, self._irc_state, self._irc_message = (
-                self._irc_state,
-                state,
-                message,
-            )
-        failure_states = ("reconnecting", "error", "unauthorized")
-        if state in failure_states and previous not in failure_states:
-            # Считаем один сбой на эпизод, а не каждую попытку переподключения.
-            self.stats["errors"] += 1
-        self._recompute_bot_state()
+        self._twitch._apply_component_state(source, state, message)
 
     def _on_twitch_state(self, state: str, message: str) -> None:
-        self._apply_component_state("eventsub", state, message)
+        self._twitch._on_twitch_state(state, message)
 
     def _on_irc_state(self, state: str, message: str) -> None:
-        self._apply_component_state("irc", state, message)
+        self._twitch._on_irc_state(state, message)
 
     def _recompute_bot_state(self) -> None:
-        if not self._bot_running():
-            return
-        es_state = self._eventsub_state
-        if es_state in ("connecting", "reconnecting", "unauthorized", "error"):
-            self._set_bot_state(
-                es_state, self._eventsub_message or "Подключение к Twitch…"
-            )
-            return
-        if es_state == "connected":
-            irc_state = self._irc_state
-            if irc_state in ("connecting", "reconnecting", "unauthorized", "error"):
-                # Основной канал EventSub работает, но IRC для first-msg ещё не готов.
-                self._set_bot_state(
-                    "reconnecting", self._irc_message or "IRC: переподключение…"
-                )
-            else:
-                self._set_bot_state(
-                    "connected", self._eventsub_message or "Чат подключён"
-                )
-            return
-        self._set_bot_state(es_state or "connecting", self._eventsub_message)
+        self._twitch._recompute_bot_state()
 
     async def _stop_twitch_task(self) -> None:
-        tasks = [
-            task
-            for task in (self._twitch_task, self._irc_task, self._chat_consumer_task)
-            if task is not None
-        ]
-        self._twitch_task = None
-        self._irc_task = None
-        self._chat_consumer_task = None
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self.first_msg_resolver.set_connected(False)
-        self.first_msg_resolver.clear()
-        queue_obj, self._chat_queue = self._chat_queue, None
-        if queue_obj is not None:
-            while not queue_obj.empty():
-                try:
-                    queue_obj.get_nowait()
-                except Exception:
-                    break
+        await self._twitch._stop_twitch_task()
 
     async def stop_bot(self) -> None:
-        was_running = self._bot_running() or self.bot_state not in ("stopped",)
-        await self._stop_twitch_task()
-        self.skip(announce=False)
-        self._reset_chat_guards()
-        self._eventsub_state = "stopped"
-        self._eventsub_message = ""
-        self._irc_state = "stopped"
-        self._irc_message = ""
-        if was_running:
-            self.log.info("[бот] остановлен")
-        self._set_bot_state("stopped", "Бот остановлен")
+        await self._twitch.stop_bot()
 
     def auth_status(self) -> dict[str, Any]:
-        cfg = self.store.get()
-        tokens = self.token_store.info(cfg.twitch_client_id)
-        mode = "confidential" if cfg.twitch_client_secret else "public"
-        flow = (
-            self._oauth_flow.status_dict()
-            if self._oauth_flow is not None
-            else dict(DEVICE_IDLE_STATUS, mode=mode)
-        )
-        return {
-            "tokens": tokens,
-            "flow": flow,
-            "client_id": cfg.twitch_client_id,
-            "default_client_id": DEFAULT_TWITCH_CLIENT_ID,
-            "client_mode": mode,
-            "client_configured": bool(cfg.twitch_client_id),
-        }
+        return self._twitch.auth_status()
 
     async def refresh_token_if_due(self) -> bool:
         """Фоново продлить вход, если refresh-токен давно не обновлялся.
@@ -601,119 +351,22 @@ class TTSService:
         и раз в несколько часов обновляет refresh-токен публичного клиента,
         сбрасывая его 30-дневный срок.
         """
-        cfg = self.store.get()
-        if not cfg.twitch_client_id:
-            return False
-        flow = self._oauth_flow
-        if flow is not None and flow.status.get("state") == "waiting":
-            return False
-        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
-            return False
-        # lock передаётся в TokenManager: он же сериализует refresh бота,
-        # фоновое продление и logout/смену приложения.
-        manager = TokenManager(
-            self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
-            transport=self._auth_transport,
-            lock=self._auth_serial_lock(),
-        )
-        try:
-            updated = await manager.keepalive_if_due(REFRESH_KEEPALIVE_AGE)
-        except AuthError as exc:
-            self.log.warning("[oauth] не удалось продлить вход: %s", exc)
-            self.publish_auth()
-            return False
-        except NetworkError as exc:
-            self.log.warning("[oauth] не удалось продлить вход (сеть): %s", exc)
-            return False
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[oauth] ошибка продления входа: %s", exc.__class__.__name__)
-            return False
-        if updated is None:
-            return False
-        self.log.info("[oauth] сессия Twitch продлена в фоне")
-        self.publish_auth()
-        return True
+        return await self._twitch.refresh_token_if_due()
 
     async def start_auth(self) -> dict[str, Any]:
-        cfg = self.store.get()
-        if not cfg.twitch_client_id:
-            raise ValueError("Не задан Client ID приложения Twitch в настройках.")
-        current = self._oauth_flow
-        if (
-            current is not None
-            and current.status.get("state") == "waiting"
-            and current.client_id == cfg.twitch_client_id
-            and current.client_secret == cfg.twitch_client_secret
-        ):
-            return current.status_dict()
-        await self._cancel_oauth()
-        flow = DeviceCodeFlow(
-            self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
-            on_finished=self._on_oauth_finished,
-            transport=self._auth_transport,
-        )
-        self._oauth_flow = flow
-        try:
-            status = await flow.start()
-        except Exception:
-            if self._oauth_flow is flow:
-                self._oauth_flow = None
-            raise
-        self.log.info(
-            "[oauth] запрошен код устройства (%s)",
-            "конфиденциальный клиент" if cfg.twitch_client_secret else "публичный клиент",
-        )
-        self.publish_auth()
-        return status
+        return await self._twitch.start_auth()
 
     async def cancel_auth(self) -> dict[str, Any]:
-        await self._cancel_oauth()
-        self.log.info("[oauth] ожидание входа отменено")
-        self.publish_auth()
-        return self.auth_status()
+        return await self._twitch.cancel_auth()
 
     async def _cancel_oauth(self) -> None:
-        flow, self._oauth_flow = self._oauth_flow, None
-        if flow is not None:
-            try:
-                await flow.stop()
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning("[oauth] не удалось остановить ожидание входа: %s", exc)
+        await self._twitch._cancel_oauth()
 
     async def _on_oauth_finished(self, status: dict[str, Any]) -> None:
-        state = status.get("state")
-        if state == "done":
-            self.log.info("[oauth] авторизация пройдена: %s", status.get("login") or "")
-        elif state == "failed":
-            self.log.warning("[oauth] авторизация не завершена: %s", status.get("message") or "")
-        self.publish_auth()
-        if state == "done":
-            cfg = self.store.get()
-            if self._bot_running():
-                await self.stop_bot()
-                try:
-                    await self.start_bot()
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning("[бот] не удалось перезапустить после авторизации: %s", exc)
-            elif cfg.channel and cfg.auto_start:
-                try:
-                    await self.start_bot()
-                except Exception as exc:  # noqa: BLE001
-                    self.log.warning("[бот] не удалось запустить после авторизации: %s", exc)
+        await self._twitch._on_oauth_finished(status)
 
     async def logout(self) -> None:
-        await self._cancel_oauth()
-        await self._stop_twitch_task()
-        async with self._auth_serial_lock():
-            # Ждём возможный фоновый refresh, чтобы он не вернул токены после очистки.
-            self.token_store.clear()
-        self.log.info("[oauth] авторизация сброшена")
-        self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
-        self.publish_auth()
+        await self._twitch.logout()
 
     # ------------------------------------------------------------------ config
 
@@ -882,25 +535,10 @@ class TTSService:
 
     def _request_emergency_stop(self, reason: str) -> None:
         """Узкий callback из tts-generation: планирует аварийную остановку бота."""
-        loop = self._loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._emergency_stop(reason), loop)
-        else:
-            self.log.error("[бот] остановлен: %s", reason)
-            self._set_bot_state("error", f"Остановлен: {reason}")
+        self._twitch.request_emergency_stop(reason)
 
     async def _emergency_stop(self, reason: str) -> None:
-        try:
-            await self._stop_twitch_task()
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[бот] ошибка остановки задач при аварийной остановке: %s", exc)
-        self.skip(announce=False)
-        self._eventsub_state = "stopped"
-        self._eventsub_message = ""
-        self._irc_state = "stopped"
-        self._irc_message = ""
-        self.log.error("[бот] остановлен: %s", reason)
-        self._set_bot_state("error", f"Остановлен: {reason}")
+        await self._twitch.emergency_stop(reason)
 
     def _generation_loop(self) -> None:
         self._pipeline._generation_loop()

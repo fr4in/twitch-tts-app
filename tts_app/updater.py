@@ -28,6 +28,10 @@ import httpx
 from . import __version__
 
 DEFAULT_MANIFEST_URL = "https://raw.githubusercontent.com/fr4in/twitch-tts-app/main/update.json"
+
+
+def default_manifest_url() -> str:
+    return str(os.environ.get("TTS_UPDATE_URL") or "").strip() or DEFAULT_MANIFEST_URL
 APP_EXE = "TwitchTTS.exe"
 APP_INTERNAL = "_internal"
 MAX_MANIFEST_BYTES = 256 * 1024
@@ -383,7 +387,7 @@ class UpdateManager:
         self,
         *,
         current_version: str | None = None,
-        manifest_url: str = DEFAULT_MANIFEST_URL,
+        manifest_url: str | None = None,
         transport: httpx.BaseTransport | None = None,
         install_dir: Path | None = None,
         updates_dir: Path | None = None,
@@ -392,7 +396,7 @@ class UpdateManager:
         launcher: Callable[..., None] | None = None,
     ) -> None:
         self.current_version = str(current_version or __version__)
-        self.manifest_url = manifest_url
+        self.manifest_url = manifest_url or default_manifest_url()
         self._transport = transport
         self._frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
         if install_dir is not None:
@@ -539,7 +543,7 @@ class UpdateManager:
             if self._state["state"] in _BUSY_STATES:
                 return dict(self._state)
             info = self._info
-            if self._state["state"] != "available" or info is None:
+            if info is None or self._state["state"] not in ("available", "error"):
                 raise UpdateError("нет доступного обновления для скачивания")
             self._staged_dir = None
         snapshot = self._begin_busy("downloading", "Скачивание обновления…")

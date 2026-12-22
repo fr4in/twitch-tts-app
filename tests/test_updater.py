@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -293,9 +294,151 @@ def test_updates_api_endpoints(tmp_path: Path) -> None:
                 break
             time.sleep(0.02)
         assert client.get("/api/updates").json()["state"] == "available"
+        dismissed = client.post("/api/updates/dismiss")
+        assert dismissed.status_code == 200 and dismissed.json()["state"] == "available"
         assert client.get("/api/config").json()["updates"] == {"auto_check": True}
 
     cfg = store.get()
     assert cfg.updates.auto_check is True
     updated = store.update({"updates": {"auto_check": False}})
     assert updated.updates.auto_check is False
+
+
+def test_download_retry_after_transient_error(tmp_path: Path) -> None:
+    zip_bytes = make_update_zip()
+    sha = hashlib.sha256(zip_bytes).hexdigest()
+    manifest_body = json.dumps(manifest("0.3.0", sha, size=len(zip_bytes))).encode("utf-8")
+    download_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal download_calls
+        if request.url.path == "/update.json":
+            return httpx.Response(200, content=manifest_body)
+        download_calls += 1
+        if download_calls == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, content=zip_bytes)
+
+    manager = UpdateManager(
+        current_version="0.2.0",
+        manifest_url="https://example.test/update.json",
+        transport=httpx.MockTransport(handler),
+        updates_dir=tmp_path / "updates",
+        frozen=False,
+    )
+    assert manager.check(background=False)["state"] == "available"
+    failed = manager.download(background=False)
+    assert failed["state"] == "error"
+    retried = manager.download(background=False)
+    assert retried["state"] == "ready"
+    assert download_calls == 2
+
+
+def test_deferred_autostart_waits_for_update_decision(tmp_path: Path, monkeypatch) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(Config(auto_start=True, channel="testchan"))
+    svc = TTSService(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "tts.db",
+        tokens_path=tmp_path / "tokens.json",
+        logs_dir=tmp_path / "logs",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+    )
+    svc.defer_autostart_for_updates = True
+    started: list[bool] = []
+
+    async def fake_start_bot() -> None:
+        started.append(True)
+        svc.bot_state = "connected"
+
+    monkeypatch.setattr(svc, "start_bot", fake_start_bot)
+    monkeypatch.setattr(
+        svc.token_store,
+        "info",
+        lambda _client_id: {
+            "authorized": True,
+            "login": "testchan",
+            "user_id": "1",
+            "scopes": [],
+            "required_scopes": [],
+            "extra_scopes": [],
+            "expires_at": None,
+            "refresh_issued_at": None,
+            "has_tokens": True,
+            "client_bound": True,
+            "client_mismatch": False,
+            "client_missing": False,
+        },
+    )
+
+    async def scenario() -> None:
+        await svc.startup()
+        try:
+            assert svc._autostart_waiting_for_update is True
+            assert started == []
+            # Доступное обновление ждёт решения пользователя.
+            svc._on_update_state({"state": "available", "latest_version": "0.3.0"})
+            await asyncio.sleep(0.05)
+            assert started == []
+            svc.dismiss_update_prompt()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not started:
+                await asyncio.sleep(0.02)
+            assert started == [True]
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(scenario())
+
+    # Ошибка проверки/актуальная версия не блокируют автозапуск.
+    store2 = ConfigStore(tmp_path / "config2.json")
+    store2.save(Config(auto_start=True, channel="testchan"))
+    svc2 = TTSService(
+        config_path=tmp_path / "config2.json",
+        db_path=tmp_path / "tts2.db",
+        tokens_path=tmp_path / "tokens2.json",
+        logs_dir=tmp_path / "logs2",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+    )
+    svc2.defer_autostart_for_updates = True
+    started2: list[bool] = []
+
+    async def fake_start_bot2() -> None:
+        started2.append(True)
+        svc2.bot_state = "connected"
+
+    monkeypatch.setattr(svc2, "start_bot", fake_start_bot2)
+    monkeypatch.setattr(
+        svc2.token_store,
+        "info",
+        lambda _client_id: {
+            "authorized": True,
+            "login": "testchan",
+            "user_id": "1",
+            "scopes": [],
+            "required_scopes": [],
+            "extra_scopes": [],
+            "expires_at": None,
+            "refresh_issued_at": None,
+            "has_tokens": True,
+            "client_bound": True,
+            "client_mismatch": False,
+            "client_missing": False,
+        },
+    )
+
+    async def scenario2() -> None:
+        await svc2.startup()
+        try:
+            assert svc2._autostart_waiting_for_update is True
+            svc2._on_update_state({"state": "error", "message": "нет сети"})
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not started2:
+                await asyncio.sleep(0.02)
+            assert started2 == [True]
+        finally:
+            await svc2.shutdown()
+
+    asyncio.run(scenario2())

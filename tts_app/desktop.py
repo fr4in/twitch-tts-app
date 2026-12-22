@@ -268,6 +268,11 @@ def run_main(argv: list[str] | None = None) -> int:
     # загрузить свежую панель со ссылками на актуальные assets.
     window_url = f"{url}?v={int(time.time())}"
     app = create_app(service)
+    # При обычном запуске с окном откладываем автозапуск бота, пока не завершится
+    # проверка обновлений и пользователь не решит, обновляться ли сейчас.
+    service.defer_autostart_for_updates = bool(
+        cfg.auto_start and cfg.updates.auto_check and not args.autostart and not args.no_window
+    )
     server = ServerThread(app, "127.0.0.1", port)
     try:
         server.start()

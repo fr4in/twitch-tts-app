@@ -21,6 +21,7 @@
   import Queue from './pages/Queue.svelte'
   import Logs from './pages/Logs.svelte'
   import SettingsPage from './pages/Settings.svelte'
+  import UpdateModal from './components/UpdateModal.svelte'
   import { app, type PageId } from './lib/state.svelte'
   import { botStateTone, connectionStateLabel, formatHotkey } from './lib/format'
 
@@ -180,6 +181,10 @@
     </main>
   </div>
 </div>
+
+{#if app.updatePromptVersion}
+  <UpdateModal />
+{/if}
 
 <div class="fixed bottom-5 right-5 z-50 flex w-[340px] max-w-[calc(100vw-2.5rem)] flex-col gap-2">
   {#each app.toasts as toast (toast.id)}

@@ -178,6 +178,10 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     async def api_updates_check() -> dict[str, Any]:
         return svc.check_updates()
 
+    @app.post("/api/updates/dismiss")
+    async def api_updates_dismiss() -> dict[str, Any]:
+        return svc.dismiss_update_prompt()
+
     @app.post("/api/updates/download")
     async def api_updates_download() -> dict[str, Any]:
         try:

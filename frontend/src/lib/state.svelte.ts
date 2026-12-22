@@ -40,6 +40,8 @@ class AppState {
   auth = $state<AuthStatus | null>(null)
   providers = $state<ProviderInfo[]>([])
   updates = $state<UpdateStatus | null>(null)
+  dismissedUpdateVersion = $state<string | null>(null)
+  updatePromptVersion = $state<string | null>(null)
   fallback = $state<FallbackSettings>({ to_local: true, voice: '' })
   localVoices = $state<LocalVoiceOption[]>([])
   page = $state<PageId>('overview')
@@ -120,7 +122,7 @@ class AppState {
     })
     source.addEventListener('update', (event) => {
       try {
-        this.updates = JSON.parse((event as MessageEvent).data) as UpdateStatus
+        this.applyUpdateStatus(JSON.parse((event as MessageEvent).data) as UpdateStatus)
       } catch {
         /* ignore */
       }
@@ -251,9 +253,20 @@ class AppState {
     }
   }
 
+  private applyUpdateStatus(status: UpdateStatus): void {
+    this.updates = status
+    if (
+      status.state === 'available' &&
+      status.latest_version &&
+      status.latest_version !== this.dismissedUpdateVersion
+    ) {
+      this.updatePromptVersion = status.latest_version
+    }
+  }
+
   async refreshUpdates(): Promise<void> {
     try {
-      this.updates = await api<UpdateStatus>('/api/updates')
+      this.applyUpdateStatus(await api<UpdateStatus>('/api/updates'))
     } catch {
       /* ignore */
     }
@@ -261,7 +274,7 @@ class AppState {
 
   async checkUpdates(): Promise<void> {
     try {
-      this.updates = await api<UpdateStatus>('/api/updates/check', { method: 'POST' })
+      this.applyUpdateStatus(await api<UpdateStatus>('/api/updates/check', { method: 'POST' }))
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
     }
@@ -269,7 +282,7 @@ class AppState {
 
   async downloadUpdate(): Promise<void> {
     try {
-      this.updates = await api<UpdateStatus>('/api/updates/download', { method: 'POST' })
+      this.applyUpdateStatus(await api<UpdateStatus>('/api/updates/download', { method: 'POST' }))
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
       void this.refreshUpdates()
@@ -278,11 +291,22 @@ class AppState {
 
   async installUpdate(): Promise<void> {
     try {
-      this.updates = await api<UpdateStatus>('/api/updates/install', { method: 'POST' })
+      this.applyUpdateStatus(await api<UpdateStatus>('/api/updates/install', { method: 'POST' }))
       this.toast('Приложение перезапустится для установки обновления', 'info')
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
       void this.refreshUpdates()
+    }
+  }
+
+  async dismissUpdatePrompt(): Promise<void> {
+    const version = this.updates?.latest_version || ''
+    if (version) this.dismissedUpdateVersion = version
+    this.updatePromptVersion = null
+    try {
+      this.applyUpdateStatus(await api<UpdateStatus>('/api/updates/dismiss', { method: 'POST' }))
+    } catch {
+      /* локальная ошибка не должна мешать работе приложения */
     }
   }
 

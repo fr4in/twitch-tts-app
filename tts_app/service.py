@@ -155,6 +155,10 @@ class TTSService:
         self.on_quit_app: Callable[[], None] | None = None
         self.update_manager = update_manager or UpdateManager()
         self.update_manager.set_on_state(self._on_update_state)
+        # Назначается desktop.py для обычного запуска с окном: не запускать бота,
+        # пока не решён вопрос с доступным обновлением.
+        self.defer_autostart_for_updates = False
+        self._autostart_waiting_for_update = False
 
     # ------------------------------------------------------------------ logging/events
 
@@ -178,6 +182,10 @@ class TTSService:
 
     def _on_update_state(self, state: dict[str, Any]) -> None:
         self._publish("update", state)
+        if self._autostart_waiting_for_update:
+            current = str(state.get("state") or "")
+            if current in ("up_to_date", "error"):
+                self._release_deferred_autostart(current)
 
     def add_config_listener(self, callback: Callable[[Config, Config], None]) -> None:
         self._config_listeners.append(callback)
@@ -266,6 +274,12 @@ class TTSService:
         if not cfg.auto_start:
             self._set_bot_state("stopped", "Бот остановлен (автозапуск бота выключен)")
             return
+        if self.defer_autostart_for_updates and cfg.updates.auto_check:
+            self._autostart_waiting_for_update = True
+            self.defer_autostart_for_updates = False
+            self.log.info("[бот] автозапуск отложен до завершения проверки обновлений")
+            self._set_bot_state("stopped", "Проверка обновлений…")
+            return
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
             return
@@ -280,6 +294,39 @@ class TTSService:
         except Exception as exc:  # noqa: BLE001
             self.log.warning("[бот] автозапуск не удался: %s", exc)
 
+    def _release_deferred_autostart(self, reason: str) -> None:
+        if not self._autostart_waiting_for_update:
+            return
+        self._autostart_waiting_for_update = False
+        self.defer_autostart_for_updates = False
+        self.log.info("[бот] проверка обновлений завершена (%s) — запускаю автозапуск", reason)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(self._resume_autostart(), loop)
+
+            def _done(done_future: Any) -> None:
+                try:
+                    done_future.result()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(
+                        "[бот] автозапуск после проверки обновлений не удался: %s", exc
+                    )
+
+            future.add_done_callback(_done)
+        else:
+            self._resume_autostart_threadsafe()
+
+    def _resume_autostart_threadsafe(self) -> None:
+        try:
+            asyncio.run(self._resume_autostart())
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[бот] автозапуск после проверки обновлений не удался: %s", exc)
+
+    async def _resume_autostart(self) -> None:
+        if self._bot_running():
+            return
+        await self._auto_start()
+
     # ------------------------------------------------------------------ bot state / auth
 
     def _set_bot_state(self, state: str, message: str) -> None:
@@ -293,6 +340,8 @@ class TTSService:
     async def start_bot(self) -> None:
         if self._bot_running():
             return
+        self._autostart_waiting_for_update = False
+        self.defer_autostart_for_updates = False
         cfg = self.store.get()
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
@@ -1389,6 +1438,10 @@ class TTSService:
 
     def check_updates(self) -> dict[str, Any]:
         return self.update_manager.check(background=True)
+
+    def dismiss_update_prompt(self) -> dict[str, Any]:
+        self._release_deferred_autostart("обновление отложено")
+        return self.update_manager.status()
 
     def download_update(self) -> dict[str, Any]:
         try:

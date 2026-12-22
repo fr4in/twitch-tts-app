@@ -18,6 +18,7 @@ from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
 from .models import TtsJob
+from .pipeline import ACTIVE_STATUSES, PipelineState
 from .providers_facade import ProviderFacade
 from .rules import evaluate_message
 from .secrets import load_or_create_api_token
@@ -40,11 +41,6 @@ from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstM
 from .updater import UpdateError, UpdateManager
 from .users import UserStore
 
-ACTIVE_STATUSES = ("queued", "synthesizing", "ready", "playing")
-TERMINAL_STATUSES = ("done", "skipped", "error")
-MAX_HISTORY_JOBS = 120
-MAX_OVERLAY_AUDIO = 40
-OVERLAY_AUDIO_TTL = 900.0
 MAX_CHAT_QUEUE = 1000
 FAST_CHAT_LOG_INTERVAL = 5.0
 SYNTH_ERROR_WINDOW = 60.0
@@ -130,11 +126,7 @@ class TTSService:
         self._workers_started = False
         self._workers_lock = threading.Lock()
 
-        self._jobs_lock = threading.RLock()
-        self.jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._cancel_events: dict[str, threading.Event] = {}
-        self._timing_marks: dict[str, dict[str, Any]] = {}
-        self._current_play_job: str | None = None
+        self._state = PipelineState()
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
         self._fast_chat_times: deque[float] = deque()
@@ -151,9 +143,6 @@ class TTSService:
             "errors": 0,
             "started_at": time.time(),
         }
-
-        self._overlay_lock = threading.Lock()
-        self._overlay_audio: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
 
         self._config_listeners: list[Callable[[Config, Config], None]] = []
         # Назначается desktop.py: показать/поднять окно приложения (для трея и второго запуска).
@@ -271,9 +260,7 @@ class TTSService:
                 return
             self._workers_started = False
         self._workers_stop.set()
-        with self._jobs_lock:
-            for job_id in list(self._cancel_events):
-                self._cancel_events[job_id].set()
+        self._state.cancel_all_events()
         self.gen_queue.put(None)
         self.play_queue.put(None)
 
@@ -930,59 +917,34 @@ class TTSService:
             created_at=now,
             cancel_event=cancel_event,
         )
-        with self._jobs_lock:
-            entry = {
-                "id": job_id,
-                "message_id": msg.message_id,
-                "nick": msg.nick,
-                "display_name": msg.display_name,
-                "level": decision.level,
-                "voice": decision.voice,
-                "text": decision.tts_text,
-                "speak_text": decision.speak_text,
-                "status": "queued",
-                "error": None,
-                "engine": None,
-                "timings": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            self.jobs[job_id] = entry
-            self._cancel_events[job_id] = cancel_event
-            self._trim_jobs_locked()
+        entry = {
+            "id": job_id,
+            "message_id": msg.message_id,
+            "nick": msg.nick,
+            "display_name": msg.display_name,
+            "level": decision.level,
+            "voice": decision.voice,
+            "text": decision.tts_text,
+            "speak_text": decision.speak_text,
+            "status": "queued",
+            "error": None,
+            "engine": None,
+            "timings": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._state.add_job(job_id, entry, cancel_event)
         self.stats["accepted"] += 1
         self.gen_queue.put(job)
         self.publish_jobs()
         self.publish_status()
 
-    def _trim_jobs_locked(self) -> None:
-        while len(self.jobs) > MAX_HISTORY_JOBS:
-            removed = False
-            for job_id, entry in list(self.jobs.items()):
-                if entry["status"] in TERMINAL_STATUSES:
-                    self.jobs.pop(job_id, None)
-                    self._cancel_events.pop(job_id, None)
-                    self._timing_marks.pop(job_id, None)
-                    removed = True
-                    break
-            if not removed:
-                break
-
     def _update_job(self, job_id: str, **fields: Any) -> None:
-        with self._jobs_lock:
-            entry = self.jobs.get(job_id)
-            if entry is None:
-                return
-            entry.update(fields)
-            entry["updated_at"] = time.time()
-            if entry["status"] in TERMINAL_STATUSES:
-                self._cancel_events.pop(job_id, None)
-                self._timing_marks.pop(job_id, None)
-        self.publish_jobs()
+        if self._state.update_job(job_id, fields):
+            self.publish_jobs()
 
     def jobs_snapshot(self) -> list[dict[str, Any]]:
-        with self._jobs_lock:
-            return [dict(entry) for entry in self.jobs.values()]
+        return self._state.jobs_snapshot()
 
     # ------------------------------------------------------------------ workers
 
@@ -1038,30 +1000,15 @@ class TTSService:
         )
 
     def _record_first_sound(self, job_id: str, elapsed_ms: float) -> None:
-        with self._jobs_lock:
-            entry = self.jobs.get(job_id)
-            if entry is None:
-                return
-            timings = dict(entry.get("timings") or {})
-            if not timings or "first_sound_ms" in timings:
-                return
-            minimum = float(timings.get("total_ms", 0))
-            timings["first_sound_ms"] = max(0, int(round(max(elapsed_ms, minimum))))
-            entry["timings"] = timings
-            entry["updated_at"] = time.time()
-        self.publish_jobs()
+        if self._state.record_first_sound(job_id, elapsed_ms):
+            self.publish_jobs()
 
     def overlay_started(self, job_id: str) -> None:
         """Overlay сообщил, что реально начал воспроизводить фразу."""
         now = time.time()
-        with self._jobs_lock:
-            entry = self.jobs.get(job_id)
-            if entry is None or entry.get("status") != "playing":
-                return
-            created_at = float(entry.get("created_at") or now)
-            if not entry.get("play_started_at"):
-                entry["play_started_at"] = now
-                entry["updated_at"] = now
+        created_at = self._state.mark_overlay_started(job_id, now)
+        if created_at is None:
+            return
         self._record_first_sound(job_id, (now - created_at) * 1000.0)
         self.publish_status()
 
@@ -1186,37 +1133,27 @@ class TTSService:
             actual_voice = fallback_fields.get("fallback_voice") or job.voice
             actual_info = self.registry.resolve(actual_voice)
             engine = actual_info.engine if actual_info is not None else ""
-            with self._jobs_lock:
-                self._timing_marks[job.id] = {
+            self._state.set_timing_marks(
+                job.id,
+                {
                     "queue_ms": max(0.0, (gen_started - job.created_at) * 1000.0),
                     "synth_ms": max(0.0, synth_ms),
                     "fx_ms": max(0.0, fx_ms),
                     "ready_at": time.time(),
                     "engine": engine,
-                }
+                },
+            )
             self._update_job(job.id, status="ready", **fallback_fields)
             self.play_queue.put((job.id, pcm))
 
     def _store_overlay_audio(self, job_id: str, wav: bytes) -> None:
-        now = time.time()
-        with self._overlay_lock:
-            self._overlay_audio[job_id] = (wav, now)
-            while len(self._overlay_audio) > MAX_OVERLAY_AUDIO:
-                self._overlay_audio.popitem(last=False)
-            for key in list(self._overlay_audio.keys()):
-                _, ts = self._overlay_audio[key]
-                if now - ts > OVERLAY_AUDIO_TTL:
-                    self._overlay_audio.pop(key, None)
+        self._state.store_overlay_audio(job_id, wav)
 
     def get_overlay_audio(self, job_id: str) -> bytes | None:
-        with self._overlay_lock:
-            item = self._overlay_audio.get(job_id)
-            return item[0] if item else None
+        return self._state.get_overlay_audio(job_id)
 
     def _job_public(self, job_id: str) -> dict[str, Any] | None:
-        with self._jobs_lock:
-            entry = self.jobs.get(job_id)
-            return dict(entry) if entry else None
+        return self._state.job_public(job_id)
 
     def _playback_loop(self) -> None:
         while not self._workers_stop.is_set():
@@ -1227,18 +1164,14 @@ class TTSService:
             if item is None:
                 break
             job_id, pcm = item
-            with self._jobs_lock:
-                entry = self.jobs.get(job_id)
-                cancel = self._cancel_events.get(job_id)
+            entry, cancel = self._state.get_job_and_cancel(job_id)
             if entry is None or cancel is None or cancel.is_set():
                 if entry is not None:
                     self._update_job(job_id, status="skipped")
                 continue
             cfg = self.store.get()
             dispatch_at = time.time()
-            with self._jobs_lock:
-                marks = self._timing_marks.pop(job_id, None) or {}
-                job_entry = dict(self.jobs.get(job_id) or {})
+            marks, job_entry = self._state.pop_timing_marks_and_entry(job_id)
             engine = str(marks.get("engine") or "")
             timings: dict[str, Any] = {}
             if marks:
@@ -1267,7 +1200,7 @@ class TTSService:
                 self._update_job(
                     job_id, status="playing", **playback_fields, **timing_fields
                 )
-                self._current_play_job = job_id
+                self._state.current_play_job = job_id
                 self._publish(
                     "overlay_play",
                     {"id": job_id, "url": f"/api/overlay/audio/{job_id}"},
@@ -1278,7 +1211,7 @@ class TTSService:
                 continue
 
             self._update_job(job_id, status="playing", **playback_fields, **timing_fields)
-            self._current_play_job = job_id
+            self._state.current_play_job = job_id
             if timings:
                 self._announce_latency(job_entry, engine, timings)
             self.publish_status()
@@ -1311,20 +1244,11 @@ class TTSService:
                 self.log.error("[звук] ошибка воспроизведения: %s", exc)
                 self._update_job(job_id, status="error", error=str(exc))
             finally:
-                self._current_play_job = None
+                self._state.current_play_job = None
                 self.publish_status()
 
     def skip(self, announce: bool = True) -> None:
-        with self._jobs_lock:
-            active_ids = [
-                job_id
-                for job_id, entry in self.jobs.items()
-                if entry["status"] in ACTIVE_STATUSES
-            ]
-            for job_id in active_ids:
-                event = self._cancel_events.get(job_id)
-                if event is not None:
-                    event.set()
+        active_ids = self._state.cancel_active_events()
         drained: list[str] = []
         for q in (self.gen_queue, self.play_queue):
             while True:
@@ -1337,29 +1261,24 @@ class TTSService:
                     continue
                 drained.append(item.id if hasattr(item, "id") else item[0])
         for job_id in set(active_ids) | set(drained):
-            with self._jobs_lock:
-                entry = self.jobs.get(job_id)
-                already_final = entry is not None and entry["status"] in TERMINAL_STATUSES
-            if not already_final:
+            if not self._state.is_terminal(job_id):
                 self._update_job(job_id, status="skipped")
         if active_ids or drained:
             self.stats["skipped"] += len(set(active_ids) | set(drained))
             if announce:
                 self.log.info("[бот] ⊘ пропуск: очередь очищена")
-        self._current_play_job = None
+        self._state.current_play_job = None
         self._publish("overlay_skip", {})
         self.publish_jobs()
         self.publish_status()
 
     def overlay_played(self, job_id: str) -> None:
-        with self._jobs_lock:
-            entry = self.jobs.get(job_id)
-            if entry is None or entry["status"] != "playing":
-                return
+        if not self._state.is_playing(job_id):
+            return
         self.stats["spoken"] += 1
         self._update_job(job_id, status="done")
-        if self._current_play_job == job_id:
-            self._current_play_job = None
+        if self._state.current_play_job == job_id:
+            self._state.current_play_job = None
         self.publish_status()
 
     # ------------------------------------------------------------------ voice test
@@ -1426,10 +1345,9 @@ class TTSService:
     def get_status(self) -> dict[str, Any]:
         cfg = self.store.get()
         auth = self.auth_status()
-        with self._jobs_lock:
-            jobs = [dict(entry) for entry in self.jobs.values()]
-            active = [job for job in jobs if job["status"] in ACTIVE_STATUSES]
-            current = next((job for job in active if job["status"] == "playing"), None)
+        jobs = self._state.jobs_snapshot()
+        active = [job for job in jobs if job["status"] in ACTIVE_STATUSES]
+        current = next((job for job in active if job["status"] == "playing"), None)
         return {
             "version": __version__,
             "running": self._bot_running(),

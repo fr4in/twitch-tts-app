@@ -44,6 +44,13 @@ def manifest(version: str, sha256: str, *, url: str = "https://example.test/upda
     return data
 
 
+def test_loopback_urls_bypass_system_proxy() -> None:
+    assert updater.is_loopback_url("http://127.0.0.1:52798/update.json")
+    assert updater.is_loopback_url("http://localhost:8000/update.json")
+    assert updater.is_loopback_url("http://[::1]:8000/update.json")
+    assert not updater.is_loopback_url("https://raw.githubusercontent.com/fr4in/twitch-tts-app/main/update.json")
+
+
 def test_version_parse_and_compare() -> None:
     assert parse_version("0.2.0") == (0, 2, 0)
     assert parse_version("v1.10.3") == (1, 10, 3)

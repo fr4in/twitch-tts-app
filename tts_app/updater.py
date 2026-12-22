@@ -22,6 +22,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -32,6 +33,27 @@ DEFAULT_MANIFEST_URL = "https://raw.githubusercontent.com/fr4in/twitch-tts-app/m
 
 def default_manifest_url() -> str:
     return str(os.environ.get("TTS_UPDATE_URL") or "").strip() or DEFAULT_MANIFEST_URL
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _http_client(
+    url: str,
+    *,
+    timeout: httpx.Timeout,
+    transport: httpx.BaseTransport | None,
+) -> httpx.Client:
+    # Системный прокси (WinINET/реестр) не должен перехватывать локальный манифест
+    # при проверке обновлений через TTS_UPDATE_URL.
+    return httpx.Client(
+        timeout=timeout,
+        transport=transport,
+        follow_redirects=True,
+        trust_env=not is_loopback_url(url),
+    )
 APP_EXE = "TwitchTTS.exe"
 APP_INTERNAL = "_internal"
 MAX_MANIFEST_BYTES = 256 * 1024
@@ -167,11 +189,8 @@ def fetch_manifest(
         "Cache-Control": "no-cache",
     }
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(timeout, connect=5.0),
-            transport=transport,
-            follow_redirects=True,
-        ) as client:
+        timeout = httpx.Timeout(timeout, connect=5.0)
+        with _http_client(manifest_url, timeout=timeout, transport=transport) as client:
             with client.stream(
                 "GET", manifest_url, headers=headers, params={"_": str(int(time.time()))}
             ) as response:
@@ -260,11 +279,8 @@ def download_and_stage(
         "Accept": "application/octet-stream",
     }
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(DOWNLOAD_TIMEOUT, connect=10.0),
-            transport=transport,
-            follow_redirects=True,
-        ) as client:
+        timeout = httpx.Timeout(DOWNLOAD_TIMEOUT, connect=10.0)
+        with _http_client(info.url, timeout=timeout, transport=transport) as client:
             with client.stream("GET", info.url, headers=headers) as response:
                 if response.status_code != 200:
                     raise UpdateError(f"не удалось скачать обновление: HTTP {response.status_code}")

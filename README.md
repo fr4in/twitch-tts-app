@@ -19,6 +19,8 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 
 Утилита для озвучки чата Twitch. Читает сообщения через **EventSub WebSocket** (плюс авторизованный IRC для точного тега `first-msg`), синтезирует речь локально (**Supertonic 3** или **Piper** через ONNX Runtime, без `torch`) либо через облачные сервисы и выводит звук на устройство Windows или в **OBS Browser Source**. Управляется через панель в окне WebView2 с иконкой в трее.
 
+Архитектура и потоки данных: [docs/architecture.md](docs/architecture.md).
+
 ## Быстрый старт
 
 1. Откройте [Releases](https://github.com/fr4in/twitch-tts-app/releases/latest) и скачайте `TwitchTTS-vX.Y.Z-win64.zip`.
@@ -170,7 +172,9 @@ models/
 .\build.ps1                           # сборка dist\TwitchTTS\TwitchTTS.exe (frontend + PyInstaller)
 .\build.ps1 -Clean                    # чистая сборка dist_clean\TwitchTTS без config/data/logs/models
 .\.venv\Scripts\python.exe tools\release.py --build --notes-ru "Что нового"  # релизный архив + update.json
+.\.venv\Scripts\python.exe -m ruff check .  # линтер Python
 .\.venv\Scripts\python.exe -m pytest  # тесты (без models/ тесты реального синтеза пропускаются)
+cd frontend; npm test; cd ..          # Vitest на чистых функциях фронтенда
 ```
 
 Для тестов и сборки exe нужны dev-зависимости из `requirements-dev.txt` — `build.ps1` устанавливает их сам.
@@ -205,6 +209,7 @@ tools/install_models.ps1    # закреплённая загрузка моде
 tools/MODELS.txt            # краткая инструкция по моделям (кладётся в релизный архив)
 tools/release.py            # сборка релизного архива и update.json
 docs/screenshot.png         # скриншот интерфейса для README
+docs/architecture.md        # схема пайплайна, API и модель безопасности
 .github/                    # CI, шаблоны issue/PR
 update.json                 # манифест последней версии для автообновления
 models/                     # локальные модели TTS (не в git)

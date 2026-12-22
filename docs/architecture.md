@@ -1,0 +1,127 @@
+# Архитектура Twitch TTS
+
+Документ описывает, как устроено приложение и где проходят границы модулей.
+Он полезен при доработке пайплайна, API и безопасности; пользовательская
+инструкция — в [README](../README.md).
+
+## Схема
+
+```mermaid
+flowchart LR
+    Twitch["Twitch: чат и OAuth"] -->|"EventSub WebSocket"| EventSub["EventSubClient"]
+    Twitch -->|"IRC (теги first-msg)"| IRC["IrcFirstMsgClient"]
+    EventSub --> Consumer["TTSService: chat consumer"]
+    IRC --> Resolver["FirstMsgResolver"]
+    Resolver --> Consumer
+    Consumer --> Rules["rules.py: evaluate_message"]
+    Rules --> GenQueue["gen_queue"]
+    GenQueue --> GenWorker["generation worker: VoiceRegistry"]
+    Registry["VoiceRegistry"] --> Local["Supertonic 3 / Piper (ONNX)"]
+    Registry --> Cloud["Облачные TTS-провайдеры"]
+    Local --> GenWorker
+    Cloud --> GenWorker
+    GenWorker --> PlayQueue["play_queue / overlay_audio"]
+    PlayQueue --> PlayWorker["playback worker: sounddevice"]
+    PlayQueue -->|"SSE overlay_play"| Overlay["OBS Browser Source /overlay"]
+    Overlay -->|"started / played"| API["server.py (FastAPI)"]
+    PlayWorker --> API
+    Frontend["frontend (Svelte 5)"] -->|"REST + SSE"| API
+    API --> Service["TTSService"]
+    Service --> Consumer
+    Service --> GenWorker
+    Service --> PlayWorker
+    Updater["updater.py"] -->|"update.json + zip"| Releases["GitHub Releases"]
+```
+
+## Компоненты
+
+| Модуль | Ответственность |
+| :--- | :--- |
+| `main.py`, `tts_app/desktop.py` | Точка входа, окно WebView2, трей, single-instance, автозапуск, хоткеи, горячий перезапуск |
+| `tts_app/server.py` | FastAPI на `127.0.0.1`: REST, SSE, overlay, статика панели, проверка `X-TTS-Token`/cookie, лимиты тела запроса |
+| `tts_app/service.py` | Координатор: настройки, очередь чата, генерация/воспроизведение, состояния бота, провайдеры, обновления |
+| `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob` |
+| `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `first-seen` |
+| `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
+| `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
+| `tts_app/tts/providers/` | Облачные TTS-провайдеры, `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
+| `tts_app/twitch/auth.py` | Device Code Flow, хранение/обновление/ротация токенов, классификация ошибок OAuth |
+| `tts_app/twitch/eventsub.py` | EventSub WebSocket: подписка `channel.chat.message`, keepalive, итеративный reconnect, дедупликация |
+| `tts_app/twitch/irc_first_msg.py` | Авторизованный IRC только для тегов `first-msg`/`id`, `FirstMsgResolver` |
+| `tts_app/updater.py` | Проверка `update.json`, скачивание, SHA-256, безопасная распаковка, PowerShell-установщик |
+| `overlay/index.html` | OBS Browser Source: SSE-события и воспроизведение WAV |
+| `frontend/` | Svelte 5 + TypeScript + Vite + Tailwind v4 |
+| `tools/` | `install_models.ps1`, `release.py`, `fish_benchmark.py` |
+
+## Модель выполнения
+
+- **Asyncio-loop:** FastAPI/uvicorn, SSE-подписки, EventSub, IRC, OAuth, фоновое продление токена, обновления.
+- **Потоки:** генерация (`tts-generation`) и воспроизведение (`tts-playback`), пул `asyncio.to_thread` для блокирующих вызовов API.
+- **Общие данные:** задания (`jobs`), статистика и очередь аудио защищены `threading.RLock`; состояние очередей передаётся между loop и потоками через `queue.Queue` и `EventBus` (SSE).
+- **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TTSService._recompute_bot_state`.
+
+## Хранение данных (portable)
+
+Все рабочие файлы лежат рядом с `TwitchTTS.exe` (или в корне репозитория при
+запуске из исходников); папке нужен доступ на запись, поэтому её не стоит
+класть в `Program Files`.
+
+| Путь | Содержимое |
+| :--- | :--- |
+| `config.json` | Настройки; `twitch_client_secret` шифруется Windows DPAPI |
+| `data/api_token` | Локальный API-токен (DPAPI) |
+| `data/tokens.json` | Токены Twitch (DPAPI), при повреждении уходит в `*.broken-*` |
+| `data/cloud_tts.json` | Настройки облачных провайдеров и ключи (DPAPI), при повреждении уходит в `*.broken-*` |
+| `data/tts.db` | SQLite: пользователи, whitelist, персональные голоса |
+| `data/fish_voices.json`, `data/cloud_voices.json` | Локальные библиотеки голосов/кэш каталогов |
+| `models/` | Локальные ONNX-модели Supertonic 3 / Piper (в git и релиз не входят) |
+| `logs/` | Логи приложения (с маскированием секретов) |
+
+## Локальный API
+
+Все маршруты `/api/*` требуют заголовок `X-TTS-Token` или cookie `tts_session`
+(`HttpOnly`, `SameSite=Strict`), которая выдаётся при загрузке `/` или `/overlay`.
+`/docs`, `/redoc` и `/openapi.json` отключены.
+
+| Группа | Основные маршруты |
+| :--- | :--- |
+| Состояние | `GET /api/status`, `GET /api/jobs`, `GET /api/logs`, `GET /api/config`, `PATCH /api/config` |
+| Бот и очередь | `POST /api/bot/start`, `POST /api/bot/stop`, `POST /api/skip`, `POST /api/window/show` |
+| Голоса и аудио | `GET /api/voices`, `POST /api/voices/test`, `GET /api/audio/devices` (выбор устройства — через `PATCH /api/config`, поле `audio`) |
+| Облачные TTS | `GET /api/tts/providers`, `PATCH /api/tts/providers/{id}`, `POST .../check`, `POST .../refresh-voices`, `PATCH /api/tts/fallback`, `POST/PATCH/DELETE /api/tts/providers/fish/voices/...` |
+| Пользователи | `GET/POST /api/users`, `DELETE /api/users/{nick}` |
+| Авторизация | `GET /api/auth/status`, `POST /api/auth/start`, `POST /api/auth/cancel`, `POST /api/auth/logout` |
+| Обновления | `GET /api/updates`, `POST /api/updates/check`, `POST /api/updates/download`, `POST /api/updates/install`, `POST /api/updates/dismiss` |
+| Overlay | `GET /api/overlay/events` (SSE), `GET /api/overlay/audio/{job_id}`, `POST /api/overlay/started`, `POST /api/overlay/played` |
+| Автозапуск | `GET/POST /api/autostart` |
+
+SSE `/api/events` отдаёт события `status`, `jobs`, `log`, `auth`, `config`,
+`users`, `providers`, `update`, `latency`.
+
+## Безопасность и ограничения
+
+- Сервер слушает только `127.0.0.1`; запросы к `/api/*` без токена/cookie получают `401`.
+- Для изменяющих запросов `/api/*` действует лимит `MAX_REQUEST_BODY = 1 000 000`
+  байт по фактически полученным байтам (включая `chunked`).
+- CSP и защитные заголовки выставляются в `server.py`; панель не использует inline-скрипты.
+- Секреты шифруются DPAPI на Windows; в логах маскируются `MaskSecretsFilter` и `_scrub`.
+- Наружу ходят только: Twitch OAuth/Helix/EventSub/IRC, выбранные облачные TTS-провайдеры,
+  Hugging Face (скрипт моделей) и GitHub (обновления). Ссылка Device Code Flow
+  проверяется на `https://` и домен Twitch, IRC-команды очищаются от CR/LF/NUL.
+- `update.json` проверяется по SHA-256, но это не подпись издателя: манифест и архив
+  лежат в одном репозитории, при его компрометации могут быть изменены оба.
+- Локальные модели не входят в архив и ставятся отдельно `install_models.ps1`
+  (закреплённые версии с Hugging Face, проверка SHA-256).
+
+## Проверки
+
+- Python: `pytest` (тесты синтеза пропускаются без `models/`), `ruff check .`.
+- Frontend: `npm run check` (svelte-check), `npm test` (Vitest), `npm run build`.
+- CI: `.github/workflows/ci.yml` на `windows-latest`.
+
+## Куда добавлять изменения
+
+- Новый облачный провайдер — `tts_app/tts/providers/<name>.py`, регистрация в `providers/__init__.py`, настройки в `ProviderSettings`.
+- Новое поле конфига — `tts_app/config.py` (+ миграция/дефолты), при необходимости `config.example.json` и `frontend/src/lib/types.ts`.
+- Новый API-маршрут — `tts_app/server.py` (помнить про `_safe_errors` и лимиты), метод в `TTSService`, затем `frontend/src/lib/api.ts`/`state.svelte.ts`.
+- Новая версия релиза — синхронный бамп версии в `VERSION`, `__init__.py`, `pyproject.toml`, `frontend/package*.json`, `update.json`; сборка `tools/release.py --build`.

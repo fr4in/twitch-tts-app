@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import queue
-import threading
 import time
-import uuid
-from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,15 +13,11 @@ from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore, public_config
 from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
-from .models import TtsJob
-from .pipeline import ACTIVE_STATUSES, PipelineState
+from .pipeline import ACTIVE_STATUSES, TtsPipeline
 from .providers_facade import ProviderFacade
-from .rules import evaluate_message
 from .secrets import load_or_create_api_token
-from .tts.audio import list_output_devices, play_pcm
-from .tts.audio_fx import process_pcm
-from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
-from .tts.providers import CloudTtsStore, VoiceUnavailableError
+from .tts.audio import list_output_devices
+from .tts.providers import CloudTtsStore
 from .tts.registry import VoiceRegistry
 from .twitch.auth import (
     DEVICE_IDLE_STATUS,
@@ -35,21 +27,36 @@ from .twitch.auth import (
     TokenManager,
     TokenStore,
 )
-from .twitch.chat import parse_chat_event
 from .twitch.eventsub import EventSubClient
 from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
 from .updater import UpdateError, UpdateManager
 from .users import UserStore
 
 MAX_CHAT_QUEUE = 1000
-FAST_CHAT_LOG_INTERVAL = 5.0
-SYNTH_ERROR_WINDOW = 60.0
-SYNTH_ERROR_LIMIT = 3
 # Публичный refresh-токен Twitch живёт 30 дней, но каждый refresh выдаёт новый
 # токен с новым сроком. Фоновое продление раз в 6 часов не даёт сессии истечь,
 # пока приложение запущено (в том числе в трее).
 REFRESH_KEEPALIVE_INTERVAL = 6 * 3600.0
 REFRESH_KEEPALIVE_AGE = 12 * 3600.0
+
+
+class _PipelineProperty:
+    """Свойство-делегат к атрибуту TtsPipeline (чтение и присваивание)."""
+
+    def __init__(self, attr: str, *, state: bool = False) -> None:
+        self._attr = attr
+        self._state = state
+
+    def _target(self, service: TTSService) -> Any:
+        return service._pipeline.state if self._state else service._pipeline
+
+    def __get__(self, instance: TTSService | None, owner: type[TTSService] | None = None) -> Any:
+        if instance is None:
+            return self
+        return getattr(self._target(instance), self._attr)
+
+    def __set__(self, instance: TTSService, value: Any) -> None:
+        setattr(self._target(instance), self._attr, value)
 
 
 class TTSService:
@@ -120,22 +127,6 @@ class TTSService:
         self._irc_state = "stopped"
         self._irc_message = ""
 
-        self.gen_queue: queue.Queue = queue.Queue()
-        self.play_queue: queue.Queue = queue.Queue()
-        self._workers_stop = threading.Event()
-        self._workers_started = False
-        self._workers_lock = threading.Lock()
-
-        self._state = PipelineState()
-        self.last_used: dict[str, float] = {}
-        self._recent_messages: OrderedDict[str, bool] = OrderedDict()
-        self._fast_chat_times: deque[float] = deque()
-        self._fast_chat_skips = 0
-        self._fast_chat_last_log_at = 0.0
-        self._last_voiced_at: float | None = None
-        self._synthesis_error_times: deque[float] = deque()
-        self._emergency_stop_scheduled = False
-
         self.stats: dict[str, Any] = {
             "accepted": 0,
             "spoken": 0,
@@ -143,6 +134,18 @@ class TTSService:
             "errors": 0,
             "started_at": time.time(),
         }
+        self._pipeline = TtsPipeline(
+            store=self.store,
+            registry=self.registry,
+            cloud_store=self.cloud_store,
+            users=self.users,
+            log=self.log,
+            stats=self.stats,
+            publish=self._publish,
+            publish_status=self.publish_status,
+            publish_jobs=self.publish_jobs,
+            on_emergency_stop=self._request_emergency_stop,
+        )
 
         self._config_listeners: list[Callable[[Config, Config], None]] = []
         # Назначается desktop.py: показать/поднять окно приложения (для трея и второго запуска).
@@ -155,6 +158,39 @@ class TTSService:
         # пока не решён вопрос с доступным обновлением.
         self.defer_autostart_for_updates = False
         self._autostart_waiting_for_update = False
+
+    # ------------------------------------------------------------------ pipeline compatibility
+
+    gen_queue = _PipelineProperty("gen_queue")
+    play_queue = _PipelineProperty("play_queue")
+    last_used = _PipelineProperty("last_used")
+
+    jobs = _PipelineProperty("jobs", state=True)
+    _jobs_lock = _PipelineProperty("_jobs_lock", state=True)
+    _cancel_events = _PipelineProperty("_cancel_events", state=True)
+    _timing_marks = _PipelineProperty("_timing_marks", state=True)
+    _current_play_job = _PipelineProperty("current_play_job", state=True)
+    _overlay_lock = _PipelineProperty("_overlay_lock", state=True)
+    _overlay_audio = _PipelineProperty("_overlay_audio", state=True)
+
+    _workers_stop = _PipelineProperty("_workers_stop")
+    _workers_started = _PipelineProperty("_workers_started")
+    _workers_lock = _PipelineProperty("_workers_lock")
+    _recent_messages = _PipelineProperty("_recent_messages")
+    _fast_chat_times = _PipelineProperty("_fast_chat_times")
+    _fast_chat_skips = _PipelineProperty("_fast_chat_skips")
+    _fast_chat_last_log_at = _PipelineProperty("_fast_chat_last_log_at")
+    _last_voiced_at = _PipelineProperty("_last_voiced_at")
+    _synthesis_error_times = _PipelineProperty("_synthesis_error_times")
+    _emergency_stop_scheduled = _PipelineProperty("_emergency_stop_scheduled")
+
+    @property
+    def _state(self) -> Any:
+        return self._pipeline.state
+
+    @_state.setter
+    def _state(self, value: Any) -> None:
+        self._pipeline.state = value
 
     # ------------------------------------------------------------------ logging/events
 
@@ -246,23 +282,10 @@ class TTSService:
             await asyncio.sleep(REFRESH_KEEPALIVE_INTERVAL)
 
     def _start_workers(self) -> None:
-        with self._workers_lock:
-            if self._workers_started:
-                return
-            self._workers_started = True
-            self._workers_stop.clear()
-            threading.Thread(target=self._generation_loop, name="tts-generation", daemon=True).start()
-            threading.Thread(target=self._playback_loop, name="tts-playback", daemon=True).start()
+        self._pipeline.start_workers()
 
     def _stop_workers(self) -> None:
-        with self._workers_lock:
-            if not self._workers_started:
-                return
-            self._workers_started = False
-        self._workers_stop.set()
-        self._state.cancel_all_events()
-        self.gen_queue.put(None)
-        self.play_queue.put(None)
+        self._pipeline.stop_workers()
 
     async def _auto_start(self) -> None:
         cfg = self.store.get()
@@ -807,26 +830,10 @@ class TTSService:
     # ------------------------------------------------------------------ chat pipeline
 
     def _reset_chat_guards(self) -> None:
-        self._fast_chat_times.clear()
-        self._fast_chat_skips = 0
-        self._fast_chat_last_log_at = 0.0
-        self._last_voiced_at = None
-        self._synthesis_error_times.clear()
-        self._emergency_stop_scheduled = False
+        self._pipeline.reset_chat_guards()
 
     def _skip_fast_message(self, event_time: float) -> None:
-        self.stats["skipped"] += 1
-        self._fast_chat_skips += 1
-        if (
-            self._fast_chat_last_log_at <= 0.0
-            or event_time - self._fast_chat_last_log_at >= FAST_CHAT_LOG_INTERVAL
-        ):
-            self.log.info(
-                "[бот] чат слишком быстрый: пропущено %d сообщений", self._fast_chat_skips
-            )
-            self._fast_chat_last_log_at = event_time
-            self._fast_chat_skips = 0
-            self.publish_status()
+        self._pipeline._skip_fast_message(event_time)
 
     def handle_chat_event(
         self,
@@ -835,206 +842,46 @@ class TTSService:
         first_msg: bool = False,
         received_at: float | None = None,
     ) -> None:
-        cfg = self.store.get()
-        msg = parse_chat_event(event, cfg.channel)
-        if msg is None:
-            return
-        if msg.message_id:
-            if msg.message_id in self._recent_messages:
-                return
-            self._recent_messages[msg.message_id] = True
-            while len(self._recent_messages) > 2000:
-                self._recent_messages.popitem(last=False)
-
-        # Локальную таблицу chatters продолжаем вести для статистики, но
-        # is_first_msg теперь определяется только настоящим тегом first-msg из IRC.
-        self.users.mark_chatter_seen(msg.nick)
-        msg.is_first_msg = bool(first_msg)
-        user_entry = self.users.get_user(msg.nick)
-        decision = evaluate_message(
-            msg,
-            cfg,
-            user_entry,
-            self.registry.available_aliases(),
-            self.last_used,
-            time.time(),
+        self._pipeline.handle_chat_event(
+            event, first_msg=first_msg, received_at=received_at
         )
-        for line in decision.log_lines:
-            self.log.info(line)
-        if not decision.accepted:
-            return
-
-        event_time = float(received_at) if received_at is not None else time.time()
-        effective_limit = cfg.max_queue
-        fast_mode = False
-        fast_cfg = cfg.fast_chat
-        if fast_cfg.enabled:
-            self._fast_chat_times.append(event_time)
-            cutoff = event_time - float(fast_cfg.window_sec)
-            while self._fast_chat_times and self._fast_chat_times[0] < cutoff:
-                self._fast_chat_times.popleft()
-            fast_mode = len(self._fast_chat_times) > fast_cfg.threshold
-            if fast_mode:
-                effective_limit = fast_cfg.max_queue
-                pause = float(fast_cfg.pause_sec)
-                if (
-                    pause > 0
-                    and self._last_voiced_at is not None
-                    and event_time - self._last_voiced_at < pause
-                ):
-                    self._skip_fast_message(event_time)
-                    return
-        elif self._fast_chat_times:
-            self._fast_chat_times.clear()
-
-        pending = self.gen_queue.qsize() + self.play_queue.qsize()
-        if pending >= effective_limit:
-            if fast_mode:
-                self._skip_fast_message(event_time)
-            else:
-                self.stats["skipped"] += 1
-                self.log.info(
-                    "[бот] %s: очередь переполнена (%d), сообщение пропущено",
-                    msg.nick,
-                    effective_limit,
-                )
-                self.publish_status()
-            return
-
-        now = event_time
-        self.last_used[msg.nick.lower()] = now
-        self._last_voiced_at = now
-        job_id = msg.message_id or uuid.uuid4().hex[:12]
-        cancel_event = threading.Event()
-        job = TtsJob(
-            id=job_id,
-            message_id=msg.message_id,
-            nick=msg.nick,
-            display_name=msg.display_name,
-            level=decision.level,
-            voice=decision.voice,
-            text=decision.speak_text,
-            created_at=now,
-            cancel_event=cancel_event,
-        )
-        entry = {
-            "id": job_id,
-            "message_id": msg.message_id,
-            "nick": msg.nick,
-            "display_name": msg.display_name,
-            "level": decision.level,
-            "voice": decision.voice,
-            "text": decision.tts_text,
-            "speak_text": decision.speak_text,
-            "status": "queued",
-            "error": None,
-            "engine": None,
-            "timings": None,
-            "created_at": now,
-            "updated_at": now,
-        }
-        self._state.add_job(job_id, entry, cancel_event)
-        self.stats["accepted"] += 1
-        self.gen_queue.put(job)
-        self.publish_jobs()
-        self.publish_status()
 
     def _update_job(self, job_id: str, **fields: Any) -> None:
-        if self._state.update_job(job_id, fields):
-            self.publish_jobs()
+        self._pipeline._update_job(job_id, **fields)
 
     def jobs_snapshot(self) -> list[dict[str, Any]]:
-        return self._state.jobs_snapshot()
+        return self._pipeline.jobs_snapshot()
 
     # ------------------------------------------------------------------ workers
 
     def _process_audio(self, pcm: bytes, *, bypass: bool = False) -> bytes:
         """Обработка звука перед воспроизведением; выключена — байт-в-байт."""
-        if bypass or not pcm:
-            return pcm
-        cfg = self.store.get().audio_fx
-        if not cfg.enabled:
-            return pcm
-        try:
-            return process_pcm(pcm, enabled=True, preset=cfg.preset)
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("[звук] обработка «%s» не применена: %s", cfg.preset, exc)
-            return pcm
+        return self._pipeline._process_audio(pcm, bypass=bypass)
 
     def _engine_label(self, engine: str | None) -> str:
-        if not engine:
-            return "—"
-        provider = self.registry.providers.get(engine)
-        if provider is not None:
-            model = provider.model
-            return f"{engine}/{model}" if model else engine
-        return str(engine)
+        return self._pipeline._engine_label(engine)
 
     def _announce_latency(
         self, entry: dict[str, Any], engine: str, timings: dict[str, Any]
     ) -> None:
-        label = self._engine_label(engine)
-        line = (
-            f"[задержка] {entry.get('nick') or '—'} → {label}: "
-            f"синтез {timings.get('synth_ms', 0)} мс · "
-            f"обработка {timings.get('fx_ms', 0)} мс · "
-            f"очередь {timings.get('queue_ms', 0)} мс · "
-            f"плеер {timings.get('play_wait_ms', 0)} мс · "
-            f"всего {timings.get('total_ms', 0)} мс"
-        )
-        warn_ms = self.store.get().latency.warn_ms
-        if timings.get("total_ms", 0) >= warn_ms:
-            self.log.warning("%s (порог %d мс)", line, warn_ms)
-        else:
-            self.log.info("%s", line)
-        self._publish(
-            "latency",
-            {
-                "job_id": entry.get("id"),
-                "nick": entry.get("nick") or "",
-                "voice": entry.get("voice") or "",
-                "engine": engine,
-                "engine_label": label,
-                "timings": dict(timings),
-            },
-        )
+        self._pipeline._announce_latency(entry, engine, timings)
 
     def _record_first_sound(self, job_id: str, elapsed_ms: float) -> None:
-        if self._state.record_first_sound(job_id, elapsed_ms):
-            self.publish_jobs()
+        self._pipeline._record_first_sound(job_id, elapsed_ms)
 
     def overlay_started(self, job_id: str) -> None:
         """Overlay сообщил, что реально начал воспроизводить фразу."""
-        now = time.time()
-        created_at = self._state.mark_overlay_started(job_id, now)
-        if created_at is None:
-            return
-        self._record_first_sound(job_id, (now - created_at) * 1000.0)
-        self.publish_status()
+        self._pipeline.overlay_started(job_id)
 
     def _fallback_voice_for(self, voice: str) -> str | None:
         """Локальный голос для резерва, если отказал облачный синтез."""
-        settings = self.cloud_store.get()
-        if not settings.fallback_to_local:
-            return None
-        if not self.registry.is_cloud_alias(voice):
-            return None
-        preferred = settings.fallback_voice or self.store.get().default_voice
-        return self.registry.choose_fallback_voice(preferred)
+        return self._pipeline._fallback_voice_for(voice)
 
     def _record_synthesis_error(self, message: str) -> None:
-        now = time.time()
-        self._synthesis_error_times.append(now)
-        cutoff = now - SYNTH_ERROR_WINDOW
-        while self._synthesis_error_times and self._synthesis_error_times[0] < cutoff:
-            self._synthesis_error_times.popleft()
-        if self._emergency_stop_scheduled or len(self._synthesis_error_times) < SYNTH_ERROR_LIMIT:
-            return
-        self._emergency_stop_scheduled = True
-        reason = (
-            f"частые ошибки синтеза ({len(self._synthesis_error_times)} за "
-            f"{int(SYNTH_ERROR_WINDOW)} с): {message[:200]}"
-        )
+        self._pipeline._record_synthesis_error(message)
+
+    def _request_emergency_stop(self, reason: str) -> None:
+        """Узкий callback из tts-generation: планирует аварийную остановку бота."""
         loop = self._loop
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(self._emergency_stop(reason), loop)
@@ -1056,263 +903,32 @@ class TTSService:
         self._set_bot_state("error", f"Остановлен: {reason}")
 
     def _generation_loop(self) -> None:
-        while not self._workers_stop.is_set():
-            try:
-                job = self.gen_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if job is None:
-                break
-            if job.cancel_event.is_set():
-                self._update_job(job.id, status="skipped")
-                continue
-            self._update_job(job.id, status="synthesizing")
-            gen_started = time.time()
-            synth_started = time.perf_counter()
-            fallback_fields: dict[str, Any] = {}
-            try:
-                pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
-            except Exception as exc:  # noqa: BLE001
-                unavailable = isinstance(exc, VoiceUnavailableError)
-                if not unavailable:
-                    self._record_synthesis_error(str(exc))
-                fallback_voice = self._fallback_voice_for(job.voice)
-                if fallback_voice is None and unavailable:
-                    # Голос удалён/недоступен у провайдера: переозвучиваем локальным
-                    # голосом даже если общий резерв облака выключен.
-                    settings = self.cloud_store.get()
-                    preferred = settings.fallback_voice or self.store.get().default_voice
-                    fallback_voice = self.registry.choose_fallback_voice(preferred)
-                if fallback_voice is None:
-                    self.stats["errors"] += 1
-                    self.log.error("[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc)
-                    self._update_job(job.id, status="error", error=str(exc))
-                    if unavailable:
-                        self._publish("providers", {})
-                    self.publish_status()
-                    continue
-                if unavailable:
-                    self.log.warning(
-                        "[озвучка] %s: голос %s недоступен (%s) — переозвучиваю голосом %s",
-                        job.nick,
-                        job.voice,
-                        exc,
-                        fallback_voice,
-                    )
-                    self._publish("providers", {})
-                else:
-                    self.log.warning(
-                        "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
-                        job.nick,
-                        job.voice,
-                        exc,
-                        fallback_voice,
-                    )
-                try:
-                    pcm = self.registry.synthesize_pcm(fallback_voice, job.text, job.cancel_event)
-                except Exception as exc2:  # noqa: BLE001
-                    self.stats["errors"] += 1
-                    self.log.error(
-                        "[озвучка] ошибка резервного синтеза (%s, %s): %s", job.nick, fallback_voice, exc2
-                    )
-                    self._update_job(job.id, status="error", error=str(exc2))
-                    self.publish_status()
-                    continue
-                fallback_fields = {
-                    "fallback_from": job.voice,
-                    "fallback_voice": fallback_voice,
-                    "fallback_error": str(exc)[:300],
-                }
-            synth_ms = (time.perf_counter() - synth_started) * 1000.0
-            if job.cancel_event.is_set() or not pcm:
-                self._update_job(job.id, status="skipped")
-                continue
-            fx_started = time.perf_counter()
-            pcm = self._process_audio(pcm)
-            fx_ms = (time.perf_counter() - fx_started) * 1000.0
-            actual_voice = fallback_fields.get("fallback_voice") or job.voice
-            actual_info = self.registry.resolve(actual_voice)
-            engine = actual_info.engine if actual_info is not None else ""
-            self._state.set_timing_marks(
-                job.id,
-                {
-                    "queue_ms": max(0.0, (gen_started - job.created_at) * 1000.0),
-                    "synth_ms": max(0.0, synth_ms),
-                    "fx_ms": max(0.0, fx_ms),
-                    "ready_at": time.time(),
-                    "engine": engine,
-                },
-            )
-            self._update_job(job.id, status="ready", **fallback_fields)
-            self.play_queue.put((job.id, pcm))
+        self._pipeline._generation_loop()
 
     def _store_overlay_audio(self, job_id: str, wav: bytes) -> None:
-        self._state.store_overlay_audio(job_id, wav)
+        self._pipeline._store_overlay_audio(job_id, wav)
 
     def get_overlay_audio(self, job_id: str) -> bytes | None:
-        return self._state.get_overlay_audio(job_id)
+        return self._pipeline.get_overlay_audio(job_id)
 
     def _job_public(self, job_id: str) -> dict[str, Any] | None:
-        return self._state.job_public(job_id)
+        return self._pipeline._job_public(job_id)
 
     def _playback_loop(self) -> None:
-        while not self._workers_stop.is_set():
-            try:
-                item = self.play_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            job_id, pcm = item
-            entry, cancel = self._state.get_job_and_cancel(job_id)
-            if entry is None or cancel is None or cancel.is_set():
-                if entry is not None:
-                    self._update_job(job_id, status="skipped")
-                continue
-            cfg = self.store.get()
-            dispatch_at = time.time()
-            marks, job_entry = self._state.pop_timing_marks_and_entry(job_id)
-            engine = str(marks.get("engine") or "")
-            timings: dict[str, Any] = {}
-            if marks:
-                ready_at = float(marks.get("ready_at") or dispatch_at)
-                queue_ms = max(0, int(round(marks.get("queue_ms", 0.0))))
-                synth_ms = max(0, int(round(marks.get("synth_ms", 0.0))))
-                fx_ms = max(0, int(round(marks.get("fx_ms", 0.0))))
-                play_wait_ms = max(0, int(round((dispatch_at - ready_at) * 1000.0)))
-                # Сумма этапов, а не отдельный wall-clock: цифры в логе всегда сходятся.
-                timings = {
-                    "queue_ms": queue_ms,
-                    "synth_ms": synth_ms,
-                    "fx_ms": fx_ms,
-                    "play_wait_ms": play_wait_ms,
-                    "total_ms": queue_ms + synth_ms + fx_ms + play_wait_ms,
-                }
-            timing_fields: dict[str, Any] = (
-                {"engine": engine, "timings": timings} if timings else {}
-            )
-            duration_ms = max(0, int(round((len(pcm) / 2.0 / OUTPUT_RATE) * 1000.0)))
-            playback_fields = {"duration_ms": duration_ms, "play_started_at": None}
-
-            if cfg.audio.output == "overlay":
-                wav = pcm16_to_wav(pcm, OUTPUT_RATE)
-                self._store_overlay_audio(job_id, wav)
-                self._update_job(
-                    job_id, status="playing", **playback_fields, **timing_fields
-                )
-                self._state.current_play_job = job_id
-                self._publish(
-                    "overlay_play",
-                    {"id": job_id, "url": f"/api/overlay/audio/{job_id}"},
-                )
-                if timings:
-                    self._announce_latency(job_entry, engine, timings)
-                self.publish_status()
-                continue
-
-            self._update_job(job_id, status="playing", **playback_fields, **timing_fields)
-            self._state.current_play_job = job_id
-            if timings:
-                self._announce_latency(job_entry, engine, timings)
-            self.publish_status()
-            job_info = self._job_public(job_id) or job_entry
-
-            def on_started() -> None:
-                now = time.time()
-                self._update_job(job_id, play_started_at=now)
-                created_at = float(job_info.get("created_at") or now)
-                self._record_first_sound(job_id, (now - created_at) * 1000.0)
-                self.publish_status()
-
-            try:
-                finished = play_pcm(
-                    pcm,
-                    OUTPUT_RATE,
-                    cancel,
-                    cfg.audio.device,
-                    on_error=lambda message: self.log.warning("[звук] %s", message),
-                    on_started=on_started,
-                )
-                if finished and not cancel.is_set():
-                    self.stats["spoken"] += 1
-                    self.log.info("[озвучка] ✓ %s: %s", job_info.get("nick", ""), job_info.get("text", ""))
-                    self._update_job(job_id, status="done")
-                else:
-                    self._update_job(job_id, status="skipped")
-            except Exception as exc:  # noqa: BLE001
-                self.stats["errors"] += 1
-                self.log.error("[звук] ошибка воспроизведения: %s", exc)
-                self._update_job(job_id, status="error", error=str(exc))
-            finally:
-                self._state.current_play_job = None
-                self.publish_status()
+        self._pipeline._playback_loop()
 
     def skip(self, announce: bool = True) -> None:
-        active_ids = self._state.cancel_active_events()
-        drained: list[str] = []
-        for q in (self.gen_queue, self.play_queue):
-            while True:
-                try:
-                    item = q.get_nowait()
-                except queue.Empty:
-                    break
-                if item is None:
-                    # вернуть sentinel не нужно: он означает остановку воркеров
-                    continue
-                drained.append(item.id if hasattr(item, "id") else item[0])
-        for job_id in set(active_ids) | set(drained):
-            if not self._state.is_terminal(job_id):
-                self._update_job(job_id, status="skipped")
-        if active_ids or drained:
-            self.stats["skipped"] += len(set(active_ids) | set(drained))
-            if announce:
-                self.log.info("[бот] ⊘ пропуск: очередь очищена")
-        self._state.current_play_job = None
-        self._publish("overlay_skip", {})
-        self.publish_jobs()
-        self.publish_status()
+        self._pipeline.skip(announce=announce)
 
     def overlay_played(self, job_id: str) -> None:
-        if not self._state.is_playing(job_id):
-            return
-        self.stats["spoken"] += 1
-        self._update_job(job_id, status="done")
-        if self._state.current_play_job == job_id:
-            self._state.current_play_job = None
-        self.publish_status()
+        self._pipeline.overlay_played(job_id)
 
     # ------------------------------------------------------------------ voice test
 
     def synthesize_test(self, voice: str, text: str, *, bypass_processing: bool = False) -> bytes:
-        info = self.registry.resolve(voice)
-        if info is None:
-            raise ValueError(f"голос недоступен: {voice}")
-        text = str(text or "").strip()
-        if not text:
-            raise ValueError("Пустой текст")
-        if len(text) > 300:
-            text = text[:300]
-        synth_started = time.perf_counter()
-        pcm = self.registry.synthesize_pcm(info.alias, text)
-        synth_ms = (time.perf_counter() - synth_started) * 1000.0
-        fx_started = time.perf_counter()
-        pcm = self._process_audio(pcm, bypass=bypass_processing)
-        fx_ms = (time.perf_counter() - fx_started) * 1000.0
-        total_ms = synth_ms + fx_ms
-        label = self._engine_label(info.engine)
-        snippet = text if len(text) <= 60 else text[:58] + "…"
-        suffix = " · без обработки" if bypass_processing else ""
-        self.log.info(
-            "[тест] %s «%s» → %s: синтез %d мс · обработка %d мс · всего %d мс%s",
-            info.alias,
-            snippet,
-            label,
-            int(round(synth_ms)),
-            int(round(fx_ms)),
-            int(round(total_ms)),
-            suffix,
+        return self._pipeline.synthesize_test(
+            voice, text, bypass_processing=bypass_processing
         )
-        return pcm16_to_wav(pcm, OUTPUT_RATE)
 
     # ------------------------------------------------------------------ updates
 

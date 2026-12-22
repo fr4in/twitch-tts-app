@@ -65,24 +65,87 @@ for _d in "0123456789":
 
 
 def parse_hotkey(value: str) -> tuple[int, int] | None:
-    """'ctrl+alt+k' / 'kp_5' → (modifiers, virtual_key) или None."""
+    """'ctrl+alt+k' / 'kp_5' / 'ctrl++' → (modifiers, virtual_key) или None."""
     text = str(value or "").strip().lower()
     if not text:
         return None
-    parts = [part.strip() for part in text.split("+") if part.strip()]
-    if not parts:
+    if text == "+":
+        tokens = ["plus"]
+    elif text.endswith("++"):
+        head = text[:-2]
+        tokens = [part.strip() for part in head.split("+") if part.strip()]
+        tokens.append("plus")
+    else:
+        tokens = [part.strip() for part in text.split("+") if part.strip()]
+    if not tokens:
         return None
-    key = parts[-1]
+    key = tokens[-1]
     vk = _KEYS.get(key)
     if vk is None:
         return None
     mods = MOD_NOREPEAT
-    for part in parts[:-1]:
+    for part in tokens[:-1]:
         flag = _MODIFIERS.get(part)
         if flag is None:
             return None
         mods |= flag
     return mods, vk
+
+
+_SAFE_BARE_VKS = (
+    {_KEYS[f"f{index}"] for index in range(1, 25)}
+    | {_KEYS[f"kp_{index}"] for index in range(10)}
+    | {_KEYS[f"num{index}"] for index in range(10)}
+)
+
+
+def is_safe_hotkey(parsed: tuple[int, int] | None) -> bool:
+    """Без модификатора допустимы только F1–F24 и NumPad-клавиши."""
+    if parsed is None:
+        return False
+    mods, vk = parsed
+    if mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN):
+        return True
+    return vk in _SAFE_BARE_VKS
+
+
+def hotkey_binding_error(value: str) -> str | None:
+    """Проверка нового значения хоткея для сохранения из UI/API."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parsed = parse_hotkey(text)
+    if parsed is None:
+        return f"не понимаю комбинацию «{text}»"
+    if not is_safe_hotkey(parsed):
+        return (
+            f"одиночная клавиша «{text}» без модификатора запрещена: "
+            "используйте Ctrl/Alt/Shift/Win, F1–F24 или NumPad"
+        )
+    return None
+
+
+def parse_hotkey_bindings(
+    bindings: dict[str, str],
+) -> tuple[list[tuple[str, str, int, int]], list[str]]:
+    """Разобрать start/stop/skip; небезопасные одиночные клавиши пропустить с предупреждением."""
+    parsed: list[tuple[str, str, int, int]] = []
+    errors: list[str] = []
+    for action in ("start", "stop", "skip"):
+        text = str(bindings.get(action) or "").strip()
+        if not text:
+            continue
+        parsed_key = parse_hotkey(text)
+        if parsed_key is None:
+            errors.append(f"не понимаю комбинацию «{text}» ({action})")
+            continue
+        if not is_safe_hotkey(parsed_key):
+            errors.append(
+                f"одиночная клавиша «{text}» ({action}) без модификатора не поддерживается — пропущено"
+            )
+            continue
+        parsed.append((action, text, parsed_key[0], parsed_key[1]))
+    return parsed, errors
 
 
 class HotkeyManager:
@@ -103,19 +166,13 @@ class HotkeyManager:
         if not enabled:
             self._result = {"registered": [], "errors": []}
             return dict(self._result)
-        parsed: list[tuple[str, str, int, int]] = []
-        errors: list[str] = []
-        for action in ("start", "stop", "skip"):
-            text = str(bindings.get(action) or "").strip()
-            if not text:
-                continue
-            parsed_key = parse_hotkey(text)
-            if parsed_key is None:
-                errors.append(f"не понимаю комбинацию «{text}» ({action})")
-                continue
-            parsed.append((action, text, parsed_key[0], parsed_key[1]))
+        parsed, bind_errors = parse_hotkey_bindings(bindings)
+        errors: list[str] = list(bind_errors)
         self._ready.clear()
         self._result = {"registered": [], "errors": list(errors)}
+        if not parsed:
+            self._result = {"registered": [], "errors": errors}
+            return dict(self._result)
         self._thread = threading.Thread(
             target=self._run, args=(parsed, errors), name="hotkeys", daemon=True
         )
@@ -132,6 +189,10 @@ class HotkeyManager:
         registered: list[tuple[int, str, str]] = []
         errors = list(initial_errors)
         try:
+            # Очередь сообщений потока должна существовать до _ready.set(),
+            # иначе stop() может потерять WM_QUIT и оставить поток живым.
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
             for action, text, mods, vk in parsed:
                 hotkey_id = len(registered) + 1
                 if user32.RegisterHotKey(None, hotkey_id, mods, vk):
@@ -143,7 +204,6 @@ class HotkeyManager:
                 "errors": errors,
             }
             self._ready.set()
-            msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY:
                     hotkey_id = int(msg.wParam)
@@ -171,9 +231,15 @@ class HotkeyManager:
         thread = self._thread
         self._thread = None
         if thread is not None and thread.is_alive():
+            # Дождаться, пока поток создаст очередь сообщений и опубликует thread_id.
+            self._ready.wait(timeout=1.0)
             try:
                 if self._thread_id:
-                    ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+                    posted = ctypes.windll.user32.PostThreadMessageW(
+                        self._thread_id, WM_QUIT, 0, 0
+                    )
+                    if not posted:
+                        log.warning("[хоткеи] не удалось отправить WM_QUIT потоку хоткеев")
             except Exception:
                 pass
             thread.join(timeout=1.0)

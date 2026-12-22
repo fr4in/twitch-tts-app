@@ -17,6 +17,7 @@ from . import __version__, paths
 from .config import Config, ConfigStore, DEFAULT_TWITCH_CLIENT_ID, public_config_dict
 from .secrets import load_or_create_api_token
 from .events import EventBus
+from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
 from .models import TtsJob
 from .rules import evaluate_message
@@ -698,6 +699,31 @@ class TTSService:
 
     # ------------------------------------------------------------------ config
 
+    @staticmethod
+    def _validate_hotkeys_patch(old: Config, patch: dict[str, Any]) -> None:
+        raw = patch.get("hotkeys") if isinstance(patch, dict) else None
+        if not isinstance(raw, dict):
+            return
+        old_values = old.hotkeys.model_dump()
+        new_values = dict(old_values)
+        for field in ("enabled", "start", "stop", "skip"):
+            if field not in raw:
+                continue
+            if field == "enabled":
+                new_values[field] = bool(raw[field])
+            else:
+                new_values[field] = str(raw[field] or "").strip()
+        for field in ("start", "stop", "skip"):
+            if new_values[field] != old_values[field]:
+                error = hotkey_binding_error(new_values[field])
+                if error:
+                    raise ValueError(f"Хоткей {field}: {error}")
+        if not old_values["enabled"] and new_values["enabled"]:
+            for field in ("start", "stop", "skip"):
+                error = hotkey_binding_error(new_values[field])
+                if error:
+                    raise ValueError(f"Хоткей {field}: {error}")
+
     async def apply_config(self, patch: dict[str, Any]) -> Config:
         patch = dict(patch or {})
         clear_secret = bool(patch.pop("twitch_client_secret_clear", False))
@@ -711,6 +737,7 @@ class TTSService:
             # Пустое поле из панели означает «не менять сохранённый секрет».
             patch.pop("twitch_client_secret", None)
         old = self.store.get()
+        self._validate_hotkeys_patch(old, patch)
         new = self.store.update(patch)
         self._apply_supertonic_speeds(new)
         self._publish("config", public_config_dict(new))

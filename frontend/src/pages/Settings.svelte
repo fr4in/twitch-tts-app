@@ -163,6 +163,11 @@
   }
 
   async function save(): Promise<void> {
+    const hotkeyError = validateHotkeyDraft()
+    if (hotkeyError) {
+      app.toast(hotkeyError, 'error')
+      return
+    }
     saving = true
     try {
       const payload = JSON.parse(JSON.stringify(draft)) as Record<string, unknown>
@@ -223,10 +228,51 @@
     return [...parts, key].join('+')
   }
 
+  function isAllowedHotkey(value: string): boolean {
+    const text = value.trim().toLowerCase()
+    if (!text) return true
+    if (text.endsWith('++')) return true
+    const parts = text.split('+').filter(Boolean)
+    if (parts.length < 2) {
+      const key = parts[0] || ''
+      return (
+        /^f([1-9]|1[0-9]|2[0-4])$/.test(key) ||
+        /^kp_[0-9]$/.test(key) ||
+        /^num[0-9]$/.test(key)
+      )
+    }
+    return true
+  }
+
+  function validateHotkeyDraft(): string | null {
+    const saved = app.config?.hotkeys
+    for (const field of ['start', 'stop', 'skip'] as const) {
+      const value = (draft.hotkeys[field] || '').trim()
+      if (!value) continue
+      const unchanged =
+        saved &&
+        saved.enabled === draft.hotkeys.enabled &&
+        (saved[field] || '').trim().toLowerCase() === value.toLowerCase()
+      if (unchanged) continue
+      if (!isAllowedHotkey(value)) {
+        return `Хоткей «${value}»: добавьте модификатор (Ctrl/Alt/Shift/Win) или выберите F1–F24 / NumPad`
+      }
+    }
+    return null
+  }
+
   function captureHotkey(event: KeyboardEvent, field: 'start' | 'stop' | 'skip'): void {
     event.preventDefault()
     const value = hotkeyFromEvent(event)
-    if (value) draft.hotkeys[field] = value
+    if (!value) return
+    if (!isAllowedHotkey(value)) {
+      app.toast(
+        'Одиночная клавиша без модификатора запрещена — используйте Ctrl/Alt/Shift/Win, F1–F24 или NumPad',
+        'error',
+      )
+      return
+    }
+    draft.hotkeys[field] = value
   }
 
   function clearHotkey(field: 'start' | 'stop' | 'skip'): void {
@@ -848,7 +894,7 @@
       <p class="mt-2 text-[11.5px] text-zinc-500">
         Нажмите на поле и введите комбинацию, например <span class="mono text-zinc-400">kp_5</span>,
         <span class="mono text-zinc-400">ctrl+alt+k</span> или <span class="mono text-zinc-400">f9</span>.
-        Изменения применяются после сохранения.
+        Без модификатора допустимы только F1–F24 и NumPad. Изменения применяются после сохранения.
       </p>
     </section>
 

@@ -371,6 +371,55 @@ def test_provider_request_streams_and_rejects_oversized_response(tmp_path: Path,
     assert streamed.error and "большой" in streamed.error
 
 
+def test_api_hotkey_validation_allows_legacy_unchanged_but_blocks_new_bare_keys(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    svc.store.update({"hotkeys": {"enabled": False, "start": "a", "stop": "", "skip": ""}})
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        # Старое значение "a" не блокирует сохранение других настроек.
+        unchanged = client.patch(
+            "/api/config",
+            json={
+                "command": "!say",
+                "hotkeys": {"enabled": False, "start": "a", "stop": "", "skip": ""},
+            },
+        )
+        assert unchanged.status_code == 200
+        assert unchanged.json()["command"] == "!say"
+
+        # Новую одиночную печатную клавишу назначить нельзя.
+        changed = client.patch(
+            "/api/config", json={"hotkeys": {"start": "b", "stop": "", "skip": ""}}
+        )
+        assert changed.status_code == 422
+        assert "модификатор" in changed.json()["detail"]
+
+        # Включить хоткеи со старой одиночной клавишей тоже нельзя.
+        enable_legacy = client.patch(
+            "/api/config",
+            json={"hotkeys": {"enabled": True, "start": "a", "stop": "", "skip": ""}},
+        )
+        assert enable_legacy.status_code == 422
+        assert "модификатор" in enable_legacy.json()["detail"]
+
+        # Корректные сочетания сохраняются.
+        valid = client.patch(
+            "/api/config",
+            json={
+                "hotkeys": {
+                    "enabled": True,
+                    "start": "ctrl+alt+k",
+                    "stop": "kp_6",
+                    "skip": "f9",
+                }
+            },
+        )
+        assert valid.status_code == 200
+        saved = svc.store.get().hotkeys
+        assert saved.enabled is True
+        assert saved.start == "ctrl+alt+k" and saved.stop == "kp_6" and saved.skip == "f9"
+    svc.users.close()
+
+
 def test_token_manager_serializes_refresh_and_caches_validation(tmp_path: Path) -> None:
     store = TokenStore(tmp_path / "tokens.json")
     store.save(

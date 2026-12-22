@@ -204,6 +204,8 @@ class CloudProvider:
 
     def _scrub(self, text: str) -> str:
         value = str(text or "")
+        # folder_id — не секрет (нужен UI для редактирования), но в текстах ошибок
+        # тоже скрываем как идентификатор каталога.
         for secret in (self.api_key, str(self.settings.folder_id or "")):
             if secret:
                 value = value.replace(secret, "***")

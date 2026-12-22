@@ -31,7 +31,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch { }
 
 $scriptDir = $PSScriptRoot
@@ -157,6 +157,7 @@ Write-Host ("Папка: {0}" -f $ModelsDir)
 
 $downloaded = 0
 $skipped = 0
+$mismatched = @()
 $failed = @()
 $index = 0
 foreach ($file in $selected) {
@@ -172,10 +173,11 @@ foreach ($file in $selected) {
         $existing = Get-Item -LiteralPath $target
         if ($existing.Length -eq [long]$file.Size -and (Get-Sha256 $target) -eq $file.Sha256) {
             Write-Host ("{0} — уже установлен" -f $label)
+            $skipped += 1
         } else {
-            Write-Host ("{0} — файл уже есть, но отличается от закреплённой версии (пропуск; -Force для перезаписи)" -f $label) -ForegroundColor Yellow
+            Write-Host ("{0} — файл уже есть, но не совпадает с закреплённой версией (запустите с -Force для перезаписи)" -f $label) -ForegroundColor Yellow
+            $mismatched += $file.Target
         }
-        $skipped += 1
         continue
     }
 
@@ -202,11 +204,18 @@ foreach ($file in $selected) {
 }
 
 Write-Host ""
-Write-Host ("Готово: скачано {0}, пропущено {1}, ошибок {2}." -f $downloaded, $skipped, $failed.Count)
+Write-Host ("Готово: скачано {0}, пропущено {1}, не совпало {2}, ошибок {3}." -f $downloaded, $skipped, $mismatched.Count, $failed.Count)
+if ($mismatched.Count -gt 0) {
+    Write-Host "Файлы, не совпавшие с закреплённой версией:" -ForegroundColor Yellow
+    foreach ($item in $mismatched) { Write-Host ("  - {0}" -f $item) }
+    Write-Host "Запустите скрипт с -Force, чтобы перекачать их (текущие файлы будут заменены)."
+}
 if ($failed.Count -gt 0) {
     Write-Host "Не удалось скачать:" -ForegroundColor Red
     foreach ($item in $failed) { Write-Host ("  - {0}" -f $item) }
     Write-Host "Проверьте подключение к интернету и запустите скрипт ещё раз: уже скачанные файлы повторно не загружаются."
+}
+if ($failed.Count -gt 0 -or $mismatched.Count -gt 0) {
     exit 1
 }
 Write-Host "Перезапустите TwitchTTS — локальные голоса появятся в разделе «Голоса»."

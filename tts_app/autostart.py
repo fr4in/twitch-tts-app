@@ -21,6 +21,10 @@ def autostart_command() -> str:
     return f'"{launcher}" "{paths.BASE_DIR / "main.py"}" --autostart'
 
 
+def autostart_command_matches(value: object) -> bool:
+    return str(value or "").strip().casefold() == autostart_command().strip().casefold()
+
+
 def is_autostart_enabled() -> bool:
     if os.name != "nt":
         return False
@@ -29,10 +33,10 @@ def is_autostart_enabled() -> bool:
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             try:
-                winreg.QueryValueEx(key, APP_NAME)
-                return True
+                value, _kind = winreg.QueryValueEx(key, APP_NAME)
             except FileNotFoundError:
                 return False
+            return autostart_command_matches(value)
     except OSError:
         return False
 

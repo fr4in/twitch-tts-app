@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .config import ConfigStore
 from .tts.providers import CloudTtsStore
 from .tts.registry import VoiceRegistry
 from .voice_aliases import normalize_voice_alias
@@ -16,13 +15,11 @@ class ProviderFacade:
         *,
         registry: VoiceRegistry,
         cloud_store: CloudTtsStore,
-        store: ConfigStore,
         log: Any,
         publish_status: Callable[[], None],
     ) -> None:
         self.registry = registry
         self.cloud_store = cloud_store
-        self.store = store
         self.log = log
         self._publish_status = publish_status
 
@@ -57,6 +54,7 @@ class ProviderFacade:
         self.log.info(
             "[облако] %s: проверка — %s", provider.display_name, health.get("message") or health.get("ok")
         )
+        self._publish_status()
         return self.registry.provider_describe(provider_id)
 
     def refresh_provider_voices(self, provider_id: str) -> dict[str, Any]:
@@ -134,4 +132,5 @@ class ProviderFacade:
         entry = provider.update_voice(alias, patch)
         self.registry.refresh_catalog()
         self.log.info("[облако] Fish Audio: настройки голоса «%s» обновлены", entry["name"])
+        self._publish_status()
         return self.registry.provider_describe("fish")

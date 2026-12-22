@@ -271,6 +271,8 @@ class TwitchRunner:
             self.log.error("[twitch] клиент остановлен с ошибкой: %s", exc)
             self._set_bot_state("error", str(exc))
         finally:
+            if self._twitch_client is client:
+                self._twitch_client = None
             self._irc_task = None
             if not irc_task.done():
                 irc_task.cancel()
@@ -385,6 +387,7 @@ class TwitchRunner:
             if task is not None
         ]
         self._twitch_task = None
+        self._twitch_client = None
         self._irc_task = None
         self._chat_consumer_task = None
         for task in tasks:
@@ -565,7 +568,15 @@ class TwitchRunner:
         """Узкий callback из tts-generation: планирует аварийную остановку бота."""
         loop = self._loop
         if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.emergency_stop(reason), loop)
+            future = asyncio.run_coroutine_threadsafe(self.emergency_stop(reason), loop)
+
+            def _done(done_future: Any) -> None:
+                try:
+                    done_future.result()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("[бот] ошибка аварийной остановки: %s", exc)
+
+            future.add_done_callback(_done)
         else:
             self.log.error("[бот] остановлен: %s", reason)
             self._set_bot_state("error", f"Остановлен: {reason}")

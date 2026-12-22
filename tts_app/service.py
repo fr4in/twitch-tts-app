@@ -106,7 +106,6 @@ class TTSService:
         self._providers = ProviderFacade(
             registry=self.registry,
             cloud_store=self.cloud_store,
-            store=self.store,
             log=self.log,
             publish_status=self.publish_status,
         )

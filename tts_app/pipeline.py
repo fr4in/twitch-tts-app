@@ -28,6 +28,7 @@ OVERLAY_AUDIO_TTL = 900.0
 FAST_CHAT_LOG_INTERVAL = 5.0
 SYNTH_ERROR_WINDOW = 60.0
 SYNTH_ERROR_LIMIT = 3
+WORKER_JOIN_TIMEOUT = 2.0
 
 
 class PipelineState:
@@ -164,6 +165,7 @@ class PipelineState:
         now = time.time() if now is None else float(now)
         with self._overlay_lock:
             self._overlay_audio[job_id] = (wav, now)
+            self._overlay_audio.move_to_end(job_id)
             while len(self._overlay_audio) > MAX_OVERLAY_AUDIO:
                 self._overlay_audio.popitem(last=False)
             for key in list(self._overlay_audio.keys()):
@@ -171,10 +173,17 @@ class PipelineState:
                 if now - ts > OVERLAY_AUDIO_TTL:
                     self._overlay_audio.pop(key, None)
 
-    def get_overlay_audio(self, job_id: str) -> bytes | None:
+    def get_overlay_audio(self, job_id: str, now: float | None = None) -> bytes | None:
+        now = time.time() if now is None else float(now)
         with self._overlay_lock:
             item = self._overlay_audio.get(job_id)
-            return item[0] if item else None
+            if item is None:
+                return None
+            wav, ts = item
+            if now - ts > OVERLAY_AUDIO_TTL:
+                self._overlay_audio.pop(job_id, None)
+                return None
+            return wav
 
 
 class TtsPipeline:
@@ -211,37 +220,74 @@ class TtsPipeline:
         self._workers_stop = threading.Event()
         self._workers_started = False
         self._workers_lock = threading.Lock()
+        self._worker_threads: list[threading.Thread] = []
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
         self._fast_chat_times: deque[float] = deque()
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
         self._last_voiced_at: float | None = None
+        self._synthesis_lock = threading.Lock()
         self._synthesis_error_times: deque[float] = deque()
         self._emergency_stop_scheduled = False
 
     # ------------------------------------------------------------------ workers
 
+    def _join_worker_threads(self, threads: list[threading.Thread]) -> list[threading.Thread]:
+        deadline = time.monotonic() + WORKER_JOIN_TIMEOUT
+        alive: list[threading.Thread] = []
+        for thread in threads:
+            if thread is threading.current_thread():
+                continue
+            if not thread.is_alive():
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                self.log.warning(
+                    "[озвучка] поток %s не завершился за %.1f с",
+                    thread.name,
+                    WORKER_JOIN_TIMEOUT,
+                )
+                alive.append(thread)
+        return alive
+
     def start_workers(self) -> None:
         with self._workers_lock:
             if self._workers_started:
                 return
+            if self._worker_threads:
+                self._join_worker_threads(self._worker_threads)
+                self._worker_threads = []
+            stop_event = threading.Event()
+            self._workers_stop = stop_event
             self._workers_started = True
-            self._workers_stop.clear()
-            threading.Thread(
-                target=self._generation_loop, name="tts-generation", daemon=True
-            ).start()
-            threading.Thread(target=self._playback_loop, name="tts-playback", daemon=True).start()
+            generation_thread = threading.Thread(
+                target=self._generation_loop,
+                name="tts-generation",
+                daemon=True,
+            )
+            playback_thread = threading.Thread(
+                target=self._playback_loop,
+                name="tts-playback",
+                daemon=True,
+            )
+            self._worker_threads = [generation_thread, playback_thread]
+            generation_thread.start()
+            playback_thread.start()
 
     def stop_workers(self) -> None:
         with self._workers_lock:
-            if not self._workers_started:
+            threads = list(self._worker_threads)
+            if not self._workers_started and not any(thread.is_alive() for thread in threads):
+                self._worker_threads = []
                 return
             self._workers_started = False
-        self._workers_stop.set()
-        self.state.cancel_all_events()
-        self.gen_queue.put(None)
-        self.play_queue.put(None)
+            self._workers_stop.set()
+            self.state.cancel_all_events()
+            self.gen_queue.put(None)
+            self.play_queue.put(None)
+            self._worker_threads = self._join_worker_threads(threads)
 
     # ------------------------------------------------------------------ chat pipeline
 
@@ -250,8 +296,9 @@ class TtsPipeline:
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
         self._last_voiced_at = None
-        self._synthesis_error_times.clear()
-        self._emergency_stop_scheduled = False
+        with self._synthesis_lock:
+            self._synthesis_error_times.clear()
+            self._emergency_stop_scheduled = False
 
     def _skip_fast_message(self, event_time: float) -> None:
         self.stats["skipped"] += 1
@@ -463,24 +510,26 @@ class TtsPipeline:
 
     def _record_synthesis_error(self, message: str) -> None:
         now = time.time()
-        self._synthesis_error_times.append(now)
-        cutoff = now - SYNTH_ERROR_WINDOW
-        while self._synthesis_error_times and self._synthesis_error_times[0] < cutoff:
-            self._synthesis_error_times.popleft()
-        if self._emergency_stop_scheduled or len(self._synthesis_error_times) < SYNTH_ERROR_LIMIT:
-            return
-        self._emergency_stop_scheduled = True
-        reason = (
-            f"частые ошибки синтеза ({len(self._synthesis_error_times)} за "
-            f"{int(SYNTH_ERROR_WINDOW)} с): {message[:200]}"
-        )
-        # Узкий callback: сам TTSService решает, как запланировать остановку бота.
+        with self._synthesis_lock:
+            self._synthesis_error_times.append(now)
+            cutoff = now - SYNTH_ERROR_WINDOW
+            while self._synthesis_error_times and self._synthesis_error_times[0] < cutoff:
+                self._synthesis_error_times.popleft()
+            if self._emergency_stop_scheduled or len(self._synthesis_error_times) < SYNTH_ERROR_LIMIT:
+                return
+            self._emergency_stop_scheduled = True
+            reason = (
+                f"частые ошибки синтеза ({len(self._synthesis_error_times)} за "
+                f"{int(SYNTH_ERROR_WINDOW)} с): {message[:200]}"
+            )
+        # Узкий callback вне lock: сам TTSService решает, как запланировать остановку бота.
         self._on_emergency_stop(reason)
 
     # ------------------------------------------------------------------ workers
 
     def _generation_loop(self) -> None:
-        while not self._workers_stop.is_set():
+        stop = self._workers_stop
+        while not stop.is_set():
             try:
                 job = self.gen_queue.get(timeout=0.2)
             except queue.Empty:
@@ -580,7 +629,8 @@ class TtsPipeline:
         return self.state.job_public(job_id)
 
     def _playback_loop(self) -> None:
-        while not self._workers_stop.is_set():
+        stop = self._workers_stop
+        while not stop.is_set():
             try:
                 item = self.play_queue.get(timeout=0.2)
             except queue.Empty:
@@ -686,7 +736,7 @@ class TtsPipeline:
                 drained.append(item.id if hasattr(item, "id") else item[0])
         for job_id in set(active_ids) | set(drained):
             if not self.state.is_terminal(job_id):
-                self._update_job(job_id, status="skipped")
+                self.state.update_job(job_id, {"status": "skipped"})
         if active_ids or drained:
             self.stats["skipped"] += len(set(active_ids) | set(drained))
             if announce:

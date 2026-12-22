@@ -18,11 +18,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__, paths
+from .body_limit import RequestBodyLimitMiddleware
 from .config import public_config_dict
 from .service import TTSService
 from .tts.audio import resolve_output_device
 from .tts.providers.base import ProviderError
-from .twitch.auth import AuthError, NetworkError
+from .twitch.auth import AuthError, NetworkError, is_safe_verification_uri
 from .users import VALID_LEVELS
 
 log = logging.getLogger("tts_app")
@@ -49,6 +50,14 @@ CSP_OVERLAY = (
 def _sse(event_type: str, data: Any) -> str:
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return f"event: {event_type}\ndata: {payload}\n\n"
+
+
+def _safe_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Ошибки валидации без введённых значений (там могут быть секреты)."""
+    return [
+        item
+        for item in exc.errors(include_url=False, include_context=False, include_input=False)
+    ]
 
 
 class TestVoiceBody(BaseModel):
@@ -122,6 +131,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         openapi_url=None,
     )
     app.state.service = svc
+    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY)
 
     def _with_session_cookie(response: Response) -> Response:
         response.set_cookie(
@@ -251,7 +261,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         try:
             cfg = await svc.apply_config(patch)
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=exc.errors(include_url=False, include_context=False)) from exc
+            raise HTTPException(status_code=422, detail=_safe_errors(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return public_config_dict(cfg)
@@ -279,8 +289,11 @@ def create_app(service: TTSService | None = None) -> FastAPI:
             log.warning("[голос] облачный синтез %s не удался: %s", body.voice, exc)
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
-            log.error("[голос] ошибка теста %s: %s", body.voice, exc)
-            raise HTTPException(status_code=500, detail=f"Ошибка синтеза: {exc}") from exc
+            log.exception("[голос] ошибка теста %s: %s", body.voice, exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Ошибка синтеза — подробности в логе приложения",
+            ) from exc
         return Response(
             content=wav,
             media_type="audio/wav",
@@ -292,13 +305,6 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     def _provider_or_404(provider_id: str) -> None:
         if provider_id not in svc.registry.providers:
             raise HTTPException(status_code=404, detail=f"Неизвестный TTS-сервис: {provider_id}")
-
-    def _safe_errors(exc: ValidationError) -> list[dict[str, Any]]:
-        # Не возвращаем введённые значения (там может быть API-ключ) обратно в ответе.
-        out: list[dict[str, Any]] = []
-        for item in exc.errors(include_url=False, include_context=False, include_input=False):
-            out.append(item)
-        return out
 
     @app.get("/api/tts/providers")
     async def api_tts_providers() -> dict[str, Any]:
@@ -433,7 +439,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         except (ValueError, AuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         uri = str(flow.get("verification_uri") or "")
-        if uri:
+        if uri and is_safe_verification_uri(uri):
             threading.Thread(target=webbrowser.open, args=(uri,), daemon=True).start()
         return {"flow": flow, "status": svc.auth_status()}
 
@@ -461,7 +467,6 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         ok, message = set_autostart(body.enabled)
         if not ok:
             raise HTTPException(status_code=400, detail=message)
-        cfg = svc.store.get()
         svc.log.info("[автозапуск] %s", message)
         from .autostart import autostart_status
 
@@ -486,9 +491,6 @@ def create_app(service: TTSService | None = None) -> FastAPI:
                         yield ": ping\n\n"
                         continue
                     yield _sse(event["type"], event["data"])
-                    if event["type"] == "status":
-                        # статус мог измениться между подпиской и первым кадром
-                        pass
             except asyncio.CancelledError:
                 pass
             finally:

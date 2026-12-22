@@ -217,6 +217,75 @@ def test_local_api_requires_cookie_or_header_and_hides_secret(tmp_path: Path) ->
         assert started.status_code == 422
 
 
+def test_api_config_validation_does_not_echo_invalid_input(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    secret = "cs-very-secret-input-123"
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        response = client.patch("/api/config", json={"server_port": secret})
+        assert response.status_code == 422
+        assert secret not in response.text
+    svc.users.close()
+
+
+def test_api_voice_test_hides_unexpected_exception(tmp_path: Path, monkeypatch) -> None:
+    svc = _make_service(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("internal-exception-secret-xyz")
+
+    monkeypatch.setattr(svc, "synthesize_test", boom)
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        response = client.post("/api/voices/test", json={"voice": "f1", "text": "привет"})
+        assert response.status_code == 500
+        assert "internal-exception-secret-xyz" not in response.text
+        assert "подробности" in response.json()["detail"].lower()
+    svc.users.close()
+
+
+def test_api_auth_start_does_not_open_unsafe_verification_uri(tmp_path: Path, monkeypatch) -> None:
+    import tts_app.server as server_module
+
+    svc = _make_service(tmp_path)
+    opened: list[str] = []
+    monkeypatch.setattr(server_module.webbrowser, "open", lambda url: opened.append(url))
+
+    async def fake_start_auth() -> dict:
+        return {
+            "state": "waiting",
+            "message": "подтвердите вход",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "javascript:alert(1)",
+            "login": "",
+            "mode": "public",
+        }
+
+    monkeypatch.setattr(svc, "start_auth", fake_start_auth)
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        response = client.post("/api/auth/start")
+        assert response.status_code == 200
+    time.sleep(0.05)
+    assert opened == []
+
+    async def fake_safe_auth() -> dict:
+        return {
+            "state": "waiting",
+            "message": "подтвердите вход",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "https://www.twitch.tv/activate",
+            "login": "",
+            "mode": "public",
+        }
+
+    monkeypatch.setattr(svc, "start_auth", fake_safe_auth)
+    with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
+        assert client.post("/api/auth/start").status_code == 200
+    deadline = time.time() + 1.0
+    while not opened and time.time() < deadline:
+        time.sleep(0.01)
+    assert opened == ["https://www.twitch.tv/activate"]
+    svc.users.close()
+
+
 def test_token_manager_serializes_refresh_and_caches_validation(tmp_path: Path) -> None:
     store = TokenStore(tmp_path / "tokens.json")
     store.save(

@@ -129,6 +129,45 @@ def _ok_token(access: str = "access-ok", refresh: str = "refresh-ok") -> tuple[i
     return 200, {"access_token": access, "refresh_token": refresh, "expires_in": 3600}
 
 
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "http://www.twitch.tv/activate",
+        "https://evil.example/activate",
+        "https://www.twitch.tv.evil.example/activate",
+        "javascript:alert(1)",
+        "https://user:pass@www.twitch.tv/activate",
+    ],
+)
+def test_device_flow_rejects_unsafe_verification_uri(tmp_path: Path, uri: str) -> None:
+    fake = FakeTwitch(
+        device_response={
+            "device_code": "device-secret-code",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": uri,
+            "interval": 0.01,
+            "expires_in": 60,
+        }
+    )
+    flow = DeviceCodeFlow(TokenStore(tmp_path / "tokens.json"), "cid", transport=fake.transport())
+    with pytest.raises(AuthError, match="ссылк"):
+        asyncio.run(flow.start())
+
+    # Пустой/отсутствующий URI тоже не принимается.
+    fake2 = FakeTwitch(
+        device_response={
+            "device_code": "device-secret-code",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "",
+            "interval": 0.01,
+            "expires_in": 60,
+        }
+    )
+    flow2 = DeviceCodeFlow(TokenStore(tmp_path / "tokens2.json"), "cid", transport=fake2.transport())
+    with pytest.raises(AuthError, match="неполный"):
+        asyncio.run(flow2.start())
+
+
 def test_default_config_uses_public_client_and_has_no_oauth_port(tmp_path: Path) -> None:
     cfg = Config()
     assert cfg.twitch_client_id == DEFAULT_TWITCH_CLIENT_ID == "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"

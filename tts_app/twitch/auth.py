@@ -20,6 +20,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -78,6 +79,23 @@ def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
     raw = _oauth_error_text(response)
     code = raw.lower()
     return code, mask_secrets(raw)[:200]
+
+
+def is_safe_verification_uri(uri: str) -> bool:
+    """Разрешить открытие только HTTPS-ссылки Twitch (Device Code Flow)."""
+    try:
+        parsed = urlparse(str(uri or "").strip())
+        port = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and host in ("twitch.tv", "www.twitch.tv")
+        and not parsed.username
+        and not parsed.password
+        and port in (None, 443)
+    )
 
 
 class TokenStore:
@@ -451,6 +469,8 @@ class DeviceCodeFlow:
         verification_uri = str(payload.get("verification_uri") or "").strip()
         if not device_code or not user_code or not verification_uri:
             raise AuthError("Twitch вернул неполный код устройства — попробуйте ещё раз.")
+        if not is_safe_verification_uri(verification_uri):
+            raise AuthError("Twitch вернул некорректную ссылку для входа — попробуйте ещё раз.")
         try:
             interval = float(payload.get("interval") or DEVICE_DEFAULT_INTERVAL)
             expires_in = float(payload.get("expires_in") or DEVICE_DEFAULT_EXPIRES)

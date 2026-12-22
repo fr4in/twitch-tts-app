@@ -14,7 +14,7 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
     & .\.venv\Scripts\python.exe -m pip install --upgrade pip
 }
 Write-Host "Installing/checking Python dependencies..."
-& .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt
+& .\.venv\Scripts\python.exe -m pip install -q -r requirements-dev.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 # Conda-based Python keeps runtime DLLs (ffi.dll, libssl, sqlite3, ...) in

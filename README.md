@@ -172,6 +172,8 @@ models/
 .\.venv\Scripts\python.exe -m pytest  # тесты (без models/ тесты реального синтеза пропускаются)
 ```
 
+Для тестов и сборки exe нужны dev-зависимости из `requirements-dev.txt` — `build.ps1` устанавливает их сам.
+
 Релизный архив `dist_release\TwitchTTS-vX.Y.Z-win64.zip` содержит `TwitchTTS.exe`, `_internal\`, `install_models.ps1`, `MODELS.txt` и `LICENSE`; локальные модели в него не попадают. CI (`.github/workflows/ci.yml`) на `windows-latest` собирает фронтенд, запускает `svelte-check` и `pytest` без локальных моделей.
 
 <details>

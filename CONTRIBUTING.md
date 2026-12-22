@@ -6,6 +6,9 @@ requests рассматриваются по возможности, без га
 ## Локальная проверка
 
 ```powershell
+# зависимости для тестов и сборки
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
 # Python-тесты
 .\.venv\Scripts\python.exe -m pytest
 

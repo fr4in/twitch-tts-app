@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import time
 from collections import OrderedDict
 from typing import Any, Callable
@@ -191,7 +192,8 @@ class EventSubClient:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._set_state("reconnecting", f"Соединение с Twitch потеряно: {exc}")
-                await asyncio.sleep(backoff)
+                delay = backoff + random.uniform(0.0, backoff * 0.25)
+                await asyncio.sleep(delay)
                 backoff = min(backoff * 2.0, 30.0)
 
     async def _connect_once(self, url: str, tokens: dict[str, Any], *, is_reconnect: bool) -> tuple[str, str]:

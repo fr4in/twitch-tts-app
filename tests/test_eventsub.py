@@ -158,7 +158,8 @@ def test_invalid_reconnect_url_is_rejected_without_second_socket(monkeypatch: py
             await client.run()
         assert calls == 1
         assert client.state == "reconnecting"
-        assert sleeps == [1.0]
+        assert len(sleeps) == 1
+        assert 1.0 <= sleeps[0] <= 1.25
 
     asyncio.run(scenario())
 

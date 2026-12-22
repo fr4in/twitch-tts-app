@@ -115,17 +115,17 @@ class IrcChatMessage:
     sent_ts: float | None = None
 
 
-def parse_privmsg(line: str) -> IrcChatMessage | None:
+def parse_privmsg(line: str, parsed: dict[str, Any] | None = None) -> IrcChatMessage | None:
     """Если строка — PRIVMSG, вернуть сообщение с тегами first-msg/id."""
-    parsed = parse_irc_line(line)
-    if parsed.get("command") != "PRIVMSG":
+    data = parsed if parsed is not None else parse_irc_line(line)
+    if data.get("command") != "PRIVMSG":
         return None
-    params = parsed.get("params") or []
+    params = data.get("params") or []
     channel = str(params[0] if params else "").lstrip("#").lower()
-    prefix = str(parsed.get("prefix") or "")
+    prefix = str(data.get("prefix") or "")
     nick = prefix.split("!", 1)[0].strip().lower()
-    tags = parsed.get("tags") or {}
-    text = str(parsed.get("trailing") if parsed.get("trailing") is not None else "")
+    tags = data.get("tags") or {}
+    text = str(data.get("trailing") if data.get("trailing") is not None else "")
     sent_ts: float | None = None
     raw_ts = tags.get("tmi-sent-ts")
     if raw_ts:
@@ -432,7 +432,7 @@ class IrcFirstMsgClient:
                     self._emit_state("connected", f"IRC подключён к #{self.channel_login}")
             return
         if command == "PRIVMSG":
-            message = parse_privmsg(line)
+            message = parse_privmsg(line, parsed)
             if message is None or message.channel != self.channel_login:
                 return
             self.resolver.record(message)

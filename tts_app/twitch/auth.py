@@ -82,6 +82,24 @@ def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
     return code, mask_secrets(raw)[:200]
 
 
+def _check_validation_claims(
+    validation: dict[str, Any],
+    *,
+    client_id: str,
+    mismatch_message: str,
+    scopes_prefix: str,
+    scopes_suffix: str = "",
+    require_client_id: bool = False,
+) -> None:
+    token_client_id = str(validation.get("client_id") or "")
+    if (require_client_id or client_id) and token_client_id != client_id:
+        raise AuthError(mismatch_message)
+    scopes = validation.get("scopes") or []
+    missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
+    if missing:
+        raise AuthError(scopes_prefix + ", ".join(missing) + scopes_suffix)
+
+
 def _is_client_config_error(code: str) -> bool:
     return any(
         token in code
@@ -275,17 +293,13 @@ class TokenManager:
         return await _request_token_validation(self._make_client, access_token)
 
     def _check_validation(self, validation: dict[str, Any]) -> None:
-        token_client_id = str(validation.get("client_id") or "")
-        if self.client_id and token_client_id != self.client_id:
-            raise AuthError(
-                "Токен Twitch выдан для другого приложения — войдите с Twitch заново."
-            )
-        scopes = validation.get("scopes") or []
-        missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
-        if missing:
-            raise AuthError(
-                "Токену Twitch не хватает прав: " + ", ".join(missing) + ". Войдите с Twitch заново."
-            )
+        _check_validation_claims(
+            validation,
+            client_id=self.client_id,
+            mismatch_message="Токен Twitch выдан для другого приложения — войдите с Twitch заново.",
+            scopes_prefix="Токену Twitch не хватает прав: ",
+            scopes_suffix=". Войдите с Twitch заново.",
+        )
 
     async def _refresh(self, data: dict[str, Any]) -> dict[str, Any]:
         self._require_app()
@@ -682,12 +696,13 @@ class DeviceCodeFlow:
         return await _request_token_validation(self._make_client, access_token)
 
     def _check_validation(self, validation: dict[str, Any]) -> None:
-        if str(validation.get("client_id") or "") != self.client_id:
-            raise AuthError("Токен Twitch выдан для другого приложения — войдите заново.")
-        scopes = validation.get("scopes") or []
-        missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
-        if missing:
-            raise AuthError("Не выданы обязательные права: " + ", ".join(missing))
+        _check_validation_claims(
+            validation,
+            client_id=self.client_id,
+            mismatch_message="Токен Twitch выдан для другого приложения — войдите заново.",
+            scopes_prefix="Не выданы обязательные права: ",
+            require_client_id=True,
+        )
 
     async def _accept_token(self, token: dict[str, Any]) -> None:
         access_token = str(token.get("access_token") or "")

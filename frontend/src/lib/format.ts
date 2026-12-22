@@ -86,10 +86,20 @@ const HOTKEY_KEYS: Record<string, string> = {
 export function formatHotkey(value: string | null | undefined): string {
   const raw = String(value || '').trim()
   if (!raw) return ''
-  const parts = raw
-    .split('+')
-    .map((part) => part.trim().toLowerCase())
-    .filter(Boolean)
+  const lower = raw.toLowerCase()
+  const parts = lower.endsWith('++')
+    ? [
+        ...lower
+          .slice(0, -2)
+          .split('+')
+          .map((part) => part.trim())
+          .filter(Boolean),
+        'plus',
+      ]
+    : lower
+        .split('+')
+        .map((part) => part.trim())
+        .filter(Boolean)
   if (parts.length === 0) return ''
   const key = parts[parts.length - 1]
   let keyLabel = ''

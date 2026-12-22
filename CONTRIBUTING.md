@@ -16,6 +16,7 @@ requests рассматриваются по возможности, без га
 # фронтенд
 cd frontend
 npm run check
+npm test
 npm run build
 ```
 

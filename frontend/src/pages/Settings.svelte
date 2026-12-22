@@ -23,6 +23,7 @@
   import CloudProviders from '../components/CloudProviders.svelte'
   import { app } from '../lib/state.svelte'
   import { LEVEL_LABELS, LEVEL_ORDER } from '../lib/format'
+  import { HOTKEY_MODIFIER_HINT, isAllowedHotkey } from '../lib/hotkeys'
   import type { Config, Level } from '../lib/types'
 
   const RANDOM_VOICE = '__random_voice__'
@@ -228,22 +229,6 @@
     return [...parts, key].join('+')
   }
 
-  function isAllowedHotkey(value: string): boolean {
-    const text = value.trim().toLowerCase()
-    if (!text) return true
-    if (text.endsWith('++')) return true
-    const parts = text.split('+').filter(Boolean)
-    if (parts.length < 2) {
-      const key = parts[0] || ''
-      return (
-        /^f([1-9]|1[0-9]|2[0-4])$/.test(key) ||
-        /^kp_[0-9]$/.test(key) ||
-        /^num[0-9]$/.test(key)
-      )
-    }
-    return true
-  }
-
   function validateHotkeyDraft(): string | null {
     const saved = app.config?.hotkeys
     for (const field of ['start', 'stop', 'skip'] as const) {
@@ -266,10 +251,7 @@
     const value = hotkeyFromEvent(event)
     if (!value) return
     if (!isAllowedHotkey(value)) {
-      app.toast(
-        'Одиночная клавиша без модификатора запрещена — используйте Ctrl/Alt/Shift/Win, F1–F24 или NumPad',
-        'error',
-      )
+      app.toast(HOTKEY_MODIFIER_HINT, 'error')
       return
     }
     draft.hotkeys[field] = value

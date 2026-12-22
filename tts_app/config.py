@@ -68,6 +68,11 @@ class AllMessagesConfig(BaseModel):
     enabled: bool = False
 
 
+class UpdatesConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    auto_check: bool = True
+
+
 class FastChatConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     enabled: bool = True
@@ -116,6 +121,7 @@ class Config(BaseModel):
     special_rules: SpecialRules = Field(default_factory=SpecialRules)
     all_messages: AllMessagesConfig = Field(default_factory=AllMessagesConfig)
     fast_chat: FastChatConfig = Field(default_factory=FastChatConfig)
+    updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     hotkeys: HotkeysConfig = Field(default_factory=HotkeysConfig)
 
     max_queue: int = 30

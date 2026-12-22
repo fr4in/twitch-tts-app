@@ -368,7 +368,7 @@
     <form class="flex flex-col gap-4" onsubmit={(event) => { event.preventDefault(); void save() }}>
       <div>
         <label class="label mb-1.5 block" for="user-nick">Ник Twitch</label>
-        <input id="user-nick" class="input" bind:value={form.nick} disabled={editing} placeholder="например, testchan" />
+        <input id="user-nick" class="input" bind:value={form.nick} disabled={editing} placeholder="например, viewer" />
       </div>
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>

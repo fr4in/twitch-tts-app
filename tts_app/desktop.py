@@ -277,6 +277,11 @@ def run_main(argv: list[str] | None = None) -> int:
 
     hotkeys = _setup_hotkeys(service)
     service.log.info("[app] Twitch TTS %s запущен: %s", __version__, url)
+    if cfg.updates.auto_check:
+        try:
+            service.update_manager.check()
+        except Exception as exc:  # noqa: BLE001
+            service.log.warning("[обновления] не удалось запустить проверку: %s", exc)
 
     if args.no_window:
         try:
@@ -370,6 +375,7 @@ def run_main(argv: list[str] | None = None) -> int:
 
     # Второй запуск exe и клик по трею показывают это же окно (а не вкладку браузера).
     service.on_show_window = show_window
+    service.on_quit_app = on_quit
     try:
         # В автозапуске окно создаётся скрытым: приложение тихо живёт в трее,
         # а окно появляется по клику на иконку или при повторном запуске exe.
@@ -438,5 +444,6 @@ def run_main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
         service.on_show_window = None
+        service.on_quit_app = None
         _cleanup(service, hotkeys, server)
     return 0

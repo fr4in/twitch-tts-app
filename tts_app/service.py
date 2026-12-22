@@ -25,6 +25,7 @@ from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
 from .tts.providers import CloudTtsStore, VoiceUnavailableError
 from .tts.registry import VoiceRegistry
+from .updater import UpdateError, UpdateManager
 from .twitch.auth import (
     DEVICE_IDLE_STATUS,
     AuthError,
@@ -70,6 +71,7 @@ class TTSService:
         http_transport: Any = None,
         auth_transport: Any = None,
         cloud_store: CloudTtsStore | None = None,
+        update_manager: UpdateManager | None = None,
     ) -> None:
         self.bus = bus or EventBus()
         self.ring_log = RingLogHandler(maxlen=500, on_record=self._on_log_record)
@@ -149,6 +151,10 @@ class TTSService:
         self._config_listeners: list[Callable[[Config, Config], None]] = []
         # Назначается desktop.py: показать/поднять окно приложения (для трея и второго запуска).
         self.on_show_window: Callable[[], bool] | None = None
+        # Назначается desktop.py: штатно завершить приложение после установки обновления.
+        self.on_quit_app: Callable[[], None] | None = None
+        self.update_manager = update_manager or UpdateManager()
+        self.update_manager.set_on_state(self._on_update_state)
 
     # ------------------------------------------------------------------ logging/events
 
@@ -169,6 +175,9 @@ class TTSService:
 
     def publish_auth(self) -> None:
         self._publish("auth", self.auth_status())
+
+    def _on_update_state(self, state: dict[str, Any]) -> None:
+        self._publish("update", state)
 
     def add_config_listener(self, callback: Callable[[Config, Config], None]) -> None:
         self._config_listeners.append(callback)
@@ -1372,6 +1381,28 @@ class TTSService:
             suffix,
         )
         return pcm16_to_wav(pcm, OUTPUT_RATE)
+
+    # ------------------------------------------------------------------ updates
+
+    def get_update_status(self) -> dict[str, Any]:
+        return self.update_manager.status()
+
+    def check_updates(self) -> dict[str, Any]:
+        return self.update_manager.check(background=True)
+
+    def download_update(self) -> dict[str, Any]:
+        try:
+            return self.update_manager.download(background=True)
+        except UpdateError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def install_update(self) -> dict[str, Any]:
+        if self.on_quit_app is None:
+            raise ValueError("Установка обновления доступна только в окне приложения")
+        try:
+            return self.update_manager.install(on_quit=self.on_quit_app)
+        except UpdateError as exc:
+            raise ValueError(str(exc)) from exc
 
     # ------------------------------------------------------------------ snapshots
 

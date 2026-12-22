@@ -222,3 +222,13 @@ tts_app/web_dist/
 !tts_app.spec
 # frontend/src/lib попадает под Python-шаблон lib/ выше — не игнорировать
 !frontend/src/lib/
+
+# Локальные секреты и релизные архивы
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.db
+*.sqlite3
+dist_release/

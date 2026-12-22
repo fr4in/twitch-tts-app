@@ -170,6 +170,28 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     async def api_status() -> dict[str, Any]:
         return svc.get_status()
 
+    @app.get("/api/updates")
+    async def api_updates() -> dict[str, Any]:
+        return svc.get_update_status()
+
+    @app.post("/api/updates/check")
+    async def api_updates_check() -> dict[str, Any]:
+        return svc.check_updates()
+
+    @app.post("/api/updates/download")
+    async def api_updates_download() -> dict[str, Any]:
+        try:
+            return svc.download_update()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/updates/install")
+    async def api_updates_install() -> dict[str, Any]:
+        try:
+            return svc.install_update()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/jobs")
     async def api_jobs() -> dict[str, Any]:
         return {"jobs": svc.jobs_snapshot()}

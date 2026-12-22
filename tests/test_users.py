@@ -12,7 +12,7 @@ def test_legacy_migration_and_crud(tmp_path: Path) -> None:
         json.dumps(
             {
                 "whitelist": {
-                    "TestChan": {
+                    "TestViewer": {
                         "level": "whitelist",
                         "voice": "piper_denis",
                         "speak_nick": False,
@@ -28,10 +28,10 @@ def test_legacy_migration_and_crud(tmp_path: Path) -> None:
     assert store.migrate_legacy(legacy) == 2
     # повторный вызов ничего не дублирует
     assert store.migrate_legacy(legacy) == 0
-    frain = store.get_user("testchan")
-    assert frain is not None
-    assert frain.voice == "denis"
-    assert frain.no_command is True
+    viewer = store.get_user("testviewer")
+    assert viewer is not None
+    assert viewer.voice == "denis"
+    assert viewer.no_command is True
     other = store.get_user("other")
     assert other is not None
     assert other.voice == "irina"

@@ -49,6 +49,7 @@
     special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
     all_messages: { enabled: false },
     fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5 },
+    updates: { auto_check: true },
     hotkeys: { enabled: false, start: '', stop: '', skip: '' },
     max_queue: 30,
   }
@@ -87,6 +88,22 @@
   const effectiveMode = $derived(draft.twitch_client_secret || savedSecretExists ? 'confidential' : 'public')
   const usingCustomApp = $derived(Boolean(defaultClientId && draft.twitch_client_id && draft.twitch_client_id !== defaultClientId))
   const tokenNeedsRelogin = $derived(Boolean(auth?.tokens.has_tokens && (auth.tokens.client_mismatch || auth.tokens.client_missing)))
+  const updateState = $derived(app.updates?.state ?? 'idle')
+  const updateBusy = $derived(
+    updateState === 'checking' || updateState === 'downloading' || updateState === 'installing',
+  )
+  const updateNotes = $derived(app.updates?.notes_ru || app.updates?.notes_en || '')
+  const updatePercent = $derived(Math.max(0, Math.min(100, Number(app.updates?.progress ?? 0))))
+  const updateCurrent = $derived(app.updates?.current_version || app.status?.version || '')
+  const updateLatest = $derived(app.updates?.latest_version || '')
+
+  function formatBytes(bytes: number): string {
+    const value = Number(bytes) || 0
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} ГБ`
+    if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} МБ`
+    if (value >= 1024) return `${(value / 1024).toFixed(0)} КБ`
+    return `${value} Б`
+  }
 
   onMount(() => {
     void app.refreshDevices()
@@ -247,7 +264,7 @@
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div>
           <label class="label mb-1.5 block" for="set-channel">Канал Twitch</label>
-          <input id="set-channel" class="input" bind:value={draft.channel} placeholder="например, testchan" />
+          <input id="set-channel" class="input" bind:value={draft.channel} placeholder="например, my_channel" />
         </div>
         <div>
           <label class="label mb-1.5 block" for="set-default-voice">Голос по умолчанию</label>
@@ -853,6 +870,85 @@
           disabled={app.autostart?.supported === false}
           onchange={(value) => app.setAutostart(value)}
         />
+      </div>
+    </section>
+
+    <!-- Обновления -->
+    <section class="card p-5">
+      <div class="mb-4 flex items-center gap-2.5">
+        <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-400/10 text-indigo-300">
+          <RefreshCw size={17} />
+        </div>
+        <div>
+          <h2 class="text-sm font-semibold text-zinc-100">Обновления</h2>
+          <p class="text-xs text-zinc-500">Установленная версия {updateCurrent ? `v${updateCurrent}` : '—'}</p>
+        </div>
+      </div>
+      <div class="flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
+        <div>
+          <p class="text-[13px] font-medium text-zinc-200">Проверять обновления при запуске</p>
+          <p class="text-[11.5px] text-zinc-500">Фоновая проверка манифеста обновлений на GitHub</p>
+        </div>
+        <Toggle checked={draft.updates.auto_check} onchange={(value) => (draft.updates.auto_check = value)} />
+      </div>
+      <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-[13px] {updateState === 'error' ? 'text-rose-300' : 'text-zinc-300'}">
+            {app.updates?.message || 'Проверка ещё не выполнялась'}
+          </p>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            onclick={() => app.checkUpdates()}
+            disabled={updateBusy}
+          >
+            {#if updateState === 'checking'}<LoaderCircle size={14} class="animate-spin" />{/if}
+            Проверить обновления
+          </button>
+        </div>
+        {#if updateState === 'downloading'}
+          <div class="flex items-center gap-3">
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+              <div class="h-full rounded-full bg-[#9d6bff]" style="width: {updatePercent}%"></div>
+            </div>
+            <span class="mono text-[11px] tabular-nums text-zinc-400">{updatePercent.toFixed(0)}%</span>
+          </div>
+          {#if Number(app.updates?.total_bytes) > 0}
+            <p class="text-[11px] tabular-nums text-zinc-500">
+              {formatBytes(app.updates?.downloaded_bytes ?? 0)} из {formatBytes(app.updates?.total_bytes ?? 0)}
+            </p>
+          {/if}
+        {/if}
+        {#if updateNotes && (updateState === 'available' || updateState === 'ready')}
+          <div class="border-t border-white/[0.06] pt-3">
+            <p class="mb-1 text-[11px] uppercase tracking-wider text-zinc-500">
+              Что нового{updateLatest ? ` в v${updateLatest}` : ''}
+            </p>
+            <p class="whitespace-pre-line text-[12.5px] leading-relaxed text-zinc-400">{updateNotes}</p>
+          </div>
+        {/if}
+        {#if updateState === 'available'}
+          {#if app.updates?.install_supported}
+            <div class="flex justify-end">
+              <button type="button" class="btn btn-primary btn-sm" onclick={() => app.downloadUpdate()}>
+                Скачать обновление
+              </button>
+            </div>
+          {:else}
+            <p class="text-[11.5px] text-zinc-500">Установка доступна только в собранной версии приложения.</p>
+          {/if}
+        {:else if updateState === 'ready'}
+          {#if app.updates?.install_supported}
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <p class="text-[11.5px] text-zinc-500">Приложение закроется, заменит файлы и запустится заново.</p>
+              <button type="button" class="btn btn-primary btn-sm" onclick={() => app.installUpdate()}>
+                Установить и перезапустить
+              </button>
+            </div>
+          {:else}
+            <p class="text-[11.5px] text-zinc-500">Обновление скачано, но установка доступна только в собранной версии приложения.</p>
+          {/if}
+        {/if}
       </div>
     </section>
 

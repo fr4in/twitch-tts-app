@@ -952,3 +952,126 @@ def test_auth_start_error_returns_400_without_secret(tmp_path: Path, monkeypatch
         status = client.get("/api/auth/status").json()
         assert status["flow"]["state"] == "idle"
     svc.users.close()
+
+
+def _store_with_tokens(path: Path) -> TokenStore:
+    store = TokenStore(path)
+    store.save(
+        {
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expires_at": time.time() + 3600,
+            "client_id": "cid",
+            "scopes": REQUIRED_SCOPES,
+        }
+    )
+    return store
+
+
+@pytest.mark.parametrize("mode", ["500", "429", "timeout", "connect"])
+def test_token_manager_refresh_keeps_rotated_tokens_on_transient_validate_error(
+    tmp_path: Path, mode: str
+) -> None:
+    store = _store_with_tokens(tmp_path / "tokens.json")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_in": 3600,
+                },
+            )
+        if request.url.path == "/oauth2/validate":
+            if mode == "timeout":
+                raise httpx.ReadTimeout("slow validate", request=request)
+            if mode == "connect":
+                raise httpx.ConnectError("network down", request=request)
+            return httpx.Response(int(mode), json={"message": "temporary"})
+        return httpx.Response(404)
+
+    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    with pytest.raises(NetworkError):
+        asyncio.run(tm.force_refresh())
+    saved = store.load()
+    assert saved["access_token"] == "new-access"
+    assert saved["refresh_token"] == "new-refresh"
+    assert saved["client_id"] == "cid"
+
+
+def test_token_manager_refresh_invalid_client_keeps_tokens(tmp_path: Path) -> None:
+    store = _store_with_tokens(tmp_path / "tokens.json")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(400, json={"status": 400, "message": "invalid client"})
+        return httpx.Response(404)
+
+    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    with pytest.raises(AuthError, match="Client ID или Client Secret"):
+        asyncio.run(tm.force_refresh())
+    saved = store.load()
+    assert saved["access_token"] == "old-access"
+    assert saved["refresh_token"] == "old-refresh"
+
+
+def test_token_manager_refresh_unknown_4xx_keeps_tokens(tmp_path: Path) -> None:
+    store = _store_with_tokens(tmp_path / "tokens.json")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(400, json={"status": 400, "message": "unexpected refusal"})
+        return httpx.Response(404)
+
+    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    with pytest.raises(AuthError, match="обновление токена"):
+        asyncio.run(tm.force_refresh())
+    assert store.load()["refresh_token"] == "old-refresh"
+
+
+def test_device_poll_once_retries_transient_errors(tmp_path: Path) -> None:
+    fake = FakeTwitch(
+        token_responses=[
+            (429, {"message": "too many requests"}),
+            (503, {"message": "service unavailable"}),
+            (400, {"message": "authorization_pending"}),
+        ]
+    )
+    flow = DeviceCodeFlow(TokenStore(tmp_path / "tokens.json"), "cid", transport=fake.transport())
+    flow._device_code = "device-secret-code"
+
+    async def scenario() -> None:
+        with pytest.raises(NetworkError):
+            await flow._poll_once()
+        with pytest.raises(NetworkError):
+            await flow._poll_once()
+        assert await flow._poll_once() == ("pending", None)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_device_flow_validate_token_transient_status(tmp_path: Path, status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/validate":
+            return httpx.Response(status, json={"message": "temporary"})
+        return httpx.Response(404)
+
+    flow = DeviceCodeFlow(
+        TokenStore(tmp_path / "tokens.json"), "cid", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(NetworkError):
+        asyncio.run(flow._validate_token("access-token"))
+
+
+def test_device_flow_validate_token_network_error(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network down", request=request)
+
+    flow = DeviceCodeFlow(
+        TokenStore(tmp_path / "tokens.json"), "cid", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(NetworkError):
+        asyncio.run(flow._validate_token("access-token"))

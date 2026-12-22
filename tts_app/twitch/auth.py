@@ -81,6 +81,47 @@ def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
     return code, mask_secrets(raw)[:200]
 
 
+def _is_client_config_error(code: str) -> bool:
+    return any(
+        token in code
+        for token in ("invalid_client", "invalid client", "client secret", "client_secret", "client_id")
+    )
+
+
+def _is_auth_refresh_error(code: str) -> bool:
+    return any(
+        token in code
+        for token in ("invalid_grant", "invalid grant", "invalid refresh", "refresh token", "revoked")
+    )
+
+
+async def _request_token_validation(
+    client_factory: Callable[[], httpx.AsyncClient],
+    access_token: str,
+) -> dict[str, Any]:
+    """Запросить /validate; сеть/429/5xx — временная ошибка, не сброс авторизации."""
+    try:
+        async with client_factory() as client:
+            response = await client.get(
+                VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
+            )
+    except httpx.HTTPError as exc:
+        raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        raise NetworkError(f"Twitch временно недоступен ({response.status_code})")
+    if response.status_code == 401:
+        raise AuthError("токен Twitch недействителен")
+    if response.status_code >= 400:
+        raise AuthError(f"Twitch validate {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise AuthError("Twitch validate вернул некорректный ответ") from exc
+    if not isinstance(payload, dict):
+        raise AuthError("Twitch validate вернул некорректный ответ")
+    return payload
+
+
 def is_safe_verification_uri(uri: str) -> bool:
     """Разрешить открытие только HTTPS-ссылки Twitch (Device Code Flow)."""
     try:
@@ -216,24 +257,7 @@ class TokenManager:
         return form
 
     async def _validate(self, access_token: str) -> dict[str, Any]:
-        try:
-            async with self._make_client() as client:
-                response = await client.get(
-                    VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
-                )
-        except httpx.HTTPError as exc:
-            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
-        if response.status_code == 401:
-            raise AuthError("токен Twitch недействителен")
-        if response.status_code >= 400:
-            raise AuthError(f"Twitch validate {response.status_code}")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise AuthError("Twitch validate вернул некорректный ответ") from exc
-        if not isinstance(payload, dict):
-            raise AuthError("Twitch validate вернул некорректный ответ")
-        return payload
+        return await _request_token_validation(self._make_client, access_token)
 
     def _check_validation(self, validation: dict[str, Any]) -> None:
         token_client_id = str(validation.get("client_id") or "")
@@ -263,12 +287,23 @@ class TokenManager:
         if response.status_code == 429 or response.status_code >= 500:
             raise NetworkError(f"Twitch временно недоступен ({response.status_code})")
         if response.status_code >= 400:
-            # Refresh-токен истёк (у публичного клиента — 30 дней без
-            # использования), отозван или не подходит к приложению. Старые
-            # токены больше не помогут — очищаем, чтобы панель сразу
-            # предложила войти заново.
-            self.store.clear()
-            raise AuthError("Сессия Twitch истекла или отозвана — войдите с Twitch заново.")
+            code, detail = _parse_token_error(response)
+            if _is_client_config_error(code):
+                # Ошибка Client ID/Secret не означает, что refresh-токен пользователя
+                # испорчен: не стираем сохранённую авторизацию.
+                raise AuthError(
+                    "Twitch отклонил Client ID или Client Secret — проверьте настройки приложения."
+                )
+            if response.status_code == 401 or _is_auth_refresh_error(code):
+                # Refresh-токен истёк (у публичного клиента — 30 дней без
+                # использования), отозван или больше не принимается — очищаем,
+                # чтобы панель сразу предложила войти заново.
+                self.store.clear()
+                raise AuthError("Сессия Twitch истекла или отозвана — войдите с Twitch заново.")
+            message = f"Twitch отклонил обновление токена ({response.status_code})"
+            if detail:
+                message += f": {detail}"
+            raise AuthError(message)
         try:
             token = response.json()
         except ValueError as exc:
@@ -610,6 +645,8 @@ class DeviceCodeFlow:
             if not isinstance(payload, dict):
                 return "failed", "Twitch вернул некорректный ответ при входе."
             return "token", payload
+        if response.status_code in (408, 429) or response.status_code >= 500:
+            raise NetworkError(f"Twitch временно недоступен ({response.status_code})")
         code, detail = _parse_token_error(response)
         if "authorization_pending" in code or "pending" == code:
             return "pending", None
@@ -627,22 +664,7 @@ class DeviceCodeFlow:
         return "failed", message
 
     async def _validate_token(self, access_token: str) -> dict[str, Any]:
-        try:
-            async with self._make_client() as client:
-                response = await client.get(
-                    VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
-                )
-        except httpx.HTTPError as exc:
-            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
-        if response.status_code >= 400:
-            raise AuthError("Twitch не подтвердил выданный токен — попробуйте ещё раз.")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise AuthError("Twitch validate вернул некорректный ответ.") from exc
-        if not isinstance(payload, dict):
-            raise AuthError("Twitch validate вернул некорректный ответ.")
-        return payload
+        return await _request_token_validation(self._make_client, access_token)
 
     def _check_validation(self, validation: dict[str, Any]) -> None:
         if str(validation.get("client_id") or "") != self.client_id:

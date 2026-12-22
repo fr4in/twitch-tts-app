@@ -620,8 +620,6 @@ class UpdateManager:
                 raise UpdateError("обновление ещё не скачано")
             if not self._frozen or self._install_dir is None:
                 raise UpdateError("установка обновления доступна только в собранном приложении")
-            if on_quit is None:
-                raise UpdateError("не удалось запросить перезапуск приложения")
             info = self._info
             staged = self._staged_dir
             target = self._install_dir
@@ -647,5 +645,6 @@ class UpdateManager:
             state="installing",
             message="Установка обновления… приложение перезапустится",
         )
-        threading.Timer(0.8, on_quit).start()
+        if on_quit is not None:
+            threading.Timer(0.8, on_quit).start()
         return state

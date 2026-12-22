@@ -71,6 +71,7 @@ class AllMessagesConfig(BaseModel):
 class UpdatesConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     auto_check: bool = True
+    auto_install: bool = False
 
 
 class FastChatConfig(BaseModel):

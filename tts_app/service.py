@@ -182,10 +182,16 @@ class TTSService:
 
     def _on_update_state(self, state: dict[str, Any]) -> None:
         self._publish("update", state)
-        if self._autostart_waiting_for_update:
-            current = str(state.get("state") or "")
-            if current in ("up_to_date", "error"):
-                self._release_deferred_autostart(current)
+        current = str(state.get("state") or "")
+        if current == "available" and self.store.get().updates.auto_install:
+            try:
+                self.update_manager.download(background=True)
+            except UpdateError as exc:
+                self.log.warning("[обновления] не удалось начать автозагрузку: %s", exc)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[обновления] ошибка автозагрузки: %s", exc)
+        if self._autostart_waiting_for_update and current in ("up_to_date", "error"):
+            self._release_deferred_autostart(current)
 
     def add_config_listener(self, callback: Callable[[Config, Config], None]) -> None:
         self._config_listeners.append(callback)

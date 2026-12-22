@@ -303,12 +303,17 @@ def test_updates_api_endpoints(tmp_path: Path) -> None:
         assert client.get("/api/updates").json()["state"] == "available"
         dismissed = client.post("/api/updates/dismiss")
         assert dismissed.status_code == 200 and dismissed.json()["state"] == "available"
-        assert client.get("/api/config").json()["updates"] == {"auto_check": True}
+        assert client.get("/api/config").json()["updates"] == {
+            "auto_check": True,
+            "auto_install": False,
+        }
 
     cfg = store.get()
     assert cfg.updates.auto_check is True
-    updated = store.update({"updates": {"auto_check": False}})
+    assert cfg.updates.auto_install is False
+    updated = store.update({"updates": {"auto_check": False, "auto_install": True}})
     assert updated.updates.auto_check is False
+    assert updated.updates.auto_install is True
 
 
 def test_download_retry_after_transient_error(tmp_path: Path) -> None:
@@ -339,6 +344,68 @@ def test_download_retry_after_transient_error(tmp_path: Path) -> None:
     retried = manager.download(background=False)
     assert retried["state"] == "ready"
     assert download_calls == 2
+
+
+def test_auto_install_downloads_in_background_and_installs_on_exit(tmp_path: Path) -> None:
+    from tts_app.desktop import _install_ready_update_on_exit
+
+    zip_bytes = make_update_zip()
+    sha = hashlib.sha256(zip_bytes).hexdigest()
+    manifest_body = json.dumps(manifest("0.3.0", sha, size=len(zip_bytes))).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/update.json":
+            return httpx.Response(200, content=manifest_body)
+        if request.url.path == "/update.zip":
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404)
+
+    launched: list[dict] = []
+
+    def fake_launcher(script_path, staging, target, **kwargs):
+        launched.append({"script": script_path, "staging": staging, "target": target, **kwargs})
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    manager = UpdateManager(
+        current_version="0.2.0",
+        manifest_url="https://example.test/update.json",
+        transport=httpx.MockTransport(handler),
+        install_dir=app_dir,
+        updates_dir=tmp_path / "updates",
+        frozen=True,
+        launcher=fake_launcher,
+    )
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(
+        Config(
+            auto_start=False,
+            channel="testchan",
+            updates={"auto_check": True, "auto_install": True},
+        )
+    )
+    svc = TTSService(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "tts.db",
+        tokens_path=tmp_path / "tokens.json",
+        logs_dir=tmp_path / "logs",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+        update_manager=manager,
+    )
+    try:
+        manager.check(background=False)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and manager.status()["state"] != "ready":
+            time.sleep(0.02)
+        assert manager.status()["state"] == "ready"
+        assert launched == []
+        _install_ready_update_on_exit(svc)
+        assert len(launched) == 1
+        assert manager.status()["state"] == "installing"
+        assert launched[0]["target"] == app_dir
+    finally:
+        svc.users.close()
 
 
 def test_deferred_autostart_waits_for_update_decision(tmp_path: Path, monkeypatch) -> None:

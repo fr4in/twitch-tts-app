@@ -30,7 +30,7 @@ export interface Config {
   special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
   all_messages: { enabled: boolean }
   fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number }
-  updates: { auto_check: boolean }
+  updates: { auto_check: boolean; auto_install: boolean }
   hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
   max_queue: number
 }

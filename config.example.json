@@ -62,7 +62,8 @@
     "max_queue": 5
   },
   "updates": {
-    "auto_check": true
+    "auto_check": true,
+    "auto_install": false
   },
   "hotkeys": {
     "enabled": false,

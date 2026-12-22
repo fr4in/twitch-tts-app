@@ -212,11 +212,29 @@ def _setup_hotkeys(service: TTSService) -> HotkeyManager:
     return manager
 
 
+def _install_ready_update_on_exit(service: TTSService) -> None:
+    try:
+        cfg = service.store.get()
+        if not cfg.updates.auto_install:
+            return
+        status = service.update_manager.status()
+        if status.get("state") != "ready" or not status.get("install_supported"):
+            return
+        service.update_manager.install(on_quit=None)
+        service.log.info("[обновления] установка скачанного обновления при выходе")
+    except Exception as exc:  # noqa: BLE001
+        try:
+            service.log.warning("[обновления] не удалось установить обновление при выходе: %s", exc)
+        except Exception:
+            pass
+
+
 def _cleanup(service: TTSService, hotkeys: HotkeyManager, server: ServerThread) -> None:
     try:
         hotkeys.stop()
     except Exception:
         pass
+    _install_ready_update_on_exit(service)
     server.stop()
 
 
@@ -271,7 +289,11 @@ def run_main(argv: list[str] | None = None) -> int:
     # При обычном запуске с окном откладываем автозапуск бота, пока не завершится
     # проверка обновлений и пользователь не решит, обновляться ли сейчас.
     service.defer_autostart_for_updates = bool(
-        cfg.auto_start and cfg.updates.auto_check and not args.autostart and not args.no_window
+        cfg.auto_start
+        and cfg.updates.auto_check
+        and not cfg.updates.auto_install
+        and not args.autostart
+        and not args.no_window
     )
     server = ServerThread(app, "127.0.0.1", port)
     try:
@@ -282,7 +304,7 @@ def run_main(argv: list[str] | None = None) -> int:
 
     hotkeys = _setup_hotkeys(service)
     service.log.info("[app] Twitch TTS %s запущен: %s", __version__, url)
-    if cfg.updates.auto_check:
+    if cfg.updates.auto_check or cfg.updates.auto_install:
         try:
             service.update_manager.check()
         except Exception as exc:  # noqa: BLE001

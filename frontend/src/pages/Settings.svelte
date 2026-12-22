@@ -49,7 +49,7 @@
     special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
     all_messages: { enabled: false },
     fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5 },
-    updates: { auto_check: true },
+    updates: { auto_check: true, auto_install: false },
     hotkeys: { enabled: false, start: '', stop: '', skip: '' },
     max_queue: 30,
   }
@@ -155,6 +155,11 @@
     }
     draft.special_rules.first_msg_random = false
     draft.special_rules.first_msg_voice = value
+  }
+
+  function setAutoInstall(value: boolean): void {
+    draft.updates.auto_install = value
+    if (value) draft.updates.auto_check = true
   }
 
   async function save(): Promise<void> {
@@ -889,7 +894,20 @@
           <p class="text-[13px] font-medium text-zinc-200">Проверять обновления при запуске</p>
           <p class="text-[11.5px] text-zinc-500">Фоновая проверка манифеста обновлений на GitHub</p>
         </div>
-        <Toggle checked={draft.updates.auto_check} onchange={(value) => (draft.updates.auto_check = value)} />
+        <Toggle
+          checked={draft.updates.auto_check || draft.updates.auto_install}
+          disabled={draft.updates.auto_install}
+          onchange={(value) => (draft.updates.auto_check = value)}
+        />
+      </div>
+      <div class="mt-3 flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
+        <div>
+          <p class="text-[13px] font-medium text-zinc-200">Устанавливать обновления автоматически при выходе</p>
+          <p class="text-[11.5px] text-zinc-500">
+            Скачивает обновление в фоне при запуске и ставит его после полного закрытия приложения (сворачивание в трей не считается выходом). Следующий запуск — уже новая версия.
+          </p>
+        </div>
+        <Toggle checked={draft.updates.auto_install} onchange={(value) => setAutoInstall(value)} />
       </div>
       <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-3">

@@ -53,10 +53,10 @@ class AppState {
   private audio: HTMLAudioElement | null = null
 
   async init(): Promise<void> {
+    await this.refreshConfig()
     await Promise.allSettled([
       this.refreshStatus(),
       this.refreshJobs(),
-      this.refreshConfig(),
       this.refreshVoices(),
       this.refreshUsers(),
       this.refreshDevices(),
@@ -255,6 +255,9 @@ class AppState {
 
   private applyUpdateStatus(status: UpdateStatus): void {
     this.updates = status
+    if (this.config?.updates?.auto_install) {
+      return
+    }
     if (
       status.state === 'available' &&
       status.latest_version &&

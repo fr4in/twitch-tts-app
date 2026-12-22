@@ -117,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install_models.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install_models.ps1
 ```
 
-Скрипт работает на встроенном Windows PowerShell 5.1 и не требует Python: скачивает закреплённые версии файлов с Hugging Face, проверяет SHA-256 каждого файла, кладёт их в `models\` рядом с exe и пропускает уже установленные файлы. После установки перезапустите приложение. Параметры: `-Only supertonic`, `-Only piper`, `-Force`, `-ModelsDir <путь>`.
+Скрипт работает на встроенном Windows PowerShell 5.1 и не требует Python: скачивает закреплённые версии файлов с Hugging Face, проверяет SHA-256 каждого файла, кладёт их в `models\` рядом с exe и пропускает уже установленные файлы. Если существующий файл не совпадает с закреплённой версией, скрипт перечислит его и завершится с ненулевым кодом — перекачайте такой файл с `-Force` (текущие файлы будут заменены). После установки перезапустите приложение. Параметры: `-Only supertonic`, `-Only piper`, `-Force`, `-ModelsDir <путь>`.
 
 **Почему это безопасно:**
 

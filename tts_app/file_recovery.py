@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 
 
 def backup_broken_file(path: Path) -> Path | None:
-    """Скопировать повреждённый файл рядом как *.broken-<timestamp>."""
+    """Убрать повреждённый файл в сторону как *.broken-<timestamp>."""
     path = Path(path)
     try:
         if not path.exists():
@@ -20,7 +19,7 @@ def backup_broken_file(path: Path) -> Path | None:
         while target.exists():
             target = base.with_name(f"{base.name}-{suffix}")
             suffix += 1
-        shutil.copy2(path, target)
+        path.replace(target)
         return target
     except OSError:
         return None

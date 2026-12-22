@@ -233,8 +233,10 @@ class TTSService:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[oauth] ошибка фонового продления токена: %s", exc)
 
     async def _token_keepalive_loop(self) -> None:
         while True:
@@ -663,8 +665,8 @@ class TTSService:
         if flow is not None:
             try:
                 await flow.stop()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[oauth] не удалось остановить ожидание входа: %s", exc)
 
     async def _on_oauth_finished(self, status: dict[str, Any]) -> None:
         state = status.get("state")
@@ -1170,8 +1172,8 @@ class TTSService:
     async def _emergency_stop(self, reason: str) -> None:
         try:
             await self._stop_twitch_task()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[бот] ошибка остановки задач при аварийной остановке: %s", exc)
         self.skip(announce=False)
         self._eventsub_state = "stopped"
         self._eventsub_message = ""

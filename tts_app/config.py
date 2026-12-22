@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +20,7 @@ DEFAULT_TWITCH_CLIENT_ID = "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"
 LEVELS = ["all", "subscriber", "vip", "mod", "broadcaster", "whitelist"]
 DEFAULT_COOLDOWN = {"all": 15, "subscriber": 10, "vip": 8, "mod": 0, "broadcaster": 0, "whitelist": 5}
 DEFAULT_MAX_CHARS = {"all": 80, "subscriber": 150, "vip": 150, "mod": 300, "broadcaster": 500, "whitelist": 200}
+_CHANNEL_RE = re.compile(r"^[a-z0-9_]{1,25}$")
 
 
 class AllowRoles(BaseModel):
@@ -130,7 +132,10 @@ class Config(BaseModel):
     @field_validator("channel")
     @classmethod
     def _clean_channel(cls, value: str) -> str:
-        return str(value or "").strip().lstrip("#").lower()
+        channel = str(value or "").strip().lstrip("#").lower()
+        if channel and not _CHANNEL_RE.match(channel):
+            raise ValueError("канал Twitch: латиница, цифры и подчёркивание, до 25 символов")
+        return channel
 
     @field_validator("command")
     @classmethod

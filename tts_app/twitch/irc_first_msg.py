@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -24,6 +25,16 @@ IRC_URL = "wss://irc-ws.chat.twitch.tv:443"
 FIRST_MSG_TIMEOUT = 0.7
 CACHE_TTL = 120.0
 CACHE_MAX_ENTRIES = 2000
+_CHANNEL_RE = re.compile(r"^[a-z0-9_]{1,25}$")
+_IRC_CONTROL_RE = re.compile(r"[\r\n\x00]")
+
+
+def _irc_safe(value: str, field: str) -> str:
+    """Запретить CR/LF/NUL в подставляемых IRC-полях (защита от инъекции команд)."""
+    text = str(value or "")
+    if _IRC_CONTROL_RE.search(text):
+        raise ValueError(f"IRC: недопустимые управляющие символы в поле {field}")
+    return text
 
 
 # --------------------------------------------------------------------------- IRC parsing
@@ -299,7 +310,12 @@ class IrcFirstMsgClient:
         on_state: Callable[[str, str], None] | None = None,
     ) -> None:
         self.token_manager = token_manager
-        self.channel_login = str(channel_login or "").strip().lstrip("#").lower()
+        channel_login = str(channel_login or "").strip().lstrip("#").lower()
+        if channel_login and not _CHANNEL_RE.match(channel_login):
+            raise ValueError(
+                "IRC: недопустимое имя канала (латиница, цифры и подчёркивание, до 25 символов)"
+            )
+        self.channel_login = channel_login
         self.resolver = resolver
         self.url = url
         self._connect_fn = connect_fn or _open_ws
@@ -337,9 +353,8 @@ class IrcFirstMsgClient:
                 self.resolver.set_connected(False)
                 self._log_once_auth(exc)
                 self._was_connected = False
-                self._emit_state("reconnecting", "IRC: нет доступа — переподключение…")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 60.0)
+                self._emit_state("unauthorized", f"IRC: {exc}")
+                return
             except Exception as exc:  # noqa: BLE001
                 self.resolver.set_connected(False)
                 log.warning("[irc] соединение потеряно: %s", exc)
@@ -358,6 +373,9 @@ class IrcFirstMsgClient:
         login = str(tokens.get("login") or "").strip().lower()
         if not access_token or not login:
             raise AuthError("IRC: в токене нет access_token или login")
+        access_token = _irc_safe(access_token, "access_token")
+        login = _irc_safe(login, "login")
+        channel = _irc_safe(self.channel_login, "channel")
         async with await self._connect_fn(
             self.url,
             ping_interval=20,
@@ -369,7 +387,7 @@ class IrcFirstMsgClient:
             await ws.send("CAP REQ :twitch.tv/tags twitch.tv/commands")
             await ws.send(f"PASS oauth:{access_token}")
             await ws.send(f"NICK {login}")
-            await ws.send(f"JOIN #{self.channel_login}")
+            await ws.send(f"JOIN #{channel}")
             while True:
                 # Liveness обеспечивает WebSocket ping/pong (ping_interval=20):
                 # прокси/NAT не считают соединение простаивающим, а мёртвый сокет
@@ -389,7 +407,7 @@ class IrcFirstMsgClient:
         trailing = parsed.get("trailing")
         if command == "PING":
             reply_target = trailing if trailing is not None else "tmi.twitch.tv"
-            await ws.send(f"PONG :{reply_target}")
+            await ws.send(f"PONG :{_irc_safe(str(reply_target), 'PING')}")
             return
         if command == "RECONNECT":
             raise ConnectionError("Twitch попросил переподключиться (RECONNECT)")

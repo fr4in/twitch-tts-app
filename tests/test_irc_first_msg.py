@@ -291,3 +291,55 @@ def test_irc_client_handles_auth_failure_and_reconnect_notice() -> None:
             await client._handle_line(ws, ":tmi.twitch.tv RECONNECT", "testbot")
 
     asyncio.run(scenario())
+
+
+def test_irc_client_rejects_unsafe_channel_and_outgoing_control_chars() -> None:
+    resolver = FirstMsgResolver()
+    with pytest.raises(ValueError):
+        IrcFirstMsgClient(_FakeTokenManager(), "bad\r\nJOIN #evil", resolver)
+    with pytest.raises(ValueError):
+        IrcFirstMsgClient(_FakeTokenManager(), "bad channel", resolver)
+
+    async def scenario() -> None:
+        client = IrcFirstMsgClient(_FakeTokenManager(), "testchan", resolver)
+        connect_called = False
+
+        async def fake_connect(*args, **kwargs):
+            nonlocal connect_called
+            connect_called = True
+            raise AssertionError("connect не должен вызываться с CRLF в токене")
+
+        client._connect_fn = fake_connect
+        with pytest.raises(ValueError):
+            await client._connect_loop({"access_token": "tok\r\nQUIT", "login": "testbot"})
+        assert connect_called is False
+
+        ws = _FakeWS()
+        with pytest.raises(ValueError):
+            await client._handle_line(ws, "PING :tmi.twitch.tv\rQUIT", "testbot")
+        assert ws.sent == []
+
+    asyncio.run(scenario())
+
+
+def test_irc_client_stops_on_auth_error_without_retry_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _AuthFailManager:
+        async def ensure_valid(self) -> dict:
+            raise AuthError("нужен повторный вход")
+
+    states: list[str] = []
+
+    async def fail_sleep(_delay: float) -> None:
+        raise AssertionError("AuthError не должен приводить к бесконечному retry")
+
+    from tts_app.twitch import irc_first_msg as irc_module
+
+    monkeypatch.setattr(irc_module.asyncio, "sleep", fail_sleep)
+    client = IrcFirstMsgClient(
+        _AuthFailManager(),
+        "testchan",
+        FirstMsgResolver(),
+        on_state=lambda state, _message: states.append(state),
+    )
+    asyncio.run(client.run())
+    assert states == ["connecting", "unauthorized"]

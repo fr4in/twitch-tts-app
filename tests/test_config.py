@@ -17,6 +17,14 @@ def test_normalize_voice_alias() -> None:
     assert normalize_voice_alias(None) == ""
 
 
+def test_config_channel_validation_rejects_control_chars_and_bad_format() -> None:
+    assert Config(channel="#TestChan").channel == "testchan"
+    assert Config(channel="").channel == ""
+    for bad in ("bad channel", "bad\r\nJOIN #evil", "a" * 26, "канал"):
+        with pytest.raises(ValidationError):
+            Config(channel=bad)
+
+
 def test_migrate_legacy_config_maps_old_fields() -> None:
     legacy = {
         "channel": "#TestChan",

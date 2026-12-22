@@ -15,6 +15,7 @@ import logging
 import time
 from collections import OrderedDict
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -31,6 +32,33 @@ class HelixError(RuntimeError):
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _validate_reconnect_url(url: str) -> str:
+    """Разрешить переподключение только к WebSocket Twitch по wss://."""
+    text = str(url or "").strip()
+    try:
+        parsed = urlparse(text)
+        port = parsed.port
+    except ValueError as exc:
+        raise ConnectionError("Twitch прислал некорректный адрес переподключения") from exc
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "wss"
+        or not (host == "eventsub.wss.twitch.tv" or host.endswith(".twitch.tv"))
+        or parsed.username
+        or parsed.password
+        or port not in (None, 443)
+    ):
+        raise ConnectionError("Twitch прислал некорректный адрес переподключения")
+    return text
+
+
+async def _open_ws(url: str, **kwargs: Any):
+    """Отдельная обёртка, чтобы тесты могли подменить WebSocket-соединение."""
+    from websockets.asyncio.client import connect
+
+    return await connect(url, **kwargs)
 
 
 class TwitchApi:
@@ -145,8 +173,17 @@ class EventSubClient:
         while True:
             try:
                 tokens = await self.token_manager.ensure_valid()
-                await self._connect_loop(EVENTSUB_URL, tokens, is_reconnect=False)
-                backoff = 1.0
+                url = EVENTSUB_URL
+                is_reconnect = False
+                while True:
+                    action, next_url = await self._connect_once(url, tokens, is_reconnect=is_reconnect)
+                    if action != "reconnect":
+                        raise ConnectionError("соединение EventSub закрыто")
+                    # Старый сокет уже закрыт выходом из async with в _connect_once;
+                    # следующее подключение идёт итеративно, без вложенной рекурсии.
+                    url = _validate_reconnect_url(next_url)
+                    is_reconnect = True
+                    backoff = 1.0
             except asyncio.CancelledError:
                 raise
             except AuthError as exc:
@@ -157,12 +194,10 @@ class EventSubClient:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
 
-    async def _connect_loop(self, url: str, tokens: dict[str, Any], is_reconnect: bool) -> None:
-        from websockets.asyncio.client import connect
-
+    async def _connect_once(self, url: str, tokens: dict[str, Any], *, is_reconnect: bool) -> tuple[str, str]:
         if not is_reconnect and self.state != "reconnecting":
             self._set_state("connecting", f"Подключение к чату #{self.channel_login}…")
-        async with connect(
+        async with await _open_ws(
             url,
             ping_interval=None,
             close_timeout=3,
@@ -182,6 +217,8 @@ class EventSubClient:
                 try:
                     message = json.loads(raw)
                 except ValueError:
+                    continue
+                if not isinstance(message, dict):
                     continue
                 meta = message.get("metadata") or {}
                 message_type = meta.get("message_type")
@@ -214,15 +251,17 @@ class EventSubClient:
                         log.exception("[twitch] ошибка обработки сообщения: %s", exc)
                 elif message_type == "session_reconnect":
                     session = payload.get("session") or {}
-                    reconnect_url = session.get("reconnect_url")
+                    reconnect_url = str(session.get("reconnect_url") or "").strip()
+                    if not reconnect_url:
+                        raise ConnectionError("Twitch не прислал адрес переподключения")
                     self._set_state("reconnecting", "Twitch переподключает сессию…")
-                    if reconnect_url:
-                        await self._connect_loop(str(reconnect_url), tokens, is_reconnect=True)
-                    return
+                    return "reconnect", reconnect_url
                 elif message_type == "revocation":
                     subscription = payload.get("subscription") or {}
-                    raise RuntimeError(
-                        f"подписка отозвана Twitch: {subscription.get('type')} ({subscription.get('status')})"
+                    raise AuthError(
+                        "подписка отозвана Twitch: "
+                        f"{subscription.get('type')} ({subscription.get('status')}) — "
+                        "войдите с Twitch заново."
                     )
 
     async def _subscribe(self, session_id: str, tokens: dict[str, Any]) -> None:

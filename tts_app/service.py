@@ -420,16 +420,19 @@ class TTSService:
             self.first_msg_resolver.set_connected(False)
 
     async def _run_irc(self, token_manager: TokenManager, channel: str) -> None:
-        client = IrcFirstMsgClient(
-            token_manager,
-            channel,
-            self.first_msg_resolver,
-            on_state=self._on_irc_state,
-        )
         try:
+            client = IrcFirstMsgClient(
+                token_manager,
+                channel,
+                self.first_msg_resolver,
+                on_state=self._on_irc_state,
+            )
             await client.run()
         except asyncio.CancelledError:
             raise
+        except (AuthError, ValueError) as exc:
+            self.log.warning("[irc] %s", exc)
+            self._on_irc_state("unauthorized", f"IRC: {exc}")
         finally:
             self.first_msg_resolver.set_connected(False)
 

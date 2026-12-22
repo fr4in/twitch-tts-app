@@ -85,11 +85,21 @@ def test_body_limit_rejects_content_length_over_limit_and_invalid_header() -> No
     assert called is False
     assert status == 413
 
-    called, _, status, _ = _run_middleware([], headers=[(b"content-length", b"abc")])
-    assert called is False
-    assert status == 400
+    for raw in (b"abc", b"-5", b"+10", b"1_000", b""):
+        called, _, status, _ = _run_middleware([], headers=[(b"content-length", raw)])
+        assert called is False
+        assert status == 400
 
-    called, _, status, _ = _run_middleware([], headers=[(b"content-length", b"-5")])
+    called, _, status, _ = _run_middleware(
+        [{"type": "http.request", "body": b"12345", "more_body": False}],
+        headers=[(b"content-length", b"5"), (b"content-length", b"5")],
+    )
+    assert called is True and status == 200
+
+    called, _, status, _ = _run_middleware(
+        [],
+        headers=[(b"content-length", b"5"), (b"content-length", b"6")],
+    )
     assert called is False
     assert status == 400
 
@@ -137,3 +147,23 @@ def test_api_rejects_oversized_chunked_body(service) -> None:
         )
         assert response.status_code == 413
         assert "Слишком большой" in response.json()["detail"]
+
+
+def test_api_rejects_oversized_content_length(service) -> None:
+    with TestClient(create_app(service), headers={"X-TTS-Token": service.api_token}) as client:
+        response = client.patch(
+            "/api/config",
+            content=b"x" * 1_100_000,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 413
+
+
+def test_api_auth_runs_before_body_limit(service) -> None:
+    with TestClient(create_app(service)) as client:
+        response = client.patch(
+            "/api/config",
+            content=b"x" * 2_000_000,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 401

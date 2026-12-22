@@ -373,8 +373,11 @@ class IrcFirstMsgClient:
         login = str(tokens.get("login") or "").strip().lower()
         if not access_token or not login:
             raise AuthError("IRC: в токене нет access_token или login")
-        access_token = _irc_safe(access_token, "access_token")
-        login = _irc_safe(login, "login")
+        try:
+            access_token = _irc_safe(access_token, "access_token")
+            login = _irc_safe(login, "login")
+        except ValueError as exc:
+            raise AuthError(f"IRC: {exc}") from exc
         channel = _irc_safe(self.channel_login, "channel")
         async with await self._connect_fn(
             self.url,
@@ -407,7 +410,11 @@ class IrcFirstMsgClient:
         trailing = parsed.get("trailing")
         if command == "PING":
             reply_target = trailing if trailing is not None else "tmi.twitch.tv"
-            await ws.send(f"PONG :{_irc_safe(str(reply_target), 'PING')}")
+            try:
+                safe_target = _irc_safe(str(reply_target), "PING")
+            except ValueError as exc:
+                raise ConnectionError(str(exc)) from exc
+            await ws.send(f"PONG :{safe_target}")
             return
         if command == "RECONNECT":
             raise ConnectionError("Twitch попросил переподключиться (RECONNECT)")

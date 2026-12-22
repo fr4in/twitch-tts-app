@@ -24,6 +24,7 @@ from .auth import AuthError, TokenManager
 EVENTSUB_URL = "wss://eventsub.wss.twitch.tv/ws"
 HELIX_BASE = "https://api.twitch.tv/helix"
 MAX_DEDUP = 2000
+MAX_RECONNECTS_WITHOUT_WELCOME = 5
 
 log = logging.getLogger("tts_app")
 
@@ -45,7 +46,7 @@ def _validate_reconnect_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if (
         parsed.scheme != "wss"
-        or not (host == "eventsub.wss.twitch.tv" or host.endswith(".twitch.tv"))
+        or not (host == "eventsub.wss.twitch.tv" or host.endswith(".wss.twitch.tv"))
         or parsed.username
         or parsed.password
         or port not in (None, 443)
@@ -175,10 +176,21 @@ class EventSubClient:
                 tokens = await self.token_manager.ensure_valid()
                 url = EVENTSUB_URL
                 is_reconnect = False
+                reconnects_without_welcome = 0
                 while True:
-                    action, next_url = await self._connect_once(url, tokens, is_reconnect=is_reconnect)
+                    action, next_url, welcomed = await self._connect_once(
+                        url, tokens, is_reconnect=is_reconnect
+                    )
                     if action != "reconnect":
                         raise ConnectionError("соединение EventSub закрыто")
+                    if welcomed:
+                        reconnects_without_welcome = 0
+                    else:
+                        reconnects_without_welcome += 1
+                        if reconnects_without_welcome > MAX_RECONNECTS_WITHOUT_WELCOME:
+                            raise ConnectionError(
+                                "слишком много переподключений EventSub без приветствия"
+                            )
                     # Старый сокет уже закрыт выходом из async with в _connect_once;
                     # следующее подключение идёт итеративно, без вложенной рекурсии.
                     url = _validate_reconnect_url(next_url)
@@ -195,7 +207,7 @@ class EventSubClient:
                 await asyncio.sleep(delay)
                 backoff = min(backoff * 2.0, 30.0)
 
-    async def _connect_once(self, url: str, tokens: dict[str, Any], *, is_reconnect: bool) -> tuple[str, str]:
+    async def _connect_once(self, url: str, tokens: dict[str, Any], *, is_reconnect: bool) -> tuple[str, str, bool]:
         if not is_reconnect and self.state != "reconnecting":
             self._set_state("connecting", f"Подключение к чату #{self.channel_login}…")
         async with await _open_ws(
@@ -256,7 +268,7 @@ class EventSubClient:
                     if not reconnect_url:
                         raise ConnectionError("Twitch не прислал адрес переподключения")
                     self._set_state("reconnecting", "Twitch переподключает сессию…")
-                    return "reconnect", reconnect_url
+                    return "reconnect", reconnect_url, welcomed
                 elif message_type == "revocation":
                     subscription = payload.get("subscription") or {}
                     raise AuthError(

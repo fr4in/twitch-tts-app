@@ -310,16 +310,32 @@ def test_irc_client_rejects_unsafe_channel_and_outgoing_control_chars() -> None:
             raise AssertionError("connect не должен вызываться с CRLF в токене")
 
         client._connect_fn = fake_connect
-        with pytest.raises(ValueError):
+        with pytest.raises(AuthError):
             await client._connect_loop({"access_token": "tok\r\nQUIT", "login": "testbot"})
         assert connect_called is False
 
         ws = _FakeWS()
-        with pytest.raises(ValueError):
+        with pytest.raises(ConnectionError):
             await client._handle_line(ws, "PING :tmi.twitch.tv\rQUIT", "testbot")
         assert ws.sent == []
 
     asyncio.run(scenario())
+
+
+def test_irc_token_with_control_chars_stops_as_unauthorized() -> None:
+    class _BadTokenManager:
+        async def ensure_valid(self) -> dict:
+            return {"access_token": "tok\r\nQUIT", "login": "testbot"}
+
+    states: list[str] = []
+    client = IrcFirstMsgClient(
+        _BadTokenManager(),
+        "testchan",
+        FirstMsgResolver(),
+        on_state=lambda state, _message: states.append(state),
+    )
+    asyncio.run(client.run())
+    assert states == ["connecting", "unauthorized"]
 
 
 def test_irc_client_stops_on_auth_error_without_retry_loop(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,10 +7,13 @@ chunked (или подменённом заголовке) сервер долж
 
 from __future__ import annotations
 
+import re
+
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+_DIGITS_RE = re.compile(r"[0-9]+")
 
 
 class RequestBodyLimitMiddleware:
@@ -32,20 +35,15 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers: dict[str, str] = {}
+        length_values: list[str] = []
         for key, value in scope.get("headers") or []:
-            headers[key.decode("latin-1").lower()] = value.decode("latin-1")
-        raw_length = headers.get("content-length")
-        if raw_length is not None:
-            try:
-                length = int(raw_length.strip())
-            except ValueError:
+            if key.decode("latin-1").lower() == "content-length":
+                length_values.append(value.decode("latin-1").strip())
+        if length_values:
+            if len(set(length_values)) != 1 or not _DIGITS_RE.fullmatch(length_values[0]):
                 await self._reject(scope, receive, send, 400, "Некорректный Content-Length")
                 return
-            if length < 0:
-                await self._reject(scope, receive, send, 400, "Некорректный Content-Length")
-                return
-            if length > self.max_bytes:
+            if int(length_values[0]) > self.max_bytes:
                 await self._reject(scope, receive, send, 413, "Слишком большой запрос")
                 return
 

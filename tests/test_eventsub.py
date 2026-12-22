@@ -69,11 +69,16 @@ def _revocation() -> dict:
 def test_validate_reconnect_url_allows_only_twitch_wss() -> None:
     good = "wss://eventsub.wss.twitch.tv/ws?session=next-1"
     assert _validate_reconnect_url(good) == good
+    assert _validate_reconnect_url("wss://eu.wss.twitch.tv/ws?session=1") == (
+        "wss://eu.wss.twitch.tv/ws?session=1"
+    )
     for bad in (
         "",
         "ws://eventsub.wss.twitch.tv/ws",
         "wss://evil.example/ws",
         "wss://eventsub.wss.twitch.tv.evil.example/ws",
+        "wss://evil.twitch.tv/ws",
+        "wss://eventsub.ws.twitch.tv/ws",
         "https://eventsub.wss.twitch.tv/ws",
         "wss://user:pass@eventsub.wss.twitch.tv/ws",
         "wss://eventsub.wss.twitch.tv:444/ws",
@@ -186,5 +191,37 @@ def test_revocation_stops_client_without_reconnect(monkeypatch: pytest.MonkeyPat
         assert calls == 1
         assert client.state == "unauthorized"
         assert any(evt[0] == "close" for evt in events)
+
+    asyncio.run(scenario())
+
+
+def test_reconnect_loop_without_welcome_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        calls = 0
+        sleeps: list[float] = []
+        redirect = "wss://eventsub.wss.twitch.tv/ws?session=loop"
+
+        async def fake_open(url: str, **kwargs):
+            nonlocal calls
+            calls += 1
+            return _FakeWS([_reconnect(redirect)], [], f"ws{calls}")
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(float(delay))
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(eventsub_module, "_open_ws", fake_open)
+        monkeypatch.setattr(eventsub_module.asyncio, "sleep", fake_sleep)
+        client = EventSubClient(_TokenManager(), "cid", "testchan", lambda _event: None)
+
+        async def fake_subscribe(session_id: str, tokens: dict) -> None:
+            return None
+
+        monkeypatch.setattr(client, "_subscribe", fake_subscribe)
+        with pytest.raises(asyncio.CancelledError):
+            await client.run()
+        assert calls == eventsub_module.MAX_RECONNECTS_WITHOUT_WELCOME + 1
+        assert client.state == "reconnecting"
+        assert sleeps
 
     asyncio.run(scenario())

@@ -154,13 +154,6 @@ def create_app(service: TTSService | None = None) -> FastAPI:
             )
             if not supplied or not hmac.compare_digest(supplied, svc.api_token):
                 return JSONResponse({"detail": "Не авторизовано"}, status_code=401)
-            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-                try:
-                    length = int(request.headers.get("content-length") or 0)
-                except ValueError:
-                    length = 0
-                if length > MAX_REQUEST_BODY:
-                    return JSONResponse({"detail": "Слишком большой запрос"}, status_code=413)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")

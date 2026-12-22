@@ -15,6 +15,7 @@ from . import paths
 from .secrets import decrypt_secret, encrypt_secret, is_encrypted
 from .voice_aliases import normalize_voice_alias
 
+DEFAULT_TWITCH_CLIENT_ID = "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"
 LEVELS = ["all", "subscriber", "vip", "mod", "broadcaster", "whitelist"]
 DEFAULT_COOLDOWN = {"all": 15, "subscriber": 10, "vip": 8, "mod": 0, "broadcaster": 0, "whitelist": 5}
 DEFAULT_MAX_CHARS = {"all": 80, "subscriber": 150, "vip": 150, "mod": 300, "broadcaster": 500, "whitelist": 200}
@@ -81,9 +82,8 @@ class Config(BaseModel):
     default_voice: str = "f1"
 
     server_port: int = 52741
-    oauth_port: int = 3001
 
-    twitch_client_id: str = ""
+    twitch_client_id: str = DEFAULT_TWITCH_CLIENT_ID
     twitch_client_secret: str = ""
     auto_start: bool = True
 
@@ -126,7 +126,17 @@ class Config(BaseModel):
     def _clean_max_chars(cls, value: dict[str, Any]) -> dict[str, int]:
         return _normalize_level_map(value or {}, DEFAULT_MAX_CHARS)
 
-    @field_validator("server_port", "oauth_port")
+    @field_validator("twitch_client_id")
+    @classmethod
+    def _clean_client_id(cls, value: str) -> str:
+        return str(value or "").strip() or DEFAULT_TWITCH_CLIENT_ID
+
+    @field_validator("twitch_client_secret")
+    @classmethod
+    def _clean_client_secret(cls, value: str) -> str:
+        return str(value or "").strip()
+
+    @field_validator("server_port")
     @classmethod
     def _clean_port(cls, value: int) -> int:
         value = int(value)

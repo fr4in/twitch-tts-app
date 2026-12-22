@@ -22,6 +22,7 @@ from .config import public_config_dict
 from .service import TTSService
 from .tts.audio import resolve_output_device
 from .tts.providers.base import ProviderError
+from .twitch.auth import AuthError, NetworkError
 from .users import VALID_LEVELS
 
 log = logging.getLogger("tts_app")
@@ -390,11 +391,19 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     @app.post("/api/auth/start")
     async def api_auth_start() -> dict[str, Any]:
         try:
-            url = await svc.start_auth()
-        except ValueError as exc:
+            flow = await svc.start_auth()
+        except NetworkError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except (ValueError, AuthError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
-        return {"url": url, "status": svc.auth_status()}
+        uri = str(flow.get("verification_uri") or "")
+        if uri:
+            threading.Thread(target=webbrowser.open, args=(uri,), daemon=True).start()
+        return {"flow": flow, "status": svc.auth_status()}
+
+    @app.post("/api/auth/cancel")
+    async def api_auth_cancel() -> dict[str, Any]:
+        return await svc.cancel_auth()
 
     @app.post("/api/auth/logout")
     async def api_auth_logout() -> dict[str, Any]:

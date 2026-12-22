@@ -233,7 +233,13 @@ def test_token_manager_serializes_refresh_and_caches_validation(tmp_path: Path) 
     async def fake_validate(token: str) -> dict:
         calls["validate"] += 1
         await asyncio.sleep(0.02)
-        return {"user_id": "1", "login": "tester", "scopes": list(REQUIRED_SCOPES), "expires_in": 3600}
+        return {
+            "client_id": "cid",
+            "user_id": "1",
+            "login": "tester",
+            "scopes": list(REQUIRED_SCOPES),
+            "expires_in": 3600,
+        }
 
     async def fake_refresh(data: dict) -> dict:
         calls["refresh"] += 1

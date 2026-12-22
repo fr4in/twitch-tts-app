@@ -31,8 +31,7 @@
     command: '!tts',
     default_voice: 'f1',
     server_port: 52741,
-    oauth_port: 3001,
-    twitch_client_id: '',
+    twitch_client_id: 'ygcckbrf7xfdmd12gwh2uxcyrn7r1h',
     twitch_client_secret: '',
     auto_start: true,
     allow_roles: { all: false, subscriber: false, vip: false, mod: false },
@@ -66,13 +65,21 @@
   let saving = $state(false)
   let copied = $state(false)
   let showSecret = $state(false)
+  let advancedOpen = $state(false)
+  let clearClientSecret = $state(false)
 
-  const dirty = $derived(JSON.stringify(draft) !== original)
+  const dirty = $derived(JSON.stringify(draft) !== original || clearClientSecret)
   const availableVoices = $derived(app.voices.filter((voice) => voice.available))
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
+  const flowFailed = $derived(auth?.flow?.state === 'failed')
   const requiredScopes = $derived(auth?.tokens.required_scopes ?? ['user:read:chat'])
   const extraScopes = $derived(auth?.tokens.extra_scopes ?? [])
+  const defaultClientId = $derived(auth?.default_client_id || '')
+  const savedSecretExists = $derived(Boolean(draft.twitch_client_secret_set) && !clearClientSecret)
+  const effectiveMode = $derived(draft.twitch_client_secret || savedSecretExists ? 'confidential' : 'public')
+  const usingCustomApp = $derived(Boolean(defaultClientId && draft.twitch_client_id && draft.twitch_client_id !== defaultClientId))
+  const tokenNeedsRelogin = $derived(Boolean(auth?.tokens.has_tokens && (auth.tokens.client_mismatch || auth.tokens.client_missing)))
 
   onMount(() => {
     void app.refreshDevices()
@@ -90,14 +97,35 @@
 
   function reset(): void {
     draft = JSON.parse(original) as Config
+    clearClientSecret = false
+  }
+
+  function useDefaultApp(): void {
+    if (defaultClientId) draft.twitch_client_id = defaultClientId
+    if (draft.twitch_client_secret_set) clearClientSecret = true
+    draft.twitch_client_secret = ''
+  }
+
+  function removeStoredSecret(): void {
+    if (draft.twitch_client_secret_set) clearClientSecret = true
+    draft.twitch_client_secret = ''
+  }
+
+  function undoRemoveSecret(): void {
+    clearClientSecret = false
   }
 
   async function save(): Promise<void> {
     saving = true
     try {
-      const saved = await app.patchConfig(JSON.parse(JSON.stringify(draft)) as Record<string, unknown>)
+      const payload = JSON.parse(JSON.stringify(draft)) as Record<string, unknown>
+      if (clearClientSecret && !draft.twitch_client_secret) {
+        payload.twitch_client_secret_clear = true
+      }
+      const saved = await app.patchConfig(payload)
       draft = cloneConfig(saved)
       original = JSON.stringify(draft)
+      clearClientSecret = false
       app.toast('Настройки сохранены', 'success')
       await Promise.all([app.refreshDevices(), app.refreshAuth(), app.refreshAutostart(), app.refreshStatus()])
     } catch (error) {
@@ -487,100 +515,200 @@
           <KeyRound size={17} />
         </div>
         <div>
-          <h2 class="text-sm font-semibold text-zinc-100">Приложение Twitch (OAuth)</h2>
-          <p class="text-xs text-zinc-500">Чтение чата через EventSub требует входа и Client ID / Secret</p>
+          <h2 class="text-sm font-semibold text-zinc-100">Вход в Twitch</h2>
+          <p class="text-xs text-zinc-500">
+            Один раз подтвердите вход в браузере — токены обновляются автоматически
+          </p>
         </div>
       </div>
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div>
-          <label class="label mb-1.5 block" for="set-client-id">Client ID</label>
-          <input id="set-client-id" class="input mono" bind:value={draft.twitch_client_id} autocomplete="off" spellcheck="false" />
-        </div>
-        <div>
-          <label class="label mb-1.5 block" for="set-client-secret">Client Secret</label>
-          <div class="flex gap-2">
-            <input
-              id="set-client-secret"
-              class="input mono"
-              type={showSecret ? 'text' : 'password'}
-              bind:value={draft.twitch_client_secret}
-              placeholder={draft.twitch_client_secret_set || app.auth?.client_configured ? 'Секрет сохранён (скрыт) — введите новый, чтобы заменить' : 'Вставьте Client Secret'}
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button type="button" class="btn btn-outline btn-sm" onclick={() => (showSecret = !showSecret)}>
-              {showSecret ? 'Скрыть' : 'Показать'}
-            </button>
-          </div>
-        </div>
-        <div>
-          <label class="label mb-1.5 block" for="set-oauth-port">Порт OAuth-callback</label>
-          <input id="set-oauth-port" type="number" min="1" max="65535" class="input max-w-[160px]" bind:value={draft.oauth_port} />
-        </div>
-        <div>
-          <label class="label mb-1.5 block">Redirect URL для приложения Twitch</label>
-          <div class="flex items-center gap-2">
-            <code class="mono min-w-0 flex-1 truncate rounded-xl border border-white/10 bg-[#0d0d12] px-3 py-2.5 text-[12.5px] text-zinc-300">
-              http://localhost:{draft.oauth_port}/callback
-            </code>
-            <button type="button" class="btn btn-outline btn-icon" title="Скопировать" onclick={() => copyText(`http://localhost:${draft.oauth_port}/callback`)}>
-              <Copy size={15} />
-            </button>
-          </div>
-        </div>
-      </div>
-      <p class="mt-2 text-[11.5px] leading-relaxed text-zinc-500">
-        Добавьте этот Redirect URL в настройках приложения на dev.twitch.tv/console/apps (можно использовать то же
-        приложение, что и для модератора). Сохранение Client ID / Secret перезапускает подключение бота.
-        Client Secret хранится в config.json в зашифрованном виде (Windows DPAPI) и не показывается в панели:
-        оставьте поле пустым, чтобы не менять сохранённый секрет.
-      </p>
 
-      <div class="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+      <div class="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         {#if auth?.tokens.authorized}
-          <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-400/10 text-emerald-300">
-            <Check size={17} />
-          </div>
-          <div class="min-w-0 flex-1">
-            <p class="text-[13px] font-medium text-zinc-100">Авторизован как <span class="text-[#c4a7ff]">{auth.tokens.login || '—'}</span></p>
-            <p class="text-[11.5px] text-zinc-500">
-              Нужные права: <span class="mono">{requiredScopes.join(', ') || '—'}</span>
-            </p>
-            {#if extraScopes.length > 0}
-              <p class="mt-1 text-[11.5px] leading-relaxed text-amber-300/90">
-                В этом токене ещё {extraScopes.length} лишних прав — он скопирован из другого приложения
-                (например, Twitch AI Moderator). Twitch TTS их не запрашивает и не использует:
-                нажмите «Выйти», затем «Авторизоваться» — новый токен получит только
-                <span class="mono">{requiredScopes.join(', ')}</span>.
+          <div class="flex flex-wrap items-center gap-3">
+            <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-400/10 text-emerald-300">
+              <Check size={17} />
+            </div>
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] font-medium text-zinc-100">
+                Авторизован как <span class="text-[#c4a7ff]">{auth.tokens.login || '—'}</span>
               </p>
-            {/if}
+              <p class="text-[11.5px] text-zinc-500">
+                Нужные права: <span class="mono">{requiredScopes.join(', ') || '—'}</span>
+                · {auth.client_mode === 'confidential' ? 'своё приложение (конфиденциальный клиент)' : 'публичное приложение'}
+              </p>
+              {#if extraScopes.length > 0}
+                <p class="mt-1 text-[11.5px] leading-relaxed text-amber-300/90">
+                  В этом токене ещё {extraScopes.length} лишних прав — он скопирован из другого приложения
+                  (например, Twitch AI Moderator). Twitch TTS их не запрашивает и не использует:
+                  нажмите «Выйти», затем «Войти с Twitch» — новый токен получит только
+                  <span class="mono">{requiredScopes.join(', ')}</span>.
+                </p>
+              {/if}
+              <p class="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
+                {#if auth.client_mode === 'confidential'}
+                  Вход продлевается автоматически в фоне, пока TTS запущен (в том числе в трее).
+                {:else}
+                  Вход продлевается автоматически в фоне, пока TTS запущен (в том числе в трее).
+                  Если не запускать приложение дольше 30 дней, для публичного приложения понадобится войти снова.
+                {/if}
+              </p>
+            </div>
+            <button type="button" class="btn btn-danger btn-sm" onclick={() => app.logout()}>
+              <LogOut size={14} /> Выйти
+            </button>
           </div>
-          <button type="button" class="btn btn-danger btn-sm" onclick={() => app.logout()}>
-            <LogOut size={14} /> Выйти
-          </button>
         {:else if flowWaiting}
-          <LoaderCircle size={18} class="animate-spin text-[#b48cff]" />
-          <div class="min-w-0 flex-1">
-            <p class="text-[13px] font-medium text-zinc-100">Ожидаем подтверждение в браузере</p>
-            <p class="text-[11.5px] text-zinc-500">{auth?.flow?.message || 'Подтвердите доступ на странице Twitch.'}</p>
+          <div class="flex flex-wrap items-center gap-3">
+            <LoaderCircle size={18} class="animate-spin text-[#b48cff]" />
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] font-medium text-zinc-100">Подтвердите вход на Twitch</p>
+              <p class="text-[11.5px] text-zinc-500">
+                {auth?.flow?.message || 'Откройте Twitch, подтвердите код и вернитесь в панель.'}
+              </p>
+              <div class="mt-2.5 flex flex-wrap items-center gap-2">
+                <code class="mono rounded-lg border border-white/10 bg-[#0d0d12] px-3 py-1.5 text-[17px] font-semibold tracking-[0.18em] text-zinc-100">
+                  {auth?.flow?.user_code || '—'}
+                </code>
+                {#if auth?.flow?.user_code}
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-sm"
+                    title="Скопировать код"
+                    onclick={() => copyText(auth?.flow?.user_code || '')}
+                  >
+                    <Copy size={13} /> Код
+                  </button>
+                {/if}
+                {#if auth?.flow?.verification_uri}
+                  <a
+                    class="btn btn-primary btn-sm"
+                    href={auth.flow.verification_uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <ExternalLink size={14} /> Открыть Twitch
+                  </a>
+                {/if}
+                <button type="button" class="btn btn-ghost btn-sm" onclick={() => app.cancelAuth()}>
+                  Отмена
+                </button>
+              </div>
+            </div>
           </div>
-          {#if auth?.flow?.url}
-            <a class="btn btn-outline btn-sm" href={auth.flow.url} target="_blank" rel="noopener noreferrer">
-              <ExternalLink size={14} /> Открыть Twitch
-            </a>
+          <p class="mt-3 text-[11.5px] leading-relaxed text-zinc-400">
+            Подтверждайте только код, который показан в этой панели. Никому не сообщайте его и не вводите коды
+            из чата или личных сообщений.
+          </p>
+          {#if auth?.flow?.mode === 'public'}
+            <p class="mt-1.5 text-[11.5px] leading-relaxed text-amber-300/80">
+              Сейчас используется публичный Client ID: он не является секретом и не защищает от подмены кода.
+              Для максимальной защиты подключите своё конфиденциальное приложение в блоке ниже.
+            </p>
           {/if}
         {:else}
-          <div class="min-w-0 flex-1">
-            <p class="text-[13px] font-medium text-zinc-100">Вход в Twitch не выполнен</p>
-            <p class="text-[11.5px] text-zinc-500">
-              Нужны права <span class="mono">{requiredScopes.join(', ')}</span>
-            </p>
+          <div class="flex flex-wrap items-center gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] font-medium text-zinc-100">Вход в Twitch не выполнен</p>
+              <p class="text-[11.5px] text-zinc-500">
+                Нужны права <span class="mono">{requiredScopes.join(', ')}</span>
+                · {auth?.client_mode === 'confidential' ? 'конфиденциальный клиент' : 'публичное приложение'}
+              </p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" onclick={() => app.startAuth()}>
+              <ExternalLink size={14} /> Войти с Twitch
+            </button>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" onclick={() => app.startAuth()}>
-            <ExternalLink size={14} /> Авторизоваться
-          </button>
+          {#if flowFailed && auth?.flow?.message}
+            <p class="mt-2.5 text-[11.5px] leading-relaxed text-rose-300/90">{auth.flow.message}</p>
+          {/if}
+          {#if tokenNeedsRelogin}
+            <p class="mt-2 text-[11.5px] leading-relaxed text-amber-300/90">
+              {auth?.tokens.client_mismatch
+                ? 'Сохранённый токен выдан для другого приложения Twitch и больше не используется — войдите заново.'
+                : 'Сохранённый токен от старой версии не привязан к приложению — войдите заново, чтобы получить только нужные права.'}
+            </p>
+          {/if}
         {/if}
       </div>
+
+      <button
+        type="button"
+        class="mt-4 flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.04]"
+        onclick={() => (advancedOpen = !advancedOpen)}
+      >
+        <span class="text-[12.5px] font-medium text-zinc-300">Своё приложение (для разработчиков)</span>
+        <span class="text-[11px] text-zinc-500">
+          {effectiveMode === 'confidential' ? 'Конфиденциальный клиент' : usingCustomApp ? 'Свой публичный Client ID' : 'Приложение проекта'}
+          · {advancedOpen ? 'Скрыть' : 'Показать'}
+        </span>
+      </button>
+
+      {#if advancedOpen}
+        <div class="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="label mb-1.5 block" for="set-client-id">Client ID</label>
+              <input
+                id="set-client-id"
+                class="input mono"
+                bind:value={draft.twitch_client_id}
+                placeholder={defaultClientId || 'Client ID приложения Twitch'}
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div>
+              <label class="label mb-1.5 block" for="set-client-secret">Client Secret (необязательно)</label>
+              <div class="flex gap-2">
+                <input
+                  id="set-client-secret"
+                  class="input mono"
+                  type={showSecret ? 'text' : 'password'}
+                  bind:value={draft.twitch_client_secret}
+                  placeholder={savedSecretExists ? 'Секрет сохранён (скрыт) — введите новый, чтобы заменить' : 'Оставьте пустым для публичного клиента'}
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" class="btn btn-outline btn-sm" onclick={() => (showSecret = !showSecret)}>
+                  {showSecret ? 'Скрыть' : 'Показать'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <button type="button" class="btn btn-outline btn-sm" onclick={useDefaultApp}>
+              Использовать приложение проекта
+            </button>
+            {#if savedSecretExists}
+              <button type="button" class="btn btn-ghost btn-sm text-rose-300" onclick={removeStoredSecret}>
+                Удалить сохранённый секрет
+              </button>
+            {:else if clearClientSecret && draft.twitch_client_secret_set}
+              <button type="button" class="btn btn-ghost btn-sm" onclick={undoRemoveSecret}>
+                Вернуть сохранённый секрет
+              </button>
+            {/if}
+          </div>
+
+          <p class="mt-3 text-[11.5px] leading-relaxed text-zinc-500">
+            Режим входа: <span class="text-zinc-300">{effectiveMode === 'confidential' ? 'конфиденциальный клиент (с Client Secret)' : 'публичный клиент (без Client Secret)'}</span>.
+            {#if clearClientSecret && draft.twitch_client_secret_set}
+              Сохранённый секрет будет удалён после нажатия «Сохранить».
+            {/if}
+          </p>
+          <p class="mt-1.5 text-[11.5px] leading-relaxed text-zinc-500">
+            По умолчанию используется публичное приложение проекта
+            {#if defaultClientId}<span class="mono text-zinc-400">{defaultClientId}</span>{/if}.
+            Device Code Flow не использует Redirect URL. Для конфиденциального режима создайте своё приложение
+            на dev.twitch.tv/console/apps с типом «Конфиденциально» и укажите здесь его Client ID и Client Secret:
+            тогда обмен кода и обновление токена идут с секретом, и подтверждённый чужой код не сработает.
+            Секрет хранится в config.json в зашифрованном виде (Windows DPAPI), не возвращается в API и логи.
+            Оставьте поле пустым, чтобы не менять сохранённый секрет. Сохранение Client ID / Secret сбрасывает
+            текущее ожидание входа и перезапускает подключение бота.
+          </p>
+        </div>
+      {/if}
     </section>
 
     <!-- Хоткеи -->

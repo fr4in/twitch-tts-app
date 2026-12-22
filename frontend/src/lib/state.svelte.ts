@@ -340,9 +340,18 @@ class AppState {
 
   async startAuth(): Promise<void> {
     try {
-      await api<{ url: string }>('/api/auth/start', { method: 'POST' })
+      await api<{ flow: AuthStatus['flow'] }>('/api/auth/start', { method: 'POST' })
       await this.refreshAuth()
-      this.toast('Открыл страницу авторизации Twitch в браузере — подтвердите доступ', 'info')
+      this.toast('Открыл Twitch — подтвердите код, показанный в панели', 'info')
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async cancelAuth(): Promise<void> {
+    try {
+      this.auth = await api<AuthStatus>('/api/auth/cancel', { method: 'POST' })
+      this.toast('Вход отменён', 'info')
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
     }

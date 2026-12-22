@@ -54,21 +54,34 @@
         </p>
       </div>
       <button type="button" class="btn btn-primary btn-sm" onclick={() => app.startAuth()}>
-        Авторизоваться
+        Войти с Twitch
       </button>
     </div>
   {:else if flowWaiting}
     <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-[#9146ff]/30 bg-[#9146ff]/[0.08] px-4 py-3">
       <LoaderCircle size={18} class="animate-spin text-[#b48cff]" />
       <div class="min-w-0 flex-1">
-        <p class="text-sm font-medium text-zinc-100">Ожидаем подтверждение в браузере</p>
-        <p class="text-xs text-zinc-400">{auth?.flow?.message || 'Подтвердите доступ на странице Twitch.'}</p>
+        <p class="text-sm font-medium text-zinc-100">Подтвердите вход на Twitch</p>
+        <p class="text-xs text-zinc-400">
+          {auth?.flow?.message || 'Откройте Twitch, подтвердите код и вернитесь в панель.'}
+        </p>
+        {#if auth?.flow?.user_code}
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <code class="mono rounded-lg border border-white/10 bg-[#0d0d12] px-2.5 py-1 text-[15px] font-semibold tracking-[0.18em] text-zinc-100">
+              {auth.flow.user_code}
+            </code>
+            <span class="text-[11px] text-zinc-500">Код также показан в «Настройках»</span>
+          </div>
+        {/if}
       </div>
-      {#if auth?.flow?.url}
-        <a class="btn btn-outline btn-sm" href={auth.flow.url} target="_blank" rel="noopener noreferrer">
-          Открыть страницу Twitch
+      {#if auth?.flow?.verification_uri}
+        <a class="btn btn-outline btn-sm" href={auth.flow.verification_uri} target="_blank" rel="noopener noreferrer">
+          Открыть Twitch
         </a>
       {/if}
+      <button type="button" class="btn btn-ghost btn-sm" onclick={() => app.cancelAuth()}>
+        Отмена
+      </button>
     </div>
   {/if}
 

@@ -13,7 +13,6 @@ export interface Config {
   command: string
   default_voice: string
   server_port: number
-  oauth_port: number
   twitch_client_id: string
   twitch_client_secret: string
   twitch_client_secret_set?: boolean
@@ -196,6 +195,15 @@ export interface Device {
   default: boolean
 }
 
+export interface AuthFlow {
+  state: string
+  message: string
+  user_code: string
+  verification_uri: string
+  login: string
+  mode: 'public' | 'confidential' | string
+}
+
 export interface AuthStatus {
   tokens: {
     authorized: boolean
@@ -205,14 +213,16 @@ export interface AuthStatus {
     required_scopes: string[]
     extra_scopes: string[]
     expires_at: number | null
+    refresh_issued_at?: number | null
+    has_tokens?: boolean
+    client_bound?: boolean
+    client_mismatch?: boolean
+    client_missing?: boolean
   }
-  flow: {
-    state: string
-    message: string
-    url: string
-    login: string
-  }
-  redirect_uri: string
+  flow: AuthFlow
+  client_id: string
+  default_client_id: string
+  client_mode: 'public' | 'confidential' | string
   client_configured: boolean
 }
 

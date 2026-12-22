@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, paths
-from .config import Config, ConfigStore, public_config_dict
+from .config import Config, ConfigStore, DEFAULT_TWITCH_CLIENT_ID, public_config_dict
 from .secrets import load_or_create_api_token
 from .events import EventBus
 from .logging_utils import RingLogHandler, make_logger
@@ -25,7 +25,14 @@ from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
 from .tts.providers import CloudTtsStore
 from .tts.registry import VoiceRegistry
-from .twitch.auth import AuthError, OAuthFlow, TokenManager, TokenStore
+from .twitch.auth import (
+    DEVICE_IDLE_STATUS,
+    AuthError,
+    DeviceCodeFlow,
+    NetworkError,
+    TokenManager,
+    TokenStore,
+)
 from .twitch.chat import parse_chat_event
 from .twitch.eventsub import EventSubClient
 from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
@@ -38,6 +45,11 @@ MAX_HISTORY_JOBS = 120
 MAX_OVERLAY_AUDIO = 40
 OVERLAY_AUDIO_TTL = 900.0
 MAX_CHAT_QUEUE = 1000
+# Публичный refresh-токен Twitch живёт 30 дней, но каждый refresh выдаёт новый
+# токен с новым сроком. Фоновое продление раз в 6 часов не даёт сессии истечь,
+# пока приложение запущено (в том числе в трее).
+REFRESH_KEEPALIVE_INTERVAL = 6 * 3600.0
+REFRESH_KEEPALIVE_AGE = 12 * 3600.0
 
 
 class TTSService:
@@ -53,6 +65,7 @@ class TTSService:
         bus: EventBus | None = None,
         data_dir: Path | None = None,
         http_transport: Any = None,
+        auth_transport: Any = None,
         cloud_store: CloudTtsStore | None = None,
     ) -> None:
         self.bus = bus or EventBus()
@@ -77,11 +90,15 @@ class TTSService:
             provider_settings=self.cloud_store.get(),
         )
         self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
+        self._auth_transport = auth_transport
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._twitch_task: asyncio.Task | None = None
         self._twitch_client: EventSubClient | None = None
-        self._oauth_flow: OAuthFlow | None = None
+        self._oauth_flow: DeviceCodeFlow | None = None
+        self._token_keepalive_task: asyncio.Task | None = None
+        self._auth_lock: asyncio.Lock | None = None
+        self._auth_lock_loop: asyncio.AbstractEventLoop | None = None
         self.first_msg_resolver = FirstMsgResolver()
         self._chat_queue: asyncio.Queue | None = None
         self._chat_consumer_task: asyncio.Task | None = None
@@ -144,13 +161,26 @@ class TTSService:
 
     # ------------------------------------------------------------------ lifecycle
 
+    def _auth_serial_lock(self) -> asyncio.Lock:
+        """Общий lock токенов для бота, фонового продления и logout в текущем loop."""
+        loop = asyncio.get_running_loop()
+        if self._auth_lock is None or self._auth_lock_loop is not loop:
+            self._auth_lock = asyncio.Lock()
+            self._auth_lock_loop = loop
+        return self._auth_lock
+
     async def startup(self) -> None:
         self._loop = asyncio.get_running_loop()
         self.bus.bind_loop(self._loop)
         self._start_workers()
+        if self._token_keepalive_task is None or self._token_keepalive_task.done():
+            self._token_keepalive_task = asyncio.create_task(
+                self._token_keepalive_loop(), name="token-keepalive"
+            )
         await self._auto_start()
 
     async def shutdown(self) -> None:
+        await self._stop_token_keepalive()
         await self._cancel_oauth()
         await self._stop_twitch_task()
         self._stop_workers()
@@ -158,6 +188,27 @@ class TTSService:
             self.users.close()
         except Exception:
             pass
+
+    async def _stop_token_keepalive(self) -> None:
+        task, self._token_keepalive_task = self._token_keepalive_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _token_keepalive_loop(self) -> None:
+        while True:
+            try:
+                await self.refresh_token_if_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    "[oauth] ошибка фонового продления входа: %s", exc.__class__.__name__
+                )
+            await asyncio.sleep(REFRESH_KEEPALIVE_INTERVAL)
 
     def _start_workers(self) -> None:
         with self._workers_lock:
@@ -195,11 +246,11 @@ class TTSService:
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
             return
-        if not self.token_store.info()["authorized"]:
-            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+        if not cfg.twitch_client_id:
+            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
             return
-        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
-            self._set_bot_state("unauthorized", "Не заданы Client ID и Client Secret приложения Twitch")
+        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
+            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
             return
         try:
             await self.start_bot()
@@ -223,11 +274,14 @@ class TTSService:
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
             raise ValueError("Не указан канал Twitch")
-        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
-            self._set_bot_state("unauthorized", "Не заданы Client ID и Client Secret приложения Twitch")
-            raise ValueError("Не заданы Client ID и Client Secret приложения Twitch")
-        if not self.token_store.info()["authorized"]:
-            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+        if not cfg.twitch_client_id:
+            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
+            raise ValueError("Не задан Client ID приложения Twitch")
+        tokens_info = self.token_store.info(cfg.twitch_client_id)
+        if not tokens_info["authorized"]:
+            self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
+            if tokens_info["client_mismatch"] or tokens_info["client_missing"]:
+                raise ValueError("Сохранённый токен Twitch относится к другому приложению — войдите с Twitch заново")
             raise ValueError("Нет авторизации Twitch")
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
@@ -243,7 +297,11 @@ class TTSService:
 
     async def _run_twitch(self, cfg: Config) -> None:
         token_manager = TokenManager(
-            self.token_store, cfg.twitch_client_id, cfg.twitch_client_secret
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
+            transport=self._auth_transport,
+            lock=self._auth_serial_lock(),
         )
         client = EventSubClient(
             token_manager,
@@ -360,40 +418,103 @@ class TTSService:
 
     def auth_status(self) -> dict[str, Any]:
         cfg = self.store.get()
-        tokens = self.token_store.info()
+        tokens = self.token_store.info(cfg.twitch_client_id)
+        mode = "confidential" if cfg.twitch_client_secret else "public"
         flow = (
             self._oauth_flow.status_dict()
             if self._oauth_flow is not None
-            else {"state": "idle", "message": "", "url": "", "login": ""}
+            else dict(DEVICE_IDLE_STATUS, mode=mode)
         )
         return {
             "tokens": tokens,
             "flow": flow,
-            "redirect_uri": f"http://localhost:{cfg.oauth_port}/callback",
-            "client_configured": bool(cfg.twitch_client_id and cfg.twitch_client_secret),
+            "client_id": cfg.twitch_client_id,
+            "default_client_id": DEFAULT_TWITCH_CLIENT_ID,
+            "client_mode": mode,
+            "client_configured": bool(cfg.twitch_client_id),
         }
 
-    async def start_auth(self) -> str:
+    async def refresh_token_if_due(self) -> bool:
+        """Фоново продлить вход, если refresh-токен давно не обновлялся.
+
+        Работает и при выключенном боте: приложение в трее остаётся запущенным
+        и раз в несколько часов обновляет refresh-токен публичного клиента,
+        сбрасывая его 30-дневный срок.
+        """
         cfg = self.store.get()
-        if not cfg.twitch_client_id or not cfg.twitch_client_secret:
-            raise ValueError("Заполните Client ID и Client Secret приложения Twitch в настройках.")
-        if self._oauth_flow is not None and self._oauth_flow.status.get("state") == "waiting":
-            url = self._oauth_flow.status.get("url")
-            if url:
-                return str(url)
-        await self._cancel_oauth()
-        flow = OAuthFlow(
+        if not cfg.twitch_client_id:
+            return False
+        flow = self._oauth_flow
+        if flow is not None and flow.status.get("state") == "waiting":
+            return False
+        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
+            return False
+        # lock передаётся в TokenManager: он же сериализует refresh бота,
+        # фоновое продление и logout/смену приложения.
+        manager = TokenManager(
             self.token_store,
             cfg.twitch_client_id,
             cfg.twitch_client_secret,
-            port=cfg.oauth_port,
+            transport=self._auth_transport,
+            lock=self._auth_serial_lock(),
+        )
+        try:
+            updated = await manager.keepalive_if_due(REFRESH_KEEPALIVE_AGE)
+        except AuthError as exc:
+            self.log.warning("[oauth] не удалось продлить вход: %s", exc)
+            self.publish_auth()
+            return False
+        except NetworkError as exc:
+            self.log.warning("[oauth] не удалось продлить вход (сеть): %s", exc)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[oauth] ошибка продления входа: %s", exc.__class__.__name__)
+            return False
+        if updated is None:
+            return False
+        self.log.info("[oauth] сессия Twitch продлена в фоне")
+        self.publish_auth()
+        return True
+
+    async def start_auth(self) -> dict[str, Any]:
+        cfg = self.store.get()
+        if not cfg.twitch_client_id:
+            raise ValueError("Не задан Client ID приложения Twitch в настройках.")
+        current = self._oauth_flow
+        if (
+            current is not None
+            and current.status.get("state") == "waiting"
+            and current.client_id == cfg.twitch_client_id
+            and current.client_secret == cfg.twitch_client_secret
+        ):
+            return current.status_dict()
+        await self._cancel_oauth()
+        flow = DeviceCodeFlow(
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
             on_finished=self._on_oauth_finished,
+            transport=self._auth_transport,
         )
         self._oauth_flow = flow
-        url = await flow.start()
-        self.log.info("[oauth] ожидаем подтверждение в браузере (redirect %s)", flow.redirect_uri)
+        try:
+            status = await flow.start()
+        except Exception:
+            if self._oauth_flow is flow:
+                self._oauth_flow = None
+            raise
+        self.log.info(
+            "[oauth] запрошен код устройства (%s)",
+            "конфиденциальный клиент" if cfg.twitch_client_secret else "публичный клиент",
+        )
         self.publish_auth()
-        return url
+        return status
+
+    async def cancel_auth(self) -> dict[str, Any]:
+        await self._cancel_oauth()
+        self.log.info("[oauth] ожидание входа отменено")
+        self.publish_auth()
+        return self.auth_status()
 
     async def _cancel_oauth(self) -> None:
         flow, self._oauth_flow = self._oauth_flow, None
@@ -427,19 +548,27 @@ class TTSService:
     async def logout(self) -> None:
         await self._cancel_oauth()
         await self._stop_twitch_task()
-        self.token_store.clear()
+        async with self._auth_serial_lock():
+            # Ждём возможный фоновый refresh, чтобы он не вернул токены после очистки.
+            self.token_store.clear()
         self.log.info("[oauth] авторизация сброшена")
-        self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Авторизоваться»")
+        self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
         self.publish_auth()
 
     # ------------------------------------------------------------------ config
 
     async def apply_config(self, patch: dict[str, Any]) -> Config:
         patch = dict(patch or {})
-        if "twitch_client_secret" in patch and not patch.get("twitch_client_secret"):
+        clear_secret = bool(patch.pop("twitch_client_secret_clear", False))
+        patch.pop("twitch_client_secret_set", None)
+        if "twitch_client_secret" in patch:
+            patch["twitch_client_secret"] = str(patch.get("twitch_client_secret") or "").strip()
+        if clear_secret and not patch.get("twitch_client_secret"):
+            # Явное удаление сохранённого секрета (возврат к публичному клиенту).
+            patch["twitch_client_secret"] = ""
+        elif "twitch_client_secret" in patch and not patch.get("twitch_client_secret"):
             # Пустое поле из панели означает «не менять сохранённый секрет».
             patch.pop("twitch_client_secret", None)
-        patch.pop("twitch_client_secret_set", None)
         old = self.store.get()
         new = self.store.update(patch)
         self._publish("config", public_config_dict(new))
@@ -449,12 +578,16 @@ class TTSService:
                 listener(old, new)
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("[настройки] обработчик не сработал: %s", exc)
-        connection_changed = (
-            old.channel != new.channel
-            or old.twitch_client_id != new.twitch_client_id
+        auth_changed = (
+            old.twitch_client_id != new.twitch_client_id
             or old.twitch_client_secret != new.twitch_client_secret
-            or old.oauth_port != new.oauth_port
         )
+        if auth_changed:
+            # Активный вход был привязан к старому Client ID/Secret — сбрасываем.
+            await self._cancel_oauth()
+            async with self._auth_serial_lock():
+                self.publish_auth()
+        connection_changed = old.channel != new.channel or auth_changed
         if connection_changed and self._bot_running():
             await self.stop_bot()
             if new.channel:

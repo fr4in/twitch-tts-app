@@ -4,8 +4,7 @@
   "command": "!tts",
   "default_voice": "f1",
   "server_port": 52741,
-  "oauth_port": 3001,
-  "twitch_client_id": "",
+  "twitch_client_id": "ygcckbrf7xfdmd12gwh2uxcyrn7r1h",
   "twitch_client_secret": "",
   "auto_start": true,
   "allow_roles": {

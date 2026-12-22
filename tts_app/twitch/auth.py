@@ -1,8 +1,13 @@
-"""OAuth Twitch: хранение/обновление токенов и вход через локальный callback.
+"""OAuth Twitch: Device Code Flow, хранение/обновление токенов.
 
-Повторяет проверенный ход из Twitch AI Moderator: Authorization Code Flow,
-временный HTTP-сервер на 127.0.0.1, state-защита, обязательный refresh_token,
-автообновление access-токена.
+Вход устроен без Redirect URL и локального callback-сервера: приложение
+запрашивает код устройства, показывает пользователю код и ссылку
+``twitch.tv/activate`` и опрашивает токен-эндпоинт до подтверждения.
+
+Поддерживаются оба типа приложений Twitch:
+- публичный клиент (Client ID без Client Secret) — режим по умолчанию;
+- конфиденциальный клиент (Client ID + Client Secret) — если секрет задан,
+  он передаётся при обмене device_code и обновлении refresh-токена.
 """
 
 from __future__ import annotations
@@ -12,25 +17,35 @@ import inspect
 import json
 import logging
 import os
-import secrets
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from ..secrets import decrypt_secret, encrypt_secret, is_encrypted
+from ..secrets import decrypt_secret, encrypt_secret, is_encrypted, mask_secrets
 
-AUTHORIZE_URL = "https://id.twitch.tv/oauth2/authorize"
+DEVICE_URL = "https://id.twitch.tv/oauth2/device"
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
+DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
 # user:read:chat — EventSub channel.chat.message, chat:read — IRC-канал для
 # настоящего тега first-msg.
 REQUIRED_SCOPES = ["user:read:chat", "chat:read"]
+SCOPES_VALUE = " ".join(REQUIRED_SCOPES)
 REFRESH_MARGIN_SECONDS = 300
-OAUTH_WAIT_SECONDS = 300
+DEVICE_DEFAULT_INTERVAL = 5.0
+DEVICE_DEFAULT_EXPIRES = 1800.0
+SLOW_DOWN_STEP = 5.0
+DEVICE_IDLE_STATUS: dict[str, Any] = {
+    "state": "idle",
+    "message": "",
+    "user_code": "",
+    "verification_uri": "",
+    "login": "",
+    "mode": "public",
+}
 
 log = logging.getLogger("tts_app")
 
@@ -44,11 +59,32 @@ class NetworkError(RuntimeError):
     pass
 
 
+def _oauth_error_text(response: httpx.Response) -> str:
+    """Достать код/сообщение ошибки Twitch, не логируя тело целиком."""
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("message", "error", "error_description"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    text = (response.text or "").strip()
+    return text[:160]
+
+
+def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
+    raw = _oauth_error_text(response)
+    code = raw.lower()
+    return code, mask_secrets(raw)[:200]
+
+
 class TokenStore:
+    SECRET_FIELDS = ("access_token", "refresh_token")
+
     def __init__(self, path: Path):
         self.path = Path(path)
-
-    SECRET_FIELDS = ("access_token", "refresh_token")
 
     def load(self) -> dict[str, Any]:
         try:
@@ -92,14 +128,19 @@ class TokenStore:
         except FileNotFoundError:
             pass
 
-    def info(self) -> dict[str, Any]:
+    def info(self, expected_client_id: str | None = None) -> dict[str, Any]:
         data = self.load()
         scopes = list(data.get("scopes") or [])
         has_refresh = bool(data.get("refresh_token"))
         has_access = bool(data.get("access_token"))
+        stored_client_id = str(data.get("client_id") or "").strip()
+        expected = str(expected_client_id or "").strip()
+        client_ok = not expected or stored_client_id == expected
+        client_mismatch = bool(expected and stored_client_id and stored_client_id != expected)
+        client_missing = bool(expected and not stored_client_id)
         scopes_ok = all(scope in scopes for scope in REQUIRED_SCOPES)
         return {
-            "authorized": bool(has_access and has_refresh and scopes_ok),
+            "authorized": bool(has_access and has_refresh and scopes_ok and client_ok),
             "login": data.get("login") or "",
             "user_id": data.get("user_id") or "",
             "scopes": scopes,
@@ -109,6 +150,11 @@ class TokenStore:
             # исключительно REQUIRED_SCOPES.
             "extra_scopes": [scope for scope in scopes if scope not in REQUIRED_SCOPES],
             "expires_at": data.get("expires_at"),
+            "refresh_issued_at": data.get("refresh_issued_at"),
+            "has_tokens": bool(has_access or has_refresh),
+            "client_bound": bool(stored_client_id),
+            "client_mismatch": client_mismatch,
+            "client_missing": client_missing,
         }
 
 
@@ -117,85 +163,142 @@ class TokenManager:
         self,
         store: TokenStore,
         client_id: str,
-        client_secret: str,
+        client_secret: str = "",
         timeout: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        lock: asyncio.Lock | None = None,
     ):
         self.store = store
-        self.client_id = client_id or ""
-        self.client_secret = client_secret or ""
+        self.client_id = (client_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
         self.timeout = timeout
-        self._lock = asyncio.Lock()
+        self.transport = transport
+        # Общий lock для всех TokenManager одного сервиса (бот + фоновое продление):
+        # refresh-токен публичного клиента одноразовый, два параллельных refresh недопустимы.
+        self._lock = lock or asyncio.Lock()
         self._validated_token = ""
         self._validated_at = 0.0
         self._validation_ttl = 60.0
 
+    def _make_client(self) -> httpx.AsyncClient:
+        if self.transport is not None:
+            return httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport, trust_env=False
+            )
+        return httpx.AsyncClient(timeout=self.timeout)
+
     def _require_app(self) -> None:
-        if not self.client_id or not self.client_secret:
-            raise AuthError("Не заданы Client ID и Client Secret приложения Twitch в настройках.")
+        if not self.client_id:
+            raise AuthError("Не задан Client ID приложения Twitch в настройках.")
+
+    def _token_form(self) -> dict[str, str]:
+        form = {"client_id": self.client_id}
+        if self.client_secret:
+            form["client_secret"] = self.client_secret
+        return form
 
     async def _validate(self, access_token: str) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._make_client() as client:
                 response = await client.get(
                     VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
                 )
         except httpx.HTTPError as exc:
-            raise NetworkError(f"Twitch недоступен: {exc}") from exc
+            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
         if response.status_code == 401:
             raise AuthError("токен Twitch недействителен")
         if response.status_code >= 400:
-            raise AuthError(f"Twitch validate {response.status_code}: {response.text[:200]}")
-        return response.json()
+            raise AuthError(f"Twitch validate {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise AuthError("Twitch validate вернул некорректный ответ") from exc
+        if not isinstance(payload, dict):
+            raise AuthError("Twitch validate вернул некорректный ответ")
+        return payload
 
-    @staticmethod
-    def _check_scopes(validation: dict[str, Any]) -> None:
+    def _check_validation(self, validation: dict[str, Any]) -> None:
+        token_client_id = str(validation.get("client_id") or "")
+        if self.client_id and token_client_id != self.client_id:
+            raise AuthError(
+                "Токен Twitch выдан для другого приложения — войдите с Twitch заново."
+            )
         scopes = validation.get("scopes") or []
         missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
         if missing:
             raise AuthError(
-                "Токену Twitch не хватает прав: " + ", ".join(missing) + ". Пройдите авторизацию заново."
+                "Токену Twitch не хватает прав: " + ", ".join(missing) + ". Войдите с Twitch заново."
             )
 
     async def _refresh(self, data: dict[str, Any]) -> dict[str, Any]:
         self._require_app()
         refresh_token = data.get("refresh_token")
         if not refresh_token:
-            raise AuthError("Нет refresh_token — пройдите авторизацию Twitch заново.")
+            raise AuthError("Нет refresh_token — войдите с Twitch заново.")
+        form = self._token_form()
+        form.update({"grant_type": "refresh_token", "refresh_token": str(refresh_token)})
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    TOKEN_URL,
-                    data={
-                        "client_id": self.client_id,
-                        "client_secret": self.client_secret,
-                        "grant_type": "refresh_token",
-                        "refresh_token": refresh_token,
-                    },
-                )
+            async with self._make_client() as client:
+                response = await client.post(TOKEN_URL, data=form)
         except httpx.HTTPError as exc:
-            raise NetworkError(f"Twitch недоступен: {exc}") from exc
+            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
+        if response.status_code == 429 or response.status_code >= 500:
+            raise NetworkError(f"Twitch временно недоступен ({response.status_code})")
         if response.status_code >= 400:
-            raise AuthError(
-                f"Не удалось обновить токен Twitch ({response.status_code}). Пройдите авторизацию заново."
-            )
-        token = response.json()
+            # Refresh-токен истёк (у публичного клиента — 30 дней без
+            # использования), отозван или не подходит к приложению. Старые
+            # токены больше не помогут — очищаем, чтобы панель сразу
+            # предложила войти заново.
+            self.store.clear()
+            raise AuthError("Сессия Twitch истекла или отозвана — войдите с Twitch заново.")
+        try:
+            token = response.json()
+        except ValueError as exc:
+            raise AuthError("Twitch вернул некорректный ответ при обновлении токена.") from exc
+        if not isinstance(token, dict):
+            raise AuthError("Twitch вернул некорректный ответ при обновлении токена.")
         access_token = token.get("access_token")
         if not access_token:
             raise AuthError("Twitch не вернул access_token при обновлении.")
-        validation = await self._validate(access_token)
-        self._check_scopes(validation)
-        expires_in = token.get("expires_in") or validation.get("expires_in") or 3600
+        new_refresh = token.get("refresh_token") or refresh_token
+        expires_in = token.get("expires_in") or data.get("expires_in") or 3600
+        issued_at = time.time()
+        # У публичных клиентов refresh-токен одноразовый: сохраняем новый сразу,
+        # чтобы сбой /validate или сети не потерял ротацию.
+        pending = {
+            "access_token": str(access_token),
+            "refresh_token": str(new_refresh),
+            "expires_at": issued_at + float(expires_in),
+            "user_id": data.get("user_id") or "",
+            "login": data.get("login") or "",
+            "scopes": list(data.get("scopes") or []),
+            "client_id": self.client_id,
+            "refresh_issued_at": issued_at,
+            "updated_at": issued_at,
+        }
+        self.store.save(pending)
+        try:
+            validation = await self._validate(str(access_token))
+            self._check_validation(validation)
+        except AuthError:
+            # Токен не подошёл (нет прав / чужой client_id / недействителен):
+            # не оставляем в хранилище запись, по которой UI считал бы вход живым.
+            self.store.clear()
+            raise
+        expires_in = token.get("expires_in") or validation.get("expires_in") or expires_in
         updated = {
-            "access_token": access_token,
-            "refresh_token": token.get("refresh_token") or refresh_token,
-            "expires_at": time.time() + float(expires_in),
+            "access_token": str(access_token),
+            "refresh_token": str(new_refresh),
+            "expires_at": issued_at + float(expires_in),
             "user_id": validation.get("user_id") or data.get("user_id") or "",
             "login": validation.get("login") or data.get("login") or "",
             "scopes": validation.get("scopes") or [],
-            "updated_at": time.time(),
+            "client_id": self.client_id,
+            "refresh_issued_at": issued_at,
+            "updated_at": issued_at,
         }
         self.store.save(updated)
-        self._validated_token = access_token
+        self._validated_token = str(access_token)
         self._validated_at = time.monotonic()
         log.info("[twitch] токен обновлён (аккаунт %s)", updated["login"] or "?")
         return updated
@@ -206,8 +309,13 @@ class TokenManager:
         async with self._lock:
             data = self.store.load()
             if not data.get("access_token"):
-                raise AuthError("Нет авторизации Twitch — нажмите «Авторизоваться» в панели.")
+                raise AuthError("Нет авторизации Twitch — войдите с Twitch в панели.")
             self._require_app()
+            stored_client_id = str(data.get("client_id") or "").strip()
+            if stored_client_id and stored_client_id != self.client_id:
+                raise AuthError(
+                    "Токен Twitch выдан для другого приложения — войдите с Twitch заново."
+                )
             expires_at = float(data.get("expires_at") or 0)
             if not expires_at or time.time() > expires_at - REFRESH_MARGIN_SECONDS:
                 return await self._refresh(data)
@@ -225,14 +333,15 @@ class TokenManager:
             except AuthError as exc:
                 if data.get("refresh_token"):
                     return await self._refresh(data)
-                raise AuthError("Токен Twitch истёк — пройдите авторизацию заново.") from exc
-            self._check_scopes(validation)
+                raise AuthError("Токен Twitch истёк — войдите с Twitch заново.") from exc
+            self._check_validation(validation)
             self._validated_token = access_token
             self._validated_at = time.monotonic()
             updated = dict(data)
             updated["user_id"] = validation.get("user_id") or data.get("user_id") or ""
             updated["login"] = validation.get("login") or data.get("login") or ""
             updated["scopes"] = validation.get("scopes") or []
+            updated["client_id"] = self.client_id
             if validation.get("expires_in"):
                 updated["expires_at"] = time.time() + float(validation["expires_in"])
             self.store.save(updated)
@@ -242,110 +351,147 @@ class TokenManager:
         async with self._lock:
             data = self.store.load()
             if not data.get("refresh_token"):
-                raise AuthError("Нет refresh_token — пройдите авторизацию Twitch заново.")
+                raise AuthError("Нет refresh_token — войдите с Twitch заново.")
+            return await self._refresh(data)
+
+    async def keepalive_if_due(self, max_age_seconds: float) -> dict[str, Any] | None:
+        """Обновить токены, если refresh-токен давно не ротировался.
+
+        У публичного клиента Twitch refresh-токен живёт 30 дней, но каждый
+        refresh выдаёт новый refresh-токен с новым сроком. Поэтому фоновое
+        продление не даёт сессии истечь, пока приложение периодически запущено.
+        """
+        async with self._lock:
+            data = self.store.load()
+            if not data.get("access_token") or not data.get("refresh_token"):
+                return None
+            stored_client_id = str(data.get("client_id") or "").strip()
+            if self.client_id and stored_client_id != self.client_id:
+                return None
+            issued_raw = data.get("refresh_issued_at") or data.get("updated_at")
+            try:
+                issued_at = float(issued_raw or 0)
+            except (TypeError, ValueError):
+                issued_at = 0.0
+            if issued_at > 0 and time.time() - issued_at < max(0.0, float(max_age_seconds)):
+                return None
             return await self._refresh(data)
 
 
-def _oauth_page(title: str, body: str) -> str:
-    return (
-        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
-        f"<title>{title}</title><style>"
-        "body{font:16px/1.5 system-ui,'Segoe UI',sans-serif;margin:0;display:grid;place-items:center;"
-        "min-height:100vh;background:#0e0e10;color:#efeff1}"
-        "main{max-width:34rem;padding:2rem;background:#18181b;border:1px solid #2a2a30;border-radius:14px}"
-        "h1{margin:0 0 .75rem;font-size:1.3rem}p{margin:.35rem 0;color:#c9c9d1}"
-        "pre{text-align:left;background:#111114;padding:1rem;border-radius:8px;white-space:pre-wrap}"
-        "</style></head><body><main>" + body + "</main></body></html>"
-    )
+class DeviceCodeFlow:
+    """Вход через Twitch Device Code Flow (без callback-сервера)."""
 
-
-class OAuthFlow:
     def __init__(
         self,
         store: TokenStore,
         client_id: str,
-        client_secret: str,
-        port: int = 3001,
+        client_secret: str = "",
         on_finished: Callable[[dict[str, Any]], Any] | None = None,
         log_fn: Callable[[str], None] | None = None,
+        timeout: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.store = store
-        self.client_id = client_id or ""
-        self.client_secret = client_secret or ""
-        self.port = int(port)
+        self.client_id = (client_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
         self.on_finished = on_finished
         self._log = log_fn or (lambda message: log.info("[oauth] %s", message))
-        self.status: dict[str, Any] = {"state": "idle", "message": "", "url": "", "login": ""}
-        self._server: asyncio.AbstractServer | None = None
-        self._timer_task: asyncio.Task | None = None
-        self._state: str = ""
-        self._exchanging = False
+        self.timeout = timeout
+        self.transport = transport
+        self.mode = "confidential" if self.client_secret else "public"
+        self.status: dict[str, Any] = dict(DEVICE_IDLE_STATUS, mode=self.mode)
+        self._poll_task: asyncio.Task | None = None
+        self._device_code = ""
+        self._interval = DEVICE_DEFAULT_INTERVAL
+        self._expires_at = 0.0
         self._finished = False
 
-    @property
-    def redirect_uri(self) -> str:
-        return f"http://localhost:{self.port}/callback"
+    def _make_client(self) -> httpx.AsyncClient:
+        if self.transport is not None:
+            return httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport, trust_env=False
+            )
+        return httpx.AsyncClient(timeout=self.timeout)
+
+    def _token_form(self) -> dict[str, str]:
+        form = {"client_id": self.client_id}
+        if self.client_secret:
+            form["client_secret"] = self.client_secret
+        return form
 
     def status_dict(self) -> dict[str, Any]:
         return dict(self.status)
 
-    async def start(self) -> str:
-        if not self.client_id or not self.client_secret:
-            raise ValueError("Не заданы Client ID и Client Secret приложения Twitch в настройках.")
-        await self._stop_listener()
-        self._state = secrets.token_urlsafe(32)
-        self._exchanging = False
-        self._finished = False
-        params = {
-            "client_id": self.client_id,
-            "redirect_uri": self.redirect_uri,
-            "response_type": "code",
-            "scope": " ".join(REQUIRED_SCOPES),
-            "state": self._state,
-            "force_verify": "true",
-        }
-        url = f"{AUTHORIZE_URL}?{urlencode(params)}"
+    async def start(self) -> dict[str, Any]:
+        if not self.client_id:
+            raise ValueError("Не задан Client ID приложения Twitch в настройках.")
+        await self.stop()
         try:
-            self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", self.port)
-        except OSError as exc:
-            raise ValueError(
-                f"Порт {self.port} занят (возможно, уже идёт авторизация). Укажите другой порт в настройках "
-                f"и добавьте Redirect URL http://localhost:<порт>/callback в приложении Twitch."
-            ) from exc
+            async with self._make_client() as client:
+                response = await client.post(
+                    DEVICE_URL,
+                    data={"client_id": self.client_id, "scopes": SCOPES_VALUE},
+                )
+        except httpx.HTTPError as exc:
+            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
+        if response.status_code >= 400:
+            _code, detail = _parse_token_error(response)
+            message = f"Не удалось начать вход через Twitch ({response.status_code})"
+            if detail:
+                message += f": {detail}"
+            raise AuthError(message)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise AuthError("Twitch вернул некорректный ответ при запросе кода.") from exc
+        if not isinstance(payload, dict):
+            raise AuthError("Twitch вернул некорректный ответ при запросе кода.")
+        device_code = str(payload.get("device_code") or "").strip()
+        user_code = str(payload.get("user_code") or "").strip()
+        verification_uri = str(payload.get("verification_uri") or "").strip()
+        if not device_code or not user_code or not verification_uri:
+            raise AuthError("Twitch вернул неполный код устройства — попробуйте ещё раз.")
+        try:
+            interval = float(payload.get("interval") or DEVICE_DEFAULT_INTERVAL)
+            expires_in = float(payload.get("expires_in") or DEVICE_DEFAULT_EXPIRES)
+        except (TypeError, ValueError):
+            interval = DEVICE_DEFAULT_INTERVAL
+            expires_in = DEVICE_DEFAULT_EXPIRES
+        self._device_code = device_code
+        self._interval = max(0.0, interval)
+        self._expires_at = time.monotonic() + max(0.1, expires_in)
+        self._finished = False
         self.status = {
             "state": "waiting",
-            "message": "Подтвердите доступ в открывшейся вкладке Twitch.",
-            "url": url,
+            "message": "Откройте Twitch, подтвердите код и вернитесь в панель.",
+            "user_code": user_code,
+            "verification_uri": verification_uri,
             "login": "",
+            "mode": self.mode,
         }
-        self._timer_task = asyncio.create_task(self._timeout())
-        return url
+        self._poll_task = asyncio.create_task(self._poll(), name="twitch-device-poll")
+        return self.status_dict()
 
-    async def _timeout(self) -> None:
-        try:
-            await asyncio.sleep(OAUTH_WAIT_SECONDS)
-        except asyncio.CancelledError:
-            return
-        if self.status.get("state") == "waiting":
-            await self._finish(state="failed", message="Не дождались возвращения из Twitch. Попробуйте ещё раз.")
-
-    async def _stop_listener(self) -> None:
-        server, self._server = self._server, None
-        if server is not None:
-            server.close()
-            try:
-                await server.wait_closed()
-            except Exception:
-                pass
-        task, self._timer_task = self._timer_task, None
+    async def _stop_task(self) -> None:
+        task, self._poll_task = self._poll_task, None
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     async def _finish(self, **changes: Any) -> None:
         self._finished = True
-        self.status = {**self.status, **changes, "url": ""}
+        self._device_code = ""
+        self.status = {
+            **self.status,
+            **changes,
+            "user_code": "",
+            "verification_uri": "",
+        }
         snapshot = dict(self.status)
-        await self._stop_listener()
+        await self._stop_task()
         callback = self.on_finished
         if callback is not None:
             try:
@@ -353,183 +499,178 @@ class OAuthFlow:
                 if inspect.isawaitable(result):
                     asyncio.create_task(result)
             except Exception as exc:  # noqa: BLE001
-                log.warning("[oauth] on_finished error: %s", exc)
+                log.warning("[oauth] on_finished error: %s", exc.__class__.__name__)
 
     async def stop(self) -> None:
         if not self._finished:
-            self.status = {"state": "idle", "message": "", "url": "", "login": ""}
+            self.status = dict(DEVICE_IDLE_STATUS, mode=self.mode)
         self._finished = True
-        await self._stop_listener()
+        self._device_code = ""
+        await self._stop_task()
 
-    async def _respond(
-        self,
-        writer: asyncio.StreamWriter,
-        status_code: int,
-        title: str,
-        body_html: str,
-    ) -> None:
-        body = _oauth_page(title, body_html).encode("utf-8")
-        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error"}.get(
-            status_code, "OK"
-        )
-        headers = (
-            f"HTTP/1.1 {status_code} {reason}\r\n"
-            "Content-Type: text/html; charset=utf-8\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("ascii")
+    async def _poll(self) -> None:
+        network_error_logged = False
         try:
-            writer.write(headers + body)
-            await writer.drain()
-        except Exception:
-            pass
-        finally:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
-
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            request_line = await asyncio.wait_for(reader.readline(), timeout=10)
-        except Exception:
-            try:
-                writer.close()
-            except Exception:
-                pass
-            return
-        # Дочитываем заголовки, чтобы браузер не получил reset.
-        try:
-            while True:
-                line = await asyncio.wait_for(reader.readline(), timeout=5)
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-        except Exception:
-            pass
-
-        try:
-            parts = request_line.decode("utf-8", errors="replace").split(" ")
-            target = parts[1] if len(parts) >= 2 else "/"
-            parsed = urlparse(target)
-            query = parse_qs(parsed.query)
-            if parsed.path != "/callback":
-                await self._respond(writer, 404, "Не найдено", "<h1>Не найдено</h1>")
-                return
-            if self._finished:
-                await self._respond(
-                    writer, 200, "Twitch OAuth",
-                    "<h1>Авторизация уже завершена</h1><p>Токен сохранён. Эту вкладку можно закрыть.</p>",
-                )
-                return
-            if self._exchanging:
-                await self._respond(
-                    writer, 200, "Twitch OAuth",
-                    "<h1>Обработка…</h1><p>Подождите секунду.</p>",
-                )
-                return
-            if (query.get("state") or [""])[0] != self._state:
-                await self._respond(
-                    writer, 400, "Ошибка", "<h1>Чужой ответ</h1><p>state не совпал.</p>"
-                )
-                return
-            denied = (query.get("error") or [""])[0]
-            if denied:
-                description = (query.get("error_description") or [denied])[0]
-                await self._respond(
-                    writer, 400, "Отказано",
-                    f"<h1>Twitch отказал</h1><p>{description}</p>",
-                )
-                await self._finish(state="failed", message=description)
-                return
-            code = (query.get("code") or [""])[0]
-            if not code:
-                await self._respond(writer, 400, "Ошибка", "<h1>Нет кода авторизации</h1>")
-                return
-
-            self._exchanging = True
-            try:
-                token = await self._exchange_code(code)
-                if not token.get("refresh_token"):
-                    message = (
-                        "Twitch не вернул refresh_token — обновлять токен будет нечем. "
-                        "Проверьте, что у приложения на dev.twitch.tv есть Client Secret."
+            while not self._finished:
+                remaining = self._expires_at - time.monotonic()
+                if remaining <= 0:
+                    await self._finish(
+                        state="failed",
+                        message="Код подтверждения истёк — нажмите «Войти с Twitch» ещё раз.",
                     )
-                    await self._respond(
-                        writer, 400, "Неполный токен",
-                        f"<h1>Неполный токен</h1><p>{message}</p>",
-                    )
-                    await self._finish(state="failed", message=message)
                     return
-                validation = await self._validate_token(token["access_token"])
-                missing = [
-                    scope for scope in REQUIRED_SCOPES if scope not in (validation.get("scopes") or [])
-                ]
-                if missing:
-                    message = "Не выданы обязательные права: " + ", ".join(missing)
-                    await self._respond(
-                        writer, 400, "Мало прав", f"<h1>Мало прав</h1><p>{message}</p>"
-                    )
-                    await self._finish(state="failed", message=message)
+                await asyncio.sleep(min(self._interval, remaining))
+                if self._finished:
                     return
-                expires_in = token.get("expires_in") or validation.get("expires_in") or 3600
-                self.store.save(
-                    {
-                        "access_token": token["access_token"],
-                        "refresh_token": token["refresh_token"],
-                        "expires_at": time.time() + float(expires_in),
-                        "user_id": validation.get("user_id") or "",
-                        "login": validation.get("login") or "",
-                        "scopes": validation.get("scopes") or [],
-                        "updated_at": time.time(),
-                    }
+                if time.monotonic() >= self._expires_at:
+                    await self._finish(
+                        state="failed",
+                        message="Код подтверждения истёк — нажмите «Войти с Twitch» ещё раз.",
+                    )
+                    return
+                try:
+                    kind, payload = await self._poll_once()
+                except NetworkError:
+                    if not network_error_logged:
+                        self._log("нет связи с Twitch во время ожидания подтверждения — пробуем снова")
+                        network_error_logged = True
+                    continue
+                network_error_logged = False
+                if kind == "pending":
+                    continue
+                if kind == "slow_down":
+                    self._interval += SLOW_DOWN_STEP
+                    continue
+                if kind == "token":
+                    await self._accept_token(payload)
+                    return
+                if kind == "expired":
+                    await self._finish(
+                        state="failed",
+                        message="Код подтверждения истёк — нажмите «Войти с Twitch» ещё раз.",
+                    )
+                    return
+                if kind == "denied":
+                    await self._finish(state="failed", message="Доступ отклонён в Twitch.")
+                    return
+                await self._finish(
+                    state="failed",
+                    message=payload or "Не удалось завершить вход через Twitch.",
                 )
-                login = validation.get("login") or ""
-                scopes_count = len(validation.get("scopes") or [])
-                await self._respond(
-                    writer, 200, "Готово",
-                    "<h1>Авторизация пройдена</h1>"
-                    f"<p>Аккаунт: <b>{login}</b>, прав выдано: {scopes_count}.</p>"
-                    "<p>Эту вкладку можно закрыть и вернуться на панель.</p>",
-                )
-                self._log(f"авторизация пройдена: {login}")
-                await self._finish(state="done", message="Авторизация пройдена.", login=login)
-            except Exception as exc:  # noqa: BLE001
-                await self._respond(
-                    writer, 500, "Ошибка",
-                    f"<h1>Ошибка авторизации</h1><pre>{exc}</pre>",
-                )
-                await self._finish(state="failed", message=str(exc))
-            finally:
-                self._exchanging = False
+                return
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("[oauth] ошибка обработки callback: %s", exc)
-            try:
-                await self._respond(writer, 500, "Ошибка", "<h1>Внутренняя ошибка</h1>")
-            except Exception:
-                pass
+            self._log(f"внутренняя ошибка входа: {exc.__class__.__name__}")
+            if not self._finished:
+                await self._finish(
+                    state="failed",
+                    message="Не удалось завершить вход через Twitch — попробуйте ещё раз.",
+                )
 
-    async def _exchange_code(self, code: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(
-                TOKEN_URL,
-                data={
-                    "client_id": self.client_id,
-                    "client_secret": self.client_secret,
-                    "code": code,
-                    "grant_type": "authorization_code",
-                    "redirect_uri": self.redirect_uri,
-                },
-            )
-        if response.status_code >= 400:
-            raise RuntimeError(f"Twitch OAuth {response.status_code}: {response.text[:300]}")
-        return response.json()
+    async def _poll_once(self) -> tuple[str, Any]:
+        form = self._token_form()
+        form.update(
+            {
+                "device_code": self._device_code,
+                "grant_type": DEVICE_GRANT_TYPE,
+                "scopes": SCOPES_VALUE,
+            }
+        )
+        try:
+            async with self._make_client() as client:
+                response = await client.post(TOKEN_URL, data=form)
+        except httpx.HTTPError as exc:
+            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
+        if response.status_code == 200:
+            try:
+                payload = response.json()
+            except ValueError:
+                return "failed", "Twitch вернул некорректный ответ при входе."
+            if not isinstance(payload, dict):
+                return "failed", "Twitch вернул некорректный ответ при входе."
+            return "token", payload
+        code, detail = _parse_token_error(response)
+        if "authorization_pending" in code or "pending" == code:
+            return "pending", None
+        if "slow_down" in code or "slow down" in code:
+            return "slow_down", None
+        if "access_denied" in code or "denied" in code or "user denied" in code:
+            return "denied", None
+        if "expired" in code:
+            return "expired", None
+        if code in ("invalid device code",):
+            return "expired", None
+        message = f"Не удалось войти через Twitch ({response.status_code})"
+        if detail:
+            message += f": {detail}"
+        return "failed", message
 
     async def _validate_token(self, access_token: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.get(
-                VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
-            )
+        try:
+            async with self._make_client() as client:
+                response = await client.get(
+                    VALIDATE_URL, headers={"Authorization": f"OAuth {access_token}"}
+                )
+        except httpx.HTTPError as exc:
+            raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
         if response.status_code >= 400:
-            raise RuntimeError(f"Twitch validate {response.status_code}: {response.text[:300]}")
-        return response.json()
+            raise AuthError("Twitch не подтвердил выданный токен — попробуйте ещё раз.")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise AuthError("Twitch validate вернул некорректный ответ.") from exc
+        if not isinstance(payload, dict):
+            raise AuthError("Twitch validate вернул некорректный ответ.")
+        return payload
+
+    def _check_validation(self, validation: dict[str, Any]) -> None:
+        if str(validation.get("client_id") or "") != self.client_id:
+            raise AuthError("Токен Twitch выдан для другого приложения — войдите заново.")
+        scopes = validation.get("scopes") or []
+        missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
+        if missing:
+            raise AuthError("Не выданы обязательные права: " + ", ".join(missing))
+
+    async def _accept_token(self, token: dict[str, Any]) -> None:
+        access_token = str(token.get("access_token") or "")
+        refresh_token = str(token.get("refresh_token") or "")
+        if not access_token:
+            await self._finish(state="failed", message="Twitch не вернул access_token.")
+            return
+        if not refresh_token:
+            await self._finish(
+                state="failed",
+                message="Twitch не вернул refresh_token — войти и обновлять токен не получится.",
+            )
+            return
+        try:
+            validation = await self._validate_token(access_token)
+            self._check_validation(validation)
+        except AuthError as exc:
+            await self._finish(state="failed", message=str(exc))
+            return
+        except NetworkError:
+            await self._finish(
+                state="failed",
+                message="Не удалось проверить токен Twitch — попробуйте войти ещё раз.",
+            )
+            return
+        expires_in = token.get("expires_in") or validation.get("expires_in") or 3600
+        login = str(validation.get("login") or "")
+        now = time.time()
+        self.store.save(
+            {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_at": now + float(expires_in),
+                "user_id": validation.get("user_id") or "",
+                "login": login,
+                "scopes": validation.get("scopes") or [],
+                "client_id": self.client_id,
+                "refresh_issued_at": now,
+                "updated_at": now,
+            }
+        )
+        self._log(f"авторизация пройдена: {login or '?'} ({self.mode})")
+        await self._finish(state="done", message="Авторизация пройдена.", login=login)

@@ -250,6 +250,50 @@ def test_third_party_emotes_respect_case_and_toggle() -> None:
     assert disabled.accepted and disabled.tts_text == "pepeD привет"
 
 
+def test_cyrillic_third_party_emote_codes_are_not_treated_as_emotes() -> None:
+    cfg = make_cfg(strip_emotes=True, third_party_emote_sets=True)
+    text = "!tts МАЯКОВСКИЙ ЧТО ВЫ ВСЁ ПОДТЯГИВАЕТЕ ШТАНЫ"
+    decision = evaluate_message(
+        make_msg(text=text),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"ВСЁ", "pepeD"},
+    )
+    assert decision.accepted
+    assert decision.tts_text == "МАЯКОВСКИЙ ЧТО ВЫ ВСЁ ПОДТЯГИВАЕТЕ ШТАНЫ"
+    assert decision.text_segments == []
+    assert all("не озвучено" not in line for line in decision.log_lines)
+
+    mixed = evaluate_message(
+        make_msg(text="!tts pepeD ВСЁ привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"ВСЁ", "pepeD"},
+    )
+    assert mixed.accepted and mixed.tts_text == "ВСЁ привет"
+
+    stopped = evaluate_message(
+        make_msg(text=text),
+        make_cfg(strip_emotes=True, stop_words=["всё"]),
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"ВСЁ"},
+    )
+    assert stopped.accepted and "ВСЁ" not in stopped.tts_text
+    assert any(
+        segment["text"] == "ВСЁ" and not segment["spoken"]
+        for segment in stopped.text_segments
+    )
+
+
 def test_invisible_twitch_padding_is_ignored() -> None:
     cfg = make_cfg(strip_emotes=True, third_party_emote_sets=True)
     # Twitch добавляет U+034F к повторным сообщениям; он не должен попадать в TTS.

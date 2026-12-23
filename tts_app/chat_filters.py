@@ -30,6 +30,13 @@ def strip_token_punct(token: str) -> str:
     return token.strip(_PUNCT)
 
 
+def is_cyrillic_word_emote(code: str) -> bool:
+    """Код смайла из одних кириллических букв — обычно обычное русское слово (например, «ВСЁ»)."""
+    if not code or not code.isalpha():
+        return False
+    return all("CYRILLIC" in unicodedata.name(char, "") for char in code)
+
+
 def clean_invisible(text: str) -> str:
     """Убрать невидимые служебные символы (Twitch добавляет U+034F, есть ZWJ/ZWSP и т.п.)."""
     if not text:
@@ -101,7 +108,11 @@ def filter_text(
         if strip_emotes:
             if any(left < token_end and token_start < right for left, right in relative_spans):
                 is_emote = True
-            elif core and core in emote_set:
+            elif (
+                core
+                and core in emote_set
+                and not is_cyrillic_word_emote(core)
+            ):
                 is_emote = True
         if is_emote:
             emote_removed = True

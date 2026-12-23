@@ -99,6 +99,17 @@ def test_piper_unload_releases_loaded_voices(tmp_path: Path) -> None:
 
 
 def test_registry_idle_unload(tmp_path: Path, monkeypatch) -> None:
+    import types
+
+    import tts_app.tts.registry as registry_module
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(
+        registry_module,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock["now"]),
+    )
+
     registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path / "data")
     calls: list[str] = []
     monkeypatch.setattr(
@@ -110,12 +121,16 @@ def test_registry_idle_unload(tmp_path: Path, monkeypatch) -> None:
         registry.piper, "unload", lambda: calls.append("piper") or True
     )
 
-    registry._last_local_use = time.monotonic() - 100
+    # Модель ещё не использовалась — выгружать нечего.
+    assert registry.unload_local_voices_if_idle(600) == []
+    assert calls == []
+
+    registry._last_local_use = clock["now"] - 100
     assert registry.unload_local_voices_if_idle(600) == []
     assert calls == []
 
     registry._warming = 1
-    registry._last_local_use = time.monotonic() - 700
+    registry._last_local_use = clock["now"] - 700
     assert registry.unload_local_voices_if_idle(600) == []
     registry._warming = 0
 
@@ -125,6 +140,7 @@ def test_registry_idle_unload(tmp_path: Path, monkeypatch) -> None:
 
     assert registry.unload_local_voices_if_idle(600) == ["supertonic", "piper"]
     assert calls == ["supertonic", "piper"]
+    assert registry._last_local_use is None
     assert registry.unload_local_voices_if_idle(600) == []
 
 

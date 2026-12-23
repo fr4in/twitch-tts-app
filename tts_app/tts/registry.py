@@ -63,7 +63,7 @@ class VoiceRegistry:
         self._catalog: dict[str, VoiceInfo] | None = None
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
-        self._last_local_use = 0.0
+        self._last_local_use: float | None = None
         self._local_active = 0
         self._warming = 0
         self._cloud = CloudTtsSettings()
@@ -262,7 +262,7 @@ class VoiceRegistry:
     def unload_local_voices(self) -> list[str]:
         """Выгрузить локальные модели и кэши голосов из памяти."""
         with self._lifecycle_lock:
-            self._last_local_use = 0.0
+            self._last_local_use = None
         unloaded: list[str] = []
         if self.supertonic.unload():
             unloaded.append("supertonic")
@@ -280,7 +280,7 @@ class VoiceRegistry:
         with self._lifecycle_lock:
             if self._warming > 0 or self._local_active > 0:
                 return []
-            if self._last_local_use <= 0.0 or now - self._last_local_use < idle_sec:
+            if self._last_local_use is None or now - self._last_local_use < idle_sec:
                 return []
         return self.unload_local_voices()
 

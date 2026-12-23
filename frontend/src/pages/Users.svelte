@@ -332,7 +332,7 @@
               </th>
               <th class="px-4 py-3 font-medium">
                 <button type="button" class="inline-flex items-center gap-1 uppercase tracking-wider transition-colors hover:text-zinc-200" onclick={() => setSort('blocked')}>
-                  Не озвучивать
+                  Озвучка
                   {#if sortKey === 'blocked'}
                     {#if sortDir === 'asc'}<ArrowUp size={12} />{:else}<ArrowDown size={12} />{/if}
                   {:else}<ChevronsUpDown size={12} class="opacity-40" />{/if}
@@ -359,8 +359,8 @@
                 </td>
                 <td class="px-4 py-3">
                   {#if user.blocked}
-                    <span class="chip chip-red">Запрещено</span>
-                  {:else}<span class="text-zinc-600">Нет</span>{/if}
+                    <span class="chip chip-red" title="Сообщения пользователя не озвучиваются">Запрещена</span>
+                  {:else}<span class="text-zinc-500">Разрешена</span>{/if}
                 </td>
                 <td class="px-4 py-3">
                   <div class="flex justify-end gap-1">

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import {
     LayoutDashboard,
     AudioLines,
@@ -27,6 +27,10 @@
 
   onMount(() => {
     void app.init()
+  })
+
+  onDestroy(() => {
+    app.destroy()
   })
 
   const nav: { id: PageId; label: string; icon: typeof LayoutDashboard }[] = [

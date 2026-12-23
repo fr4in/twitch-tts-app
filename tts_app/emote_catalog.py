@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -19,6 +21,7 @@ from . import __version__
 EMOTE_TTL_SEC = 6 * 3600.0
 EMOTE_RETRY_SEC = 15 * 60.0
 EMOTE_TIMEOUT_SEC = 5.0
+EMOTE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def parse_7tv_emotes(payload: Any) -> set[str]:
@@ -93,11 +96,49 @@ def emote_source_urls(broadcaster_id: str) -> tuple[tuple[str, str, Callable[[An
     )
 
 
+def _read_json_limited(response: httpx.Response, max_bytes: int) -> Any:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"ответ больше {max_bytes} байт")
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _fetch_provider(
+    name: str,
+    url: str,
+    parser: Callable[[Any], set[str]],
+    *,
+    timeout: float,
+    transport: Any,
+    max_bytes: int,
+) -> tuple[set[str] | None, str | None]:
+    headers = {"User-Agent": f"TwitchTTS/{__version__}"}
+    try:
+        with httpx.Client(
+            timeout=timeout,
+            transport=transport,
+            follow_redirects=False,
+            headers=headers,
+        ) as client:
+            with client.stream("GET", url) as response:
+                if response.status_code != 200:
+                    return None, f"{name}: HTTP {response.status_code}"
+                payload = _read_json_limited(response, max_bytes)
+        return parser(payload), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{name}: {exc}"
+
+
 def fetch_emote_codes(
     broadcaster_id: str,
     *,
     timeout: float = EMOTE_TIMEOUT_SEC,
     transport: Any = None,
+    max_bytes: int = EMOTE_MAX_BYTES,
 ) -> tuple[set[str], int, list[str]]:
     """Загрузить наборы смайлов канала. Возвращает (коды, число успешных API, ошибки)."""
     sources = emote_source_urls(broadcaster_id)
@@ -106,24 +147,36 @@ def fetch_emote_codes(
         return codes, 0, ["нет broadcaster_user_id"]
     succeeded = 0
     errors: list[str] = []
-    headers = {"User-Agent": f"TwitchTTS/{__version__}"}
-    with httpx.Client(
-        timeout=timeout,
-        transport=transport,
-        follow_redirects=True,
-        headers=headers,
-    ) as client:
-        for name, url, parser in sources:
+    with ThreadPoolExecutor(
+        max_workers=min(3, len(sources)), thread_name_prefix="tts-emotes"
+    ) as pool:
+        futures = [
+            (
+                name,
+                pool.submit(
+                    _fetch_provider,
+                    name,
+                    url,
+                    parser,
+                    timeout=timeout,
+                    transport=transport,
+                    max_bytes=max_bytes,
+                ),
+            )
+            for name, url, parser in sources
+        ]
+        for name, future in futures:
             try:
-                response = client.get(url)
-                if response.status_code != 200:
-                    errors.append(f"{name}: HTTP {response.status_code}")
-                    continue
-                parsed = parser(response.json())
-                codes.update(parsed)
-                succeeded += 1
+                parsed, error = future.result()
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{name}: {exc}")
+                continue
+            if error is not None:
+                errors.append(error)
+                continue
+            if parsed:
+                codes.update(parsed)
+            succeeded += 1
     return codes, succeeded, errors
 
 

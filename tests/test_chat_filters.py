@@ -931,6 +931,57 @@ def _provider_transport(*, fail: set[str] | None = None) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+def test_fetch_emote_codes_ignores_redirects_and_oversized_responses() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = (request.url.host or "").lower()
+        if host == "7tv.io":
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/emotes.json"}
+            )
+        if host == "api.betterttv.net":
+            return httpx.Response(200, content=b'{"x":"' + b"a" * 200 + b'"}')
+        if host == "api.frankerfacez.com":
+            return httpx.Response(
+                200, json={"sets": {"1": {"emoticons": [{"name": "catJAM"}]}}}
+            )
+        return httpx.Response(404)
+
+    codes, succeeded, errors = fetch_emote_codes(
+        "12345", transport=httpx.MockTransport(handler), max_bytes=100
+    )
+    assert codes == {"catJAM"}
+    assert succeeded == 1
+    assert any(error == "7TV: HTTP 302" for error in errors)
+    assert any(error.startswith("BTTV:") for error in errors)
+    assert not any("FFZ" in error for error in errors)
+
+
+def test_fetch_emote_codes_queries_providers_in_parallel() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = (request.url.host or "").lower()
+        time.sleep(0.15)
+        if host == "7tv.io":
+            return httpx.Response(
+                200, json={"emote_set": {"emotes": [{"name": "A"}]}}
+            )
+        if host == "api.betterttv.net":
+            return httpx.Response(200, json={"channelEmotes": [{"code": "B"}]})
+        if host == "api.frankerfacez.com":
+            return httpx.Response(
+                200, json={"sets": {"1": {"emoticons": [{"name": "C"}]}}}
+            )
+        return httpx.Response(404)
+
+    started = time.perf_counter()
+    codes, succeeded, errors = fetch_emote_codes(
+        "12345", timeout=2.0, transport=httpx.MockTransport(handler)
+    )
+    elapsed = time.perf_counter() - started
+    assert codes == {"A", "B", "C"}
+    assert succeeded == 3 and errors == []
+    assert elapsed < 0.3
+
+
 def test_fetch_emote_codes_combines_providers_and_keeps_partial_success() -> None:
     codes, succeeded, errors = fetch_emote_codes(
         "12345", transport=_provider_transport()

@@ -1,3 +1,19 @@
+async function readErrorMessage(response: Response): Promise<string> {
+  let message = `HTTP ${response.status}`
+  try {
+    const data = await response.json()
+    if (typeof data?.detail === 'string') message = data.detail
+    else if (Array.isArray(data?.detail)) {
+      message = data.detail
+        .map((item: { msg?: string }) => item.msg || JSON.stringify(item))
+        .join('; ')
+    } else if (data?.detail) message = JSON.stringify(data.detail)
+  } catch {
+    /* not json */
+  }
+  return message
+}
+
 export async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) }
   if (init?.body !== undefined && !headers['Content-Type']) {
@@ -5,17 +21,7 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
   }
   const response = await fetch(path, { ...init, headers })
   if (!response.ok) {
-    let message = `HTTP ${response.status}`
-    try {
-      const data = await response.json()
-      if (typeof data.detail === 'string') message = data.detail
-      else if (Array.isArray(data.detail)) {
-        message = data.detail.map((item: { msg?: string }) => item.msg || JSON.stringify(item)).join('; ')
-      } else if (data.detail) message = JSON.stringify(data.detail)
-    } catch {
-      /* not json */
-    }
-    throw new Error(message)
+    throw new Error(await readErrorMessage(response))
   }
   const contentType = response.headers.get('content-type') || ''
   if (contentType.includes('application/json')) {
@@ -35,14 +41,7 @@ export async function fetchVoiceTest(
     body: JSON.stringify({ voice, text, bypass_processing: bypassProcessing }),
   })
   if (!response.ok) {
-    let message = `HTTP ${response.status}`
-    try {
-      const data = await response.json()
-      if (typeof data.detail === 'string') message = data.detail
-    } catch {
-      /* ignore */
-    }
-    throw new Error(message)
+    throw new Error(await readErrorMessage(response))
   }
   return response.blob()
 }

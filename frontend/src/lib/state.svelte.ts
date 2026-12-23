@@ -54,6 +54,9 @@ class AppState {
   voiceTestLoading = $state<string | null>(null)
   private source: EventSource | null = null
   private audio: HTMLAudioElement | null = null
+  private voiceAudioUrl: string | null = null
+  private hashHandler: (() => void) | null = null
+  private sseHadError = false
 
   async init(): Promise<void> {
     await this.refreshConfig()
@@ -80,8 +83,40 @@ class AppState {
       const pages: PageId[] = ['overview', 'voices', 'users', 'queue', 'logs', 'settings']
       if (pages.includes(hash as PageId)) this.page = hash as PageId
     }
+    this.hashHandler = apply
     window.addEventListener('hashchange', apply)
     apply()
+  }
+
+  destroy(): void {
+    if (this.source) {
+      this.source.close()
+      this.source = null
+    }
+    if (this.hashHandler) {
+      window.removeEventListener('hashchange', this.hashHandler)
+      this.hashHandler = null
+    }
+    if (this.audio) {
+      this.audio.pause()
+      this.audio = null
+    }
+    this.releaseVoiceAudioUrl()
+  }
+
+  private releaseVoiceAudioUrl(): void {
+    if (this.voiceAudioUrl) {
+      URL.revokeObjectURL(this.voiceAudioUrl)
+      this.voiceAudioUrl = null
+    }
+  }
+
+  private parseEvent<T>(event: Event): T | null {
+    try {
+      return JSON.parse((event as MessageEvent).data) as T
+    } catch {
+      return null
+    }
   }
 
   navigate(page: PageId): void {
@@ -93,29 +128,41 @@ class AppState {
 
   connectEvents(): void {
     if (this.source) this.source.close()
+    this.sseHadError = false
     const source = new EventSource('/api/events')
     this.source = source
     source.onopen = () => {
+      const reconnected = this.sseHadError
+      this.sseHadError = false
       this.sseConnected = true
+      if (reconnected) {
+        void this.refreshStatus()
+        void this.refreshJobs()
+      }
     }
     source.onerror = () => {
       this.sseConnected = false
+      this.sseHadError = true
     }
     source.addEventListener('status', (event) => {
-      this.status = JSON.parse((event as MessageEvent).data) as Status
+      const data = this.parseEvent<Status>(event)
+      if (data) this.status = data
     })
     source.addEventListener('jobs', (event) => {
-      this.jobs = JSON.parse((event as MessageEvent).data) as Job[]
+      const data = this.parseEvent<Job[]>(event)
+      if (data) this.jobs = data
     })
     source.addEventListener('log', (event) => {
-      const item = JSON.parse((event as MessageEvent).data) as LogItem
-      this.logs = [...this.logs.slice(-499), item]
+      const item = this.parseEvent<LogItem>(event)
+      if (item) this.logs = [...this.logs.slice(-499), item]
     })
     source.addEventListener('auth', (event) => {
-      this.auth = JSON.parse((event as MessageEvent).data) as AuthStatus
+      const data = this.parseEvent<AuthStatus>(event)
+      if (data) this.auth = data
     })
     source.addEventListener('config', (event) => {
-      this.config = JSON.parse((event as MessageEvent).data) as Config
+      const data = this.parseEvent<Config>(event)
+      if (data) this.config = data
     })
     source.addEventListener('users', () => {
       void this.refreshUsers()
@@ -343,7 +390,8 @@ class AppState {
   }
 
   async updateProvider(id: string, patch: Record<string, unknown>): Promise<ProviderInfo> {
-    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}`, {
+    const providerId = encodeURIComponent(id)
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${providerId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     })
@@ -353,13 +401,15 @@ class AppState {
   }
 
   async checkProvider(id: string): Promise<ProviderInfo> {
-    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}/check`, { method: 'POST' })
+    const providerId = encodeURIComponent(id)
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${providerId}/check`, { method: 'POST' })
     this.replaceProvider(provider)
     return provider
   }
 
   async refreshProviderVoices(id: string): Promise<ProviderInfo> {
-    const provider = await api<ProviderInfo>(`/api/tts/providers/${id}/refresh-voices`, {
+    const providerId = encodeURIComponent(id)
+    const provider = await api<ProviderInfo>(`/api/tts/providers/${providerId}/refresh-voices`, {
       method: 'POST',
     })
     this.replaceProvider(provider)
@@ -484,15 +534,27 @@ class AppState {
       const blob = await fetchVoiceTest(voice, text || 'Привет! Это проверка голоса.', bypassProcessing)
       if (this.audio) {
         this.audio.pause()
+        this.audio.src = ''
         this.audio = null
       }
+      this.releaseVoiceAudioUrl()
       const url = URL.createObjectURL(blob)
+      this.voiceAudioUrl = url
       const audio = new Audio(url)
       this.audio = audio
-      audio.onended = () => URL.revokeObjectURL(url)
-      audio.onerror = () => URL.revokeObjectURL(url)
+      const cleanup = () => {
+        if (this.voiceAudioUrl === url) this.releaseVoiceAudioUrl()
+      }
+      audio.onended = cleanup
+      audio.onerror = cleanup
       await audio.play()
     } catch (error) {
+      if (this.audio) {
+        this.audio.pause()
+        this.audio.src = ''
+        this.audio = null
+      }
+      this.releaseVoiceAudioUrl()
       this.toast(error instanceof Error ? error.message : String(error), 'error')
       void this.refreshProviders()
       void this.refreshVoices()

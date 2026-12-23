@@ -348,7 +348,7 @@
 
 <div class="mx-auto flex max-w-4xl flex-col gap-4 pb-24">
     <nav
-      class="sticky top-0 z-20 -mx-4 -mt-4 mb-1 border-b border-white/[0.08] bg-[var(--bg)] px-4 py-2 sm:-mx-6 sm:-mt-5 sm:px-6"
+      class="sticky -top-4 z-20 -mx-4 -mt-4 mb-1 border-b border-white/[0.08] bg-[var(--bg)] px-4 py-2 sm:-top-5 sm:-mx-6 sm:-mt-5 sm:px-6"
       aria-label="Быстрый переход по разделам настроек"
     >
       <div class="mx-auto flex max-w-4xl flex-wrap gap-1.5">

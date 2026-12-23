@@ -388,6 +388,7 @@ def test_all_messages_mode_keeps_roles_cooldown_and_limits() -> None:
     cfg = Config.model_validate({"all_messages": {"enabled": True}})
     denied = evaluate_message(make_msg(text="??????"), cfg, None, VOICES, {}, 100.0)
     assert not denied.accepted and denied.reason == "no_permission" and denied.silent
+    assert denied.reason_text == "Нет доступа: зритель без роли"
 
     broadcaster = evaluate_message(
         make_msg(text="??????", is_broadcaster=True), cfg, None, VOICES, {}, 100.0
@@ -409,7 +410,39 @@ def test_all_messages_mode_keeps_roles_cooldown_and_limits() -> None:
         make_msg(text="?????? ???"), cfg_all, None, VOICES, {"viewer": 95.0}, 100.0
     )
     assert not cool.accepted and cool.reason == "cooldown"
+    assert cool.reason_text.startswith("Кулдаун: осталось")
 
     truncated = evaluate_message(make_msg(text="?????? ???"), cfg_all, None, VOICES, {}, 100.0)
     assert truncated.accepted and truncated.tts_text == "?????" and truncated.truncated
+
+
+def test_allow_roles_all_covers_every_role_and_role_toggles_are_independent() -> None:
+    cfg_all = Config.model_validate({"allow_roles": {"all": True}})
+    for kwargs in (
+        {},
+        {"is_subscriber": True},
+        {"is_vip": True},
+        {"is_mod": True},
+        {"is_broadcaster": True},
+    ):
+        decision = evaluate_message(
+            make_msg(text="!tts привет", **kwargs), cfg_all, None, VOICES, {}, 100.0
+        )
+        assert decision.accepted, kwargs
+
+    cfg_roles = Config.model_validate(
+        {"allow_roles": {"all": False, "subscriber": True, "vip": False, "mod": True}}
+    )
+    assert evaluate_message(
+        make_msg(text="!tts привет"), cfg_roles, None, VOICES, {}, 100.0
+    ).reason == "no_permission"
+    assert evaluate_message(
+        make_msg(text="!tts привет", is_subscriber=True), cfg_roles, None, VOICES, {}, 100.0
+    ).accepted
+    assert evaluate_message(
+        make_msg(text="!tts привет", is_vip=True), cfg_roles, None, VOICES, {}, 100.0
+    ).reason == "no_permission"
+    assert evaluate_message(
+        make_msg(text="!tts привет", is_mod=True), cfg_roles, None, VOICES, {}, 100.0
+    ).accepted
 

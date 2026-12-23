@@ -63,7 +63,7 @@
     latency: { warn_enabled: true, warn_ms: 3000, show_after_each: false },
     special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
     all_messages: { enabled: false },
-    fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5 },
+    fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5, max_backlog_sec: 3 },
     updates: { auto_check: true, auto_install: false },
     hotkeys: { enabled: false, start: '', stop: '', skip: '' },
     max_queue: 30,
@@ -351,6 +351,11 @@
           placeholder="!tts"
           disabled={draft.all_messages.enabled}
         />
+        {#if draft.all_messages.enabled}
+          <p class="mt-1.5 text-[11px] text-zinc-500">
+            Доступ к озвучке без команды определяется настройками ролей в разделе «Доступ, кулдауны и лимиты».
+          </p>
+        {/if}
       </div>
       <div class="mt-4 flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
         <div>
@@ -369,17 +374,28 @@
         </div>
         <div>
           <h2 class="text-sm font-semibold text-zinc-100">Доступ, кулдауны и лимиты</h2>
-          <p class="text-xs text-zinc-500">Стример и whitelist могут всё; для остальных ролей включите доступ</p>
+          <p class="text-xs text-zinc-500">Стример и whitelist могут всё; «Все зрители» открывает доступ всем, остальные тумблеры — для отдельных ролей</p>
         </div>
       </div>
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {#each ['all', 'subscriber', 'vip', 'mod'] as const as role}
-          <label class="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
-            <span class="text-[13px] text-zinc-200">{LEVEL_LABELS[role]}</span>
-            <Toggle checked={draft.allow_roles[role]} onchange={(value) => (draft.allow_roles[role] = value)} />
+          <label
+            class="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 {role !== 'all' && draft.allow_roles.all ? 'opacity-50' : 'cursor-pointer'}"
+          >
+            <span class="text-[13px] text-zinc-200">{role === 'all' ? 'Все зрители' : LEVEL_LABELS[role]}</span>
+            <Toggle
+              checked={draft.allow_roles[role]}
+              onchange={(value) => (draft.allow_roles[role] = value)}
+              disabled={role !== 'all' && draft.allow_roles.all}
+            />
           </label>
         {/each}
       </div>
+      {#if draft.allow_roles.all}
+        <p class="mt-1.5 text-[11px] text-zinc-500">
+          Доступ открыт всем зрителям, включая подписчиков, VIP и модераторов.
+        </p>
+      {/if}
       <div class="mt-4 overflow-x-auto">
         <table class="w-full text-left text-[13px]">
           <thead>
@@ -493,6 +509,13 @@
             <div>
               <label class="label mb-1.5 block" for="set-fast-pause">Пауза между озвучками, с</label>
               <input id="set-fast-pause" type="number" min="0" max="120" class="input" bind:value={draft.fast_chat.pause_sec} />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="label mb-1.5 block" for="set-fast-backlog">Максимальное отставание от чата, с</label>
+              <input id="set-fast-backlog" type="number" min="0" max="120" step="0.5" class="input max-w-[180px]" bind:value={draft.fast_chat.max_backlog_sec} />
+              <p class="mt-1.5 text-[11px] text-zinc-500">
+                Если очередь уже задерживает звук дольше этого времени, новые сообщения пропускаются, а устаревшие не озвучиваются. 0 — отключить ограничение.
+              </p>
             </div>
           </div>
         {/if}

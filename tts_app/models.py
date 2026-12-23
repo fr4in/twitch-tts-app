@@ -50,6 +50,7 @@ class Decision:
     tts_text: str = ""
     speak_text: str = ""
     truncated: bool = False
+    reason_text: str = ""
 
 
 @dataclass

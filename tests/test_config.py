@@ -180,6 +180,7 @@ def test_all_messages_and_fast_chat_settings(tmp_path: Path) -> None:
     assert cfg.fast_chat.window_sec == 10
     assert cfg.fast_chat.pause_sec == 3
     assert cfg.fast_chat.max_queue == 5
+    assert cfg.fast_chat.max_backlog_sec == 3.0
 
     path = tmp_path / "config.json"
     store = ConfigStore(path)
@@ -187,7 +188,7 @@ def test_all_messages_and_fast_chat_settings(tmp_path: Path) -> None:
     updated = store.update(
         {
             "all_messages": {"enabled": True},
-            "fast_chat": {"threshold": 8, "pause_sec": 4},
+            "fast_chat": {"threshold": 8, "pause_sec": 4, "max_backlog_sec": 4.5},
         }
     )
     assert updated.all_messages.enabled is True
@@ -197,16 +198,20 @@ def test_all_messages_and_fast_chat_settings(tmp_path: Path) -> None:
         "window_sec": 10,
         "pause_sec": 4,
         "max_queue": 5,
+        "max_backlog_sec": 4.5,
     }
     reloaded = ConfigStore(path).get()
     assert reloaded.all_messages.enabled is True
     assert reloaded.fast_chat.threshold == 8 and reloaded.fast_chat.pause_sec == 4
+    assert reloaded.fast_chat.max_backlog_sec == 4.5
 
     for bad in (
         {"fast_chat": {"threshold": 0}},
         {"fast_chat": {"window_sec": 0}},
         {"fast_chat": {"pause_sec": -1}},
         {"fast_chat": {"max_queue": 0}},
+        {"fast_chat": {"max_backlog_sec": -1}},
+        {"fast_chat": {"max_backlog_sec": 121}},
     ):
         with pytest.raises(ValidationError):
             store.update(bad)
@@ -219,6 +224,7 @@ def test_all_messages_and_fast_chat_settings(tmp_path: Path) -> None:
         "window_sec": 10,
         "pause_sec": 3,
         "max_queue": 5,
+        "max_backlog_sec": 3.0,
     }
 
 

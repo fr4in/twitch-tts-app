@@ -40,10 +40,21 @@ def effective_level(msg: ChatMessage, user_entry: UserEntry | None) -> str:
     return "all"
 
 
+_ROLE_TITLES = {
+    "all": "зритель без роли",
+    "subscriber": "подписчик",
+    "vip": "VIP",
+    "mod": "модератор",
+    "broadcaster": "стример",
+}
+
+
 def can_use_command(msg: ChatMessage, cfg: Config, user_entry: UserEntry | None) -> bool:
     if msg.is_broadcaster:
         return True
     if user_entry is not None:
+        return True
+    if cfg.allow_roles.all:
         return True
     role = dynamic_role(msg)
     return bool(getattr(cfg.allow_roles, role, False))
@@ -107,14 +118,22 @@ def evaluate_message(
         return Decision(accepted=False, reason="no_command", silent=True)
 
     if not accepts_without_command and not can_use_command(msg, cfg, user_entry):
+        role_title = _ROLE_TITLES.get(dynamic_role(msg), dynamic_role(msg))
+        reason_text = f"Нет доступа: {role_title}"
         if plain_all:
-            # В режиме «все сообщения» чужие роли без доступа пропускаем тихо,
-            # чтобы не забивать лог на каждый сообщение чата.
-            return Decision(accepted=False, reason="no_permission", silent=True)
+            # В режиме «все сообщения» чужие роли без доступа не озвучиваем;
+            # причина фиксируется в истории, а лог ограничивается по частоте.
+            return Decision(
+                accepted=False,
+                reason="no_permission",
+                silent=True,
+                reason_text=reason_text,
+            )
         return Decision(
             accepted=False,
             reason="no_permission",
             log_lines=[f"[бот] {nick}: нет прав на отправку команды, пропущено"],
+            reason_text=reason_text,
         )
 
     level = effective_level(msg, user_entry)
@@ -127,6 +146,7 @@ def evaluate_message(
             accepted=False,
             reason="cooldown",
             log_lines=[f"[бот] {nick}: кулдаун {remaining:.0f}с, пропущено"],
+            reason_text=f"Кулдаун: осталось {remaining:.0f} с",
         )
 
     args = text[len(command):].strip() if has_command else text.strip()

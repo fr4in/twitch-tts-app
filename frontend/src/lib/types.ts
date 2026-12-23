@@ -38,7 +38,7 @@ export interface Config {
   latency: { warn_enabled: boolean; warn_ms: number; show_after_each: boolean }
   special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
   all_messages: { enabled: boolean }
-  fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number }
+  fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number; max_backlog_sec: number }
   updates: { auto_check: boolean; auto_install: boolean }
   hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
   max_queue: number
@@ -87,6 +87,7 @@ export interface Job {
   speak_text?: string
   status: 'queued' | 'synthesizing' | 'ready' | 'playing' | 'done' | 'skipped' | 'error'
   error: string | null
+  skip_reason?: string | null
   fallback_from?: string | null
   fallback_voice?: string | null
   fallback_error?: string | null

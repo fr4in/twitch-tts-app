@@ -76,6 +76,10 @@ class PiperEngine:
             self._loaded[key] = voice
             return voice
 
+    def warmup(self, voice_id: str) -> None:
+        """Загрузить и прогреть голос Piper, чтобы первая фраза не ждала загрузки."""
+        self._get_voice(voice_id)
+
     def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
         from piper_tts import SynthesisConfig
 

@@ -105,15 +105,22 @@ class SupertonicEngine:
                 audio = (audio / peak) * 0.9
             yield float_to_pcm16_mono(audio, rate, OUTPUT_RATE)
 
-    def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
+    def warmup(self) -> None:
+        """Заранее загрузить модель и прогреть первый синтез (в фоне при старте)."""
         self._ensure_loaded()
-        if not self._warmed:
+        with self._lock:
+            if self._warmed:
+                return
             self._warmed = True
             voices = self.available_voices()
-            if voices:
-                try:
-                    for _ in self._synthesize_impl("Привет", voices[0], threading.Event()):
-                        pass
-                except Exception:
+            if not voices:
+                return
+            try:
+                for _ in self._synthesize_impl("Привет", voices[0], threading.Event()):
                     pass
+            except Exception:  # noqa: BLE001
+                pass
+
+    def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
+        self.warmup()
         yield from self._synthesize_impl(text, voice_id, stop_event)

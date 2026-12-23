@@ -209,6 +209,25 @@ class VoiceRegistry:
             return "f1"
         return sorted(local)[0]
 
+    def warmup_local_voices(self, preferred: str = "", fallback: str = "") -> list[str]:
+        """Фоновый прогрев Supertonic и выбранных Piper-голосов; ошибки не критичны."""
+        warmed: list[str] = []
+        try:
+            self.supertonic.warmup()
+            warmed.append("supertonic")
+        except Exception:  # noqa: BLE001
+            pass
+        piper_aliases = set(self.piper.available_voices())
+        for candidate in (preferred, fallback):
+            alias = normalize_voice_alias(candidate)
+            if alias and alias in piper_aliases and alias not in warmed:
+                try:
+                    self.piper.warmup(alias)
+                    warmed.append(alias)
+                except Exception:  # noqa: BLE001
+                    pass
+        return warmed
+
     def resolve(self, alias: str | None) -> VoiceInfo | None:
         canonical = normalize_voice_alias(alias)
         if not canonical:

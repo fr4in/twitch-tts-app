@@ -10,8 +10,8 @@ from collections import OrderedDict, deque
 from typing import Any, Callable
 
 from .config import ConfigStore
-from .models import TtsJob
-from .rules import evaluate_message
+from .models import ChatMessage, Decision, TtsJob
+from .rules import effective_level, evaluate_message
 from .tts.audio import play_pcm
 from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
@@ -29,6 +29,35 @@ FAST_CHAT_LOG_INTERVAL = 5.0
 SYNTH_ERROR_WINDOW = 60.0
 SYNTH_ERROR_LIMIT = 3
 WORKER_JOIN_TIMEOUT = 2.0
+ESTIMATED_SPEECH_MS_PER_CHAR = 90.0
+MIN_ESTIMATED_SPEECH_MS = 1000.0
+MAX_ESTIMATED_SPEECH_MS = 15000.0
+STALE_GRACE_MS = 2000.0
+SKIP_REASON_MANUAL = "Пропуск вручную"
+SKIP_REASON_BOT_STOPPED = "Бот остановлен"
+SKIP_REASON_EMERGENCY_STOP = "Аварийная остановка"
+SKIP_REASON_CANCELLED = "Отменено"
+SKIP_REASON_EMPTY_AUDIO = "Синтез не дал звука"
+SKIP_REASON_PLAYBACK_INTERRUPTED = "Воспроизведение прервано"
+
+
+def _estimate_speech_ms(text: str) -> float:
+    estimated = len(text or "") * ESTIMATED_SPEECH_MS_PER_CHAR
+    return float(max(MIN_ESTIMATED_SPEECH_MS, min(MAX_ESTIMATED_SPEECH_MS, estimated)))
+
+
+def _stale_skip_reason(entry: dict[str, Any], cfg: Any, now: float) -> str | None:
+    fast = cfg.fast_chat
+    if not fast.enabled:
+        return None
+    limit_ms = float(fast.max_backlog_sec or 0.0) * 1000.0
+    if limit_ms <= 0:
+        return None
+    created_at = float(entry.get("created_at") or now)
+    age_ms = max(0.0, (now - created_at) * 1000.0)
+    if age_ms > limit_ms + STALE_GRACE_MS:
+        return f"Устарело: ожидание {age_ms / 1000.0:.1f} с"
+    return None
 
 
 class PipelineState:
@@ -61,8 +90,60 @@ class PipelineState:
     def add_job(self, job_id: str, entry: dict[str, Any], cancel_event: threading.Event) -> None:
         with self._jobs_lock:
             self.jobs[job_id] = entry
-            self._cancel_events[job_id] = cancel_event
+            if entry.get("status") in TERMINAL_STATUSES:
+                self._cancel_events.pop(job_id, None)
+                self._timing_marks.pop(job_id, None)
+            else:
+                self._cancel_events[job_id] = cancel_event
             self.trim_jobs_locked()
+
+    def mark_skipped(
+        self, job_id: str, reason: str, *, only_active: bool = True
+    ) -> bool:
+        with self._jobs_lock:
+            entry = self.jobs.get(job_id)
+            if entry is None:
+                return False
+            if only_active and entry.get("status") not in ACTIVE_STATUSES:
+                return False
+            entry["status"] = "skipped"
+            entry["skip_reason"] = reason
+            entry["updated_at"] = time.time()
+            self._cancel_events.pop(job_id, None)
+            self._timing_marks.pop(job_id, None)
+            return True
+
+    def active_count(self) -> int:
+        with self._jobs_lock:
+            return sum(
+                1 for entry in self.jobs.values() if entry.get("status") in ACTIVE_STATUSES
+            )
+
+    def estimated_backlog_ms(self, now: float | None = None) -> float:
+        """Оценка времени до старта новой фразы: текущая + готовые + очередь генерации."""
+        now = time.time() if now is None else float(now)
+        with self._jobs_lock:
+            entries = list(self.jobs.values())
+            has_active_playback = any(
+                entry.get("status") in ("playing", "ready") for entry in entries
+            )
+            total = 0.0
+            for entry in entries:
+                status = entry.get("status")
+                if status == "playing":
+                    duration = max(0.0, float(entry.get("duration_ms") or 0.0))
+                    started = entry.get("play_started_at")
+                    if started is not None:
+                        elapsed = max(0.0, (now - float(started)) * 1000.0)
+                        total += max(0.0, duration - elapsed)
+                    else:
+                        total += duration
+                elif status == "ready":
+                    total += max(0.0, float(entry.get("duration_ms") or 0.0))
+                elif status in ("queued", "synthesizing") and has_active_playback:
+                    text = str(entry.get("speak_text") or entry.get("text") or "")
+                    total += _estimate_speech_ms(text)
+            return total
 
     def update_job(self, job_id: str, fields: dict[str, Any]) -> bool:
         with self._jobs_lock:
@@ -226,6 +307,8 @@ class TtsPipeline:
         self._fast_chat_times: deque[float] = deque()
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
+        self._permission_skips = 0
+        self._permission_skip_last_log_at = 0.0
         self._last_voiced_at: float | None = None
         self._synthesis_lock = threading.Lock()
         self._synthesis_error_times: deque[float] = deque()
@@ -295,6 +378,8 @@ class TtsPipeline:
         self._fast_chat_times.clear()
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
+        self._permission_skips = 0
+        self._permission_skip_last_log_at = 0.0
         self._last_voiced_at = None
         with self._synthesis_lock:
             self._synthesis_error_times.clear()
@@ -313,6 +398,70 @@ class TtsPipeline:
             self._fast_chat_last_log_at = event_time
             self._fast_chat_skips = 0
             self._publish_status()
+
+    def _log_permission_skip(self, event_time: float) -> None:
+        self._permission_skips += 1
+        if (
+            self._permission_skip_last_log_at <= 0.0
+            or event_time - self._permission_skip_last_log_at >= FAST_CHAT_LOG_INTERVAL
+        ):
+            self.log.info(
+                "[бот] нет доступа (роль не включена в настройках): пропущено %d сообщений",
+                self._permission_skips,
+            )
+            self._permission_skip_last_log_at = event_time
+            self._permission_skips = 0
+
+    def _record_skipped_job(
+        self,
+        msg: ChatMessage,
+        decision: Decision | None,
+        event_time: float,
+        reason: str,
+        *,
+        user_entry: Any = None,
+    ) -> str:
+        job_id = msg.message_id or uuid.uuid4().hex[:12]
+        text = (
+            decision.tts_text
+            if decision is not None and decision.tts_text
+            else msg.text
+        )
+        speak_text = (
+            decision.speak_text
+            if decision is not None and decision.speak_text
+            else text
+        )
+        level = (
+            decision.level
+            if decision is not None and decision.level
+            else effective_level(msg, user_entry)
+        )
+        entry = {
+            "id": job_id,
+            "message_id": msg.message_id,
+            "nick": msg.nick,
+            "display_name": msg.display_name,
+            "level": level,
+            "voice": decision.voice if decision is not None else "",
+            "text": text,
+            "speak_text": speak_text,
+            "status": "skipped",
+            "skip_reason": reason,
+            "error": None,
+            "engine": None,
+            "timings": None,
+            "created_at": event_time,
+            "updated_at": event_time,
+        }
+        self.state.add_job(job_id, entry, threading.Event())
+        return job_id
+
+    def _skip_job(self, job_id: str, reason: str, *, publish: bool = True) -> bool:
+        changed = self.state.mark_skipped(job_id, reason)
+        if changed and publish:
+            self._publish_jobs()
+        return changed
 
     def handle_chat_event(
         self,
@@ -347,10 +496,22 @@ class TtsPipeline:
         )
         for line in decision.log_lines:
             self.log.info(line)
+        event_time = float(received_at) if received_at is not None else time.time()
         if not decision.accepted:
+            if cfg.all_messages.enabled and decision.reason in ("cooldown", "no_permission"):
+                reason = decision.reason_text or (
+                    "Кулдаун" if decision.reason == "cooldown" else "Нет доступа"
+                )
+                self.stats["skipped"] += 1
+                self._record_skipped_job(
+                    msg, decision, event_time, reason, user_entry=user_entry
+                )
+                if decision.reason == "no_permission":
+                    self._log_permission_skip(event_time)
+                self._publish_jobs()
+                self._publish_status()
             return
 
-        event_time = float(received_at) if received_at is not None else time.time()
         effective_limit = cfg.max_queue
         fast_mode = False
         fast_cfg = cfg.fast_chat
@@ -369,14 +530,43 @@ class TtsPipeline:
                     and event_time - self._last_voiced_at < pause
                 ):
                     self._skip_fast_message(event_time)
+                    self._record_skipped_job(
+                        msg,
+                        decision,
+                        event_time,
+                        f"Быстрый чат: пауза {pause:g} с",
+                        user_entry=user_entry,
+                    )
+                    self._publish_jobs()
+                    return
+            max_backlog_sec = float(fast_cfg.max_backlog_sec or 0.0)
+            if max_backlog_sec > 0:
+                backlog_ms = self.state.estimated_backlog_ms()
+                if backlog_ms > max_backlog_sec * 1000.0:
+                    self._skip_fast_message(event_time)
+                    self._record_skipped_job(
+                        msg,
+                        decision,
+                        event_time,
+                        f"Быстрый чат: отставание {backlog_ms / 1000.0:.1f} с",
+                        user_entry=user_entry,
+                    )
+                    self._publish_jobs()
                     return
         elif self._fast_chat_times:
             self._fast_chat_times.clear()
 
-        pending = self.gen_queue.qsize() + self.play_queue.qsize()
+        pending = self.state.active_count()
         if pending >= effective_limit:
             if fast_mode:
                 self._skip_fast_message(event_time)
+                self._record_skipped_job(
+                    msg,
+                    decision,
+                    event_time,
+                    f"Быстрый чат: очередь заполнена ({effective_limit})",
+                    user_entry=user_entry,
+                )
             else:
                 self.stats["skipped"] += 1
                 self.log.info(
@@ -384,7 +574,15 @@ class TtsPipeline:
                     msg.nick,
                     effective_limit,
                 )
+                self._record_skipped_job(
+                    msg,
+                    decision,
+                    event_time,
+                    f"Очередь переполнена ({effective_limit})",
+                    user_entry=user_entry,
+                )
                 self._publish_status()
+            self._publish_jobs()
             return
 
         now = event_time
@@ -413,6 +611,7 @@ class TtsPipeline:
             "text": decision.tts_text,
             "speak_text": decision.speak_text,
             "status": "queued",
+            "skip_reason": None,
             "error": None,
             "engine": None,
             "timings": None,
@@ -537,7 +736,7 @@ class TtsPipeline:
             if job is None:
                 break
             if job.cancel_event.is_set():
-                self._update_job(job.id, status="skipped")
+                self._skip_job(job.id, SKIP_REASON_CANCELLED)
                 continue
             self._update_job(job.id, status="synthesizing")
             gen_started = time.time()
@@ -598,7 +797,10 @@ class TtsPipeline:
                 }
             synth_ms = (time.perf_counter() - synth_started) * 1000.0
             if job.cancel_event.is_set() or not pcm:
-                self._update_job(job.id, status="skipped")
+                reason = (
+                    SKIP_REASON_CANCELLED if job.cancel_event.is_set() else SKIP_REASON_EMPTY_AUDIO
+                )
+                self._skip_job(job.id, reason)
                 continue
             fx_started = time.perf_counter()
             pcm = self._process_audio(pcm)
@@ -606,6 +808,7 @@ class TtsPipeline:
             actual_voice = fallback_fields.get("fallback_voice") or job.voice
             actual_info = self.registry.resolve(actual_voice)
             engine = actual_info.engine if actual_info is not None else ""
+            duration_ms = max(0, int(round((len(pcm) / 2.0 / OUTPUT_RATE) * 1000.0)))
             self.state.set_timing_marks(
                 job.id,
                 {
@@ -616,7 +819,7 @@ class TtsPipeline:
                     "engine": engine,
                 },
             )
-            self._update_job(job.id, status="ready", **fallback_fields)
+            self._update_job(job.id, status="ready", duration_ms=duration_ms, **fallback_fields)
             self.play_queue.put((job.id, pcm))
 
     def _store_overlay_audio(self, job_id: str, wav: bytes) -> None:
@@ -641,10 +844,14 @@ class TtsPipeline:
             entry, cancel = self.state.get_job_and_cancel(job_id)
             if entry is None or cancel is None or cancel.is_set():
                 if entry is not None:
-                    self._update_job(job_id, status="skipped")
+                    self._skip_job(job_id, SKIP_REASON_CANCELLED)
                 continue
             cfg = self.store.get()
             dispatch_at = time.time()
+            stale_reason = _stale_skip_reason(entry, cfg, dispatch_at)
+            if stale_reason is not None:
+                self._skip_job(job_id, stale_reason)
+                continue
             marks, job_entry = self.state.pop_timing_marks_and_entry(job_id)
             engine = str(marks.get("engine") or "")
             timings: dict[str, Any] = {}
@@ -712,7 +919,7 @@ class TtsPipeline:
                     self.log.info("[озвучка] ✓ %s: %s", job_info.get("nick", ""), job_info.get("text", ""))
                     self._update_job(job_id, status="done")
                 else:
-                    self._update_job(job_id, status="skipped")
+                    self._skip_job(job_id, SKIP_REASON_PLAYBACK_INTERRUPTED)
             except Exception as exc:  # noqa: BLE001
                 self.stats["errors"] += 1
                 self.log.error("[звук] ошибка воспроизведения: %s", exc)
@@ -721,7 +928,7 @@ class TtsPipeline:
                 self.state.current_play_job = None
                 self._publish_status()
 
-    def skip(self, announce: bool = True) -> None:
+    def skip(self, announce: bool = True, reason: str = SKIP_REASON_MANUAL) -> None:
         active_ids = self.state.cancel_active_events()
         drained: list[str] = []
         for q in (self.gen_queue, self.play_queue):
@@ -734,11 +941,12 @@ class TtsPipeline:
                     # вернуть sentinel не нужно: он означает остановку воркеров
                     continue
                 drained.append(item.id if hasattr(item, "id") else item[0])
+        skipped = 0
         for job_id in set(active_ids) | set(drained):
-            if not self.state.is_terminal(job_id):
-                self.state.update_job(job_id, {"status": "skipped"})
+            if self.state.mark_skipped(job_id, reason):
+                skipped += 1
         if active_ids or drained:
-            self.stats["skipped"] += len(set(active_ids) | set(drained))
+            self.stats["skipped"] += skipped
             if announce:
                 self.log.info("[бот] ⊘ пропуск: очередь очищена")
         self.state.current_play_job = None

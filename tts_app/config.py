@@ -83,6 +83,7 @@ class FastChatConfig(BaseModel):
     window_sec: int = Field(default=10, ge=1, le=300)
     pause_sec: int = Field(default=3, ge=0, le=120)
     max_queue: int = Field(default=5, ge=1, le=500)
+    max_backlog_sec: float = Field(default=3.0, ge=0, le=120)
 
 
 class NickPrefixConfig(BaseModel):

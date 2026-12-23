@@ -310,6 +310,7 @@ def run_main(argv: list[str] | None = None) -> int:
 
     hotkeys = _setup_hotkeys(service)
     service.log.info("[app] Twitch TTS %s запущен: %s", __version__, url)
+    service.start_local_warmup()
     if cfg.updates.auto_check or cfg.updates.auto_install:
         try:
             service.update_manager.check()

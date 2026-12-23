@@ -111,7 +111,7 @@
               <tr class="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]">
                 <td class="whitespace-nowrap px-4 py-2.5 tabular-nums text-zinc-500">{formatTime(job.created_at)}</td>
                 <td class="px-4 py-2.5 font-medium text-zinc-200">{job.nick}</td>
-                <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice}</td>
+                <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice || '—'}</td>
                 <td class="max-w-md px-4 py-2.5">
                   <p class="truncate text-zinc-300" title={job.text}>{job.text}</p>
                   {#if job.error}
@@ -123,8 +123,11 @@
                     </p>
                   {/if}
                 </td>
-                <td class="whitespace-nowrap px-4 py-2.5">
+                <td class="max-w-[240px] px-4 py-2.5 align-top">
                   <span class="chip chip-{jobTone(job.status)}">{STATUS_LABELS[job.status] || job.status}</span>
+                  {#if job.skip_reason}
+                    <p class="mt-1 text-[11px] leading-snug text-zinc-500" title={job.skip_reason}>{job.skip_reason}</p>
+                  {/if}
                   {#if job.timings}
                     <p
                       class="mt-1 flex items-center gap-1 text-[11px] tabular-nums {latencyColorClass(job.timings.total_ms)}"

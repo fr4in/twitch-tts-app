@@ -8,6 +8,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore
+from .pipeline import SKIP_REASON_BOT_STOPPED, SKIP_REASON_EMERGENCY_STOP
 from .twitch.auth import (
     DEVICE_IDLE_STATUS,
     AuthError,
@@ -411,7 +412,7 @@ class TwitchRunner:
     async def stop_bot(self) -> None:
         was_running = self._bot_running() or self.bot_state not in ("stopped",)
         await self._stop_twitch_task()
-        self._skip(announce=False)
+        self._skip(announce=False, reason=SKIP_REASON_BOT_STOPPED)
         self._reset_chat_guards()
         self._eventsub_state = "stopped"
         self._eventsub_message = ""
@@ -586,7 +587,7 @@ class TwitchRunner:
             await self._stop_twitch_task()
         except Exception as exc:  # noqa: BLE001
             self.log.warning("[бот] ошибка остановки задач при аварийной остановке: %s", exc)
-        self._skip(announce=False)
+        self._skip(announce=False, reason=SKIP_REASON_EMERGENCY_STOP)
         self._eventsub_state = "stopped"
         self._eventsub_message = ""
         self._irc_state = "stopped"

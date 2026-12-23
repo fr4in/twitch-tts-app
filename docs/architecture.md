@@ -61,7 +61,7 @@ flowchart LR
 
 - **Asyncio-loop:** FastAPI/uvicorn, SSE-подписки, EventSub, IRC, OAuth, фоновое продление токена, обновления.
 - **Потоки:** генерация (`tts-generation`) и воспроизведение (`tts-playback`), пул `asyncio.to_thread` для блокирующих вызовов API.
-- **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры и overlay-аудио; `TTSService` связывает их и публикует события.
+- **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры, ограничение отставания воспроизведения, причины пропусков и overlay-аудио; `TTSService` связывает их и публикует события. Фоновый прогрев локальных голосов выполняется при старте приложения.
 - **Общие данные:** `PipelineState._jobs_lock` (`threading.RLock`) защищает `jobs`, `_cancel_events` и `_timing_marks`; `stats` — общий словарь без отдельного lock; очереди `gen_queue`/`play_queue` потокобезопасны (`queue.Queue`), overlay-аудио защищено отдельным `_overlay_lock`; события идут через `EventBus` (SSE).
 - **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TwitchRunner._recompute_bot_state`.
 - **Остановка и аварийный режим:** `TTSService.shutdown()` останавливает бота, затем воркеры и только потом закрывает SQLite. `TtsPipeline` при частых ошибках синтеза вызывает узкий callback через `TTSService._request_emergency_stop` → `TwitchRunner.request_emergency_stop`, который планирует `TwitchRunner.emergency_stop` в event loop без удержания `_jobs_lock`.

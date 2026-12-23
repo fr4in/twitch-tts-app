@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -12,7 +13,7 @@ from .config import Config, ConfigStore, public_config_dict
 from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
-from .pipeline import ACTIVE_STATUSES, TtsPipeline
+from .pipeline import ACTIVE_STATUSES, SKIP_REASON_MANUAL, TtsPipeline
 from .providers_facade import ProviderFacade
 from .secrets import load_or_create_api_token
 from .tts.audio import list_output_devices
@@ -263,6 +264,23 @@ class TTSService:
         self._start_workers()
         self._twitch.start_token_keepalive()
         await self._auto_start()
+
+    def start_local_warmup(self) -> None:
+        """Запустить фоновый прогрев локальных голосов, не блокируя старт приложения."""
+
+        def _run() -> None:
+            try:
+                cfg = self.store.get()
+                fallback = self.cloud_store.get().fallback_voice
+                warmed = self.registry.warmup_local_voices(cfg.default_voice, fallback)
+                if warmed:
+                    self.log.info(
+                        "[озвучка] локальные голоса прогреты: %s", ", ".join(warmed)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[озвучка] прогрев локальных голосов не удался: %s", exc)
+
+        threading.Thread(target=_run, name="tts-warmup", daemon=True).start()
 
     async def shutdown(self) -> None:
         await self._stop_token_keepalive()
@@ -554,8 +572,8 @@ class TTSService:
     def _playback_loop(self) -> None:
         self._pipeline._playback_loop()
 
-    def skip(self, announce: bool = True) -> None:
-        self._pipeline.skip(announce=announce)
+    def skip(self, announce: bool = True, reason: str = SKIP_REASON_MANUAL) -> None:
+        self._pipeline.skip(announce=announce, reason=reason)
 
     def overlay_played(self, job_id: str) -> None:
         self._pipeline.overlay_played(job_id)

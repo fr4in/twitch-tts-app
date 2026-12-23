@@ -59,6 +59,8 @@
   let modalOpen = $state(false)
   let editing = $state(false)
   let saving = $state(false)
+  let deleteTarget = $state<UserEntry | null>(null)
+  let deleting = $state(false)
   let search = $state('')
   let form = $state<UserEntry>({
     nick: '',
@@ -206,13 +208,22 @@
     }
   }
 
-  async function remove(user: UserEntry): Promise<void> {
-    if (!window.confirm(`Удалить ${user.nick} из whitelist?`)) return
+  function askRemove(user: UserEntry): void {
+    deleteTarget = user
+  }
+
+  async function confirmRemove(): Promise<void> {
+    const user = deleteTarget
+    if (!user) return
+    deleting = true
     try {
       await app.deleteUser(user.nick)
+      deleteTarget = null
       app.toast('Пользователь удалён', 'success')
     } catch (error) {
       app.toast(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      deleting = false
     }
   }
 </script>
@@ -373,7 +384,7 @@
                     <button type="button" class="btn btn-ghost btn-icon" title="Изменить" onclick={() => openEdit(user)}>
                       <Pencil size={15} />
                     </button>
-                    <button type="button" class="btn btn-ghost btn-icon text-rose-300" title="Удалить" onclick={() => remove(user)}>
+                    <button type="button" class="btn btn-ghost btn-icon text-rose-300" title="Удалить" onclick={() => askRemove(user)}>
                       <Trash2 size={15} />
                     </button>
                   </div>
@@ -459,5 +470,40 @@
         <button type="submit" class="btn btn-primary" disabled={saving}>{saving ? 'Сохранение…' : 'Сохранить'}</button>
       </div>
     </form>
+  </Modal>
+{/if}
+
+{#if deleteTarget}
+  <Modal
+    title="Удалить пользователя?"
+    onclose={() => {
+      if (!deleting) deleteTarget = null
+    }}
+  >
+    <div class="flex flex-col gap-4">
+      <p class="text-[13px] leading-relaxed text-zinc-300">
+        Удалить <span class="font-medium text-zinc-100">{deleteTarget.nick}</span> из whitelist?
+        Персональный голос, префикс «ник пишет:» и запрет озвучки для этого пользователя будут потеряны.
+      </p>
+      <div class="flex justify-end gap-2 pt-1">
+        <button
+          type="button"
+          class="btn btn-ghost"
+          disabled={deleting}
+          onclick={() => (deleteTarget = null)}
+        >
+          Отмена
+        </button>
+        <button
+          type="button"
+          class="btn btn-danger"
+          disabled={deleting}
+          onclick={confirmRemove}
+        >
+          <Trash2 size={14} />
+          {deleting ? 'Удаление…' : 'Удалить'}
+        </button>
+      </div>
+    </div>
   </Modal>
 {/if}

@@ -15,7 +15,9 @@
     X,
     Copy,
     Terminal,
+    ArrowRight,
   } from '@lucide/svelte'
+  import { tick } from 'svelte'
   import CloudVoiceCard from '../components/CloudVoiceCard.svelte'
   import FishVoiceSettings from '../components/FishVoiceSettings.svelte'
   import SupertonicVoiceSettings from '../components/SupertonicVoiceSettings.svelte'
@@ -253,8 +255,7 @@
     }
     for (const engine of ENGINE_ORDER.slice(2)) {
       const rows = visibleRows.filter((row) => row.engine === engine)
-      const fishAdd = engine === 'fish' && showEmptyCloud('fish')
-      if (rows.length > 0 || fishAdd || showEmptyCloud(engine)) {
+      if (rows.length > 0 || showEmptyCloud(engine)) {
         groups.push({ key: engine, kind: 'cloud', title: providerName(engine), rows })
       }
     }
@@ -262,6 +263,10 @@
   })
 
   const configuredCount = $derived(app.providers.filter((provider) => provider.configured).length)
+  const showFishAdd = $derived(
+    Boolean(app.providers.find((provider) => provider.id === 'fish')?.configured) &&
+      (activeServiceKey === 'all' || activeServiceKey === 'fish'),
+  )
   const models = $derived(app.modelsStatus)
   const missingModelsCount = $derived(
     (models?.missing_supertonic.length ?? 0) + (models?.missing_piper.length ?? 0),
@@ -318,6 +323,15 @@
     } finally {
       checkingAlias = null
     }
+  }
+
+  async function openProviderSettings(): Promise<void> {
+    app.navigate('settings')
+    await tick()
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    document
+      .getElementById('settings-connections')
+      ?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' })
   }
 
   async function addFishVoice(): Promise<void> {
@@ -518,11 +532,53 @@
           <span class="ml-1 opacity-60">{chip.count}</span>
         </button>
       {/each}
-      <span class="ml-auto text-[11px] tabular-nums text-zinc-500">
-        Показано {visibleRows.length} из {allRows.length}
-      </span>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <button type="button" class="btn btn-ghost btn-sm" onclick={openProviderSettings}>
+          Настроить ключи и провайдеров <ArrowRight size={13} />
+        </button>
+        <span class="text-[11px] tabular-nums text-zinc-500">
+          Показано {visibleRows.length} из {allRows.length}
+        </span>
+      </div>
     </div>
   </section>
+
+  {#if showFishAdd}
+    <section class="card flex flex-col gap-3 p-4">
+      <div>
+        <p class="text-[13px] font-medium text-zinc-200">Добавить голос из каталога Fish Audio</p>
+        <p class="mt-0.5 text-[11.5px] text-zinc-500">
+          Укажите понятное имя и reference_id модели из каталога Fish (24–32 шестнадцатеричных знака).
+          Свои модели аккаунта подтягиваются кнопкой «Обновить голоса» в настройках облачных TTS.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-end gap-2">
+        <div class="min-w-[180px] flex-1">
+          <label class="label mb-1.5 block" for="fish-voice-name">Имя голоса</label>
+          <input id="fish-voice-name" class="input" bind:value={fishName} placeholder="например, Стример" maxlength="60" />
+        </div>
+        <div class="min-w-[260px] flex-[2]">
+          <label class="label mb-1.5 block" for="fish-voice-id">reference_id</label>
+          <input
+            id="fish-voice-id"
+            class="input mono"
+            bind:value={fishId}
+            placeholder="7f92f8afb8ec43bf81429cc1c9199cb1"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <button type="button" class="btn btn-primary btn-sm h-10" disabled={fishAdding} onclick={addFishVoice}>
+          {#if fishAdding}
+            <LoaderCircle size={14} class="animate-spin" />
+          {:else}
+            <Plus size={14} />
+          {/if}
+          Добавить
+        </button>
+      </div>
+    </section>
+  {/if}
 
   {#if viewMode === 'list'}
     {#if visibleRows.length > 0}
@@ -647,43 +703,6 @@
             <span class="chip chip-gray mono">{providerModel(group.key)}</span>
           {/if}
         </div>
-
-        {#if group.kind === 'cloud' && group.key === 'fish'}
-          <div class="card mb-3 flex flex-col gap-3 p-4">
-            <div>
-              <p class="text-[13px] font-medium text-zinc-200">Добавить голос из каталога Fish Audio</p>
-              <p class="mt-0.5 text-[11.5px] text-zinc-500">
-                Укажите понятное имя и reference_id модели из каталога Fish (24–32 шестнадцатеричных знака).
-                Свои модели аккаунта подтягиваются кнопкой «Обновить голоса» в настройках облачных TTS.
-              </p>
-            </div>
-            <div class="flex flex-wrap items-end gap-2">
-              <div class="min-w-[180px] flex-1">
-                <label class="label mb-1.5 block" for="fish-voice-name">Имя голоса</label>
-                <input id="fish-voice-name" class="input" bind:value={fishName} placeholder="например, Стример" maxlength="60" />
-              </div>
-              <div class="min-w-[260px] flex-[2]">
-                <label class="label mb-1.5 block" for="fish-voice-id">reference_id</label>
-                <input
-                  id="fish-voice-id"
-                  class="input mono"
-                  bind:value={fishId}
-                  placeholder="7f92f8afb8ec43bf81429cc1c9199cb1"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-              </div>
-              <button type="button" class="btn btn-primary btn-sm h-10" disabled={fishAdding} onclick={addFishVoice}>
-                {#if fishAdding}
-                  <LoaderCircle size={14} class="animate-spin" />
-                {:else}
-                  <Plus size={14} />
-                {/if}
-                Добавить
-              </button>
-            </div>
-          </div>
-        {/if}
 
         {#if group.rows.length === 0}
           <div class="card p-5 text-center text-[13px] text-zinc-500">

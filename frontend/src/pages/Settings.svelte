@@ -348,27 +348,29 @@
 
 <div class="mx-auto flex max-w-4xl flex-col gap-4 pb-24">
     <nav
-      class="sticky top-0 z-20 -mx-1 flex flex-wrap gap-1.5 rounded-2xl border border-white/[0.06] bg-[#0b0b0f]/90 p-1.5 backdrop-blur"
+      class="sticky top-0 z-20 -mx-4 -mt-4 mb-1 border-b border-white/[0.08] bg-[var(--bg)] px-4 py-2 sm:-mx-6 sm:-mt-5 sm:px-6"
       aria-label="Быстрый переход по разделам настроек"
     >
-      {#each [
-        { id: 'settings-chat', label: 'Общее и чат' },
-        { id: 'settings-sound', label: 'Звук и голоса' },
-        { id: 'settings-connections', label: 'Подключения' },
-        { id: 'settings-app', label: 'Приложение' },
-      ] as item (item.id)}
-        <button
-          type="button"
-          class="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-[12px] text-zinc-300 transition-colors hover:border-[#9146ff]/40 hover:bg-white/[0.06] hover:text-white"
-          onclick={() => scrollToSection(item.id)}
-        >
-          {item.label}
-        </button>
-      {/each}
+      <div class="mx-auto flex max-w-4xl flex-wrap gap-1.5">
+        {#each [
+          { id: 'settings-chat', label: 'Общее и чат' },
+          { id: 'settings-sound', label: 'Звук и голоса' },
+          { id: 'settings-connections', label: 'Подключения' },
+          { id: 'settings-app', label: 'Приложение' },
+        ] as item (item.id)}
+          <button
+            type="button"
+            class="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-[12px] text-zinc-300 transition-colors hover:border-[#9146ff]/40 hover:bg-white/[0.06] hover:text-white"
+            onclick={() => scrollToSection(item.id)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
     </nav>
 
     <!-- Канал и команда -->
-    <section id="settings-chat" class="card scroll-mt-20 p-5">
+    <section id="settings-chat" class="card scroll-mt-16 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-[#9146ff]/15 text-[#c4a7ff]">
           <Radio size={17} />
@@ -778,7 +780,7 @@
     </section>
 
     <!-- Аудио -->
-    <section id="settings-sound" class="card scroll-mt-20 p-5">
+    <section id="settings-sound" class="card scroll-mt-16 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-400/10 text-sky-300">
           <Volume2 size={17} />
@@ -944,8 +946,17 @@
       </p>
     </section>
 
+    <div
+      id="settings-connections"
+      class="flex scroll-mt-16 items-center gap-3 pt-2 text-[11px] uppercase tracking-wider text-zinc-500"
+    >
+      <span class="font-medium">Подключения</span>
+      <span class="h-px flex-1 bg-white/[0.08]"></span>
+      <span class="normal-case tracking-normal text-zinc-600">сохраняются сразу, без кнопки внизу</span>
+    </div>
+
     <!-- Облачные TTS -->
-    <section id="settings-connections" class="card scroll-mt-20 p-5">
+    <section class="card p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-400/10 text-indigo-300">
           <Cloud size={17} />
@@ -989,7 +1000,7 @@
               {#if extraScopes.length > 0}
                 <p class="mt-1 text-[11.5px] leading-relaxed text-amber-300/90">
                   В этом токене ещё {extraScopes.length} {pluralize(extraScopes.length, 'лишнее право', 'лишних права', 'лишних прав')} — он скопирован из другого приложения
-                  (например, Twitch AI Moderator). Twitch TTS их не запрашивает и не использует:
+                  (например, Twitch AI Moderator). Twitch TTS работает только с правами выше:
                   нажмите «Выйти», затем «Войти с Twitch» — новый токен получит только
                   <span class="mono">{requiredScopes.join(', ')}</span>.
                 </p>
@@ -1162,7 +1173,7 @@
     </section>
 
     <!-- Хоткеи -->
-    <section id="settings-app" class="card scroll-mt-20 p-5">
+    <section id="settings-app" class="card scroll-mt-16 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/10 text-amber-300">
           <Keyboard size={17} />

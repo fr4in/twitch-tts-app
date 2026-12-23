@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Search, ArrowDownToLine, Terminal } from '@lucide/svelte'
+  import { Search, ArrowDownToLine, Terminal, X } from '@lucide/svelte'
   import Toggle from '../components/Toggle.svelte'
   import { app } from '../lib/state.svelte'
   import { pluralize } from '../lib/format'
@@ -30,7 +30,18 @@
   <div class="flex flex-wrap items-center gap-3">
     <div class="relative min-w-[220px] flex-1">
       <Search size={15} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
-      <input class="input pl-9" placeholder="Поиск по логу…" bind:value={query} />
+      <input class="input pl-9 pr-9" placeholder="Поиск по логу…" aria-label="Поиск по логу" bind:value={query} />
+      {#if query}
+        <button
+          type="button"
+          class="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1 text-zinc-500 hover:text-zinc-200"
+          title="Очистить поиск"
+          aria-label="Очистить поиск"
+          onclick={() => (query = '')}
+        >
+          <X size={14} />
+        </button>
+      {/if}
     </div>
     <label class="flex items-center gap-2 text-xs text-zinc-400">
       Автопрокрутка

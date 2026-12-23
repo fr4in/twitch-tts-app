@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Config, Status, UserEntry } from '../types'
+import type { AuthStatus, Config, Status, UserEntry } from '../types'
 import { api, subscribeEvents } from './api'
 
 describe('demo api', () => {
@@ -9,6 +9,10 @@ describe('demo api', () => {
     expect(status.channel).toBe('demo_channel')
     expect(status.running).toBe(false)
     expect(status.auth.authorized).toBe(true)
+
+    const auth = await api<AuthStatus>('/api/auth/status')
+    expect(auth.tokens.required_scopes).toEqual(['user:read:chat', 'chat:read'])
+    expect(auth.tokens.extra_scopes).toEqual([])
 
     const config = await api<Config>('/api/config')
     expect(config.channel).toBe('demo_channel')

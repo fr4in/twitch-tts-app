@@ -135,7 +135,7 @@
               <tr class="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]">
                 <td class="whitespace-nowrap px-4 py-2.5 tabular-nums text-zinc-500">{formatTime(job.created_at)}</td>
                 <td class="px-4 py-2.5 font-medium text-zinc-200">{job.nick}</td>
-                <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice || '—'}</td>
+                <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice ? voiceLabel(voices, job.voice) : '—'}</td>
                 <td class="max-w-md px-4 py-2.5">
                   <p class="truncate text-zinc-300" title={segmentsText(job.text_segments, job.text)}>
                     <MessageText text={job.text} segments={job.text_segments} />
@@ -145,7 +145,7 @@
                   {/if}
                   {#if job.fallback_from && job.fallback_voice}
                     <p class="mt-0.5 truncate text-[11.5px] text-amber-300/80" title={job.fallback_error || ''}>
-                      Резерв: {job.fallback_voice} (облачный {job.fallback_from} не ответил)
+                      Резерв: {voiceLabel(voices, job.fallback_voice)} (облачный {job.fallback_from} не ответил)
                     </p>
                   {/if}
                 </td>

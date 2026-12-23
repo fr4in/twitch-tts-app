@@ -367,6 +367,133 @@ def test_repeated_token_filter() -> None:
     assert different.accepted
 
 
+def test_repeated_phrase_filter() -> None:
+    cfg = make_cfg(skip_repeated_token=True, repeat_token_limit=3)
+    four = evaluate_message(
+        make_msg(text="!tts " + " ".join(["привет как дела"] * 4)),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not four.accepted and four.reason == "chat_filter"
+    assert four.reason_text == "Повтор фразы «привет как дела» (4 раза)"
+
+    three = evaluate_message(
+        make_msg(text="!tts Привет, как дела! привет как дела\u034f привет как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not three.accepted
+    assert three.reason_text == "Повтор фразы «привет как дела» (3 раза)"
+
+    embedded = evaluate_message(
+        make_msg(
+            text="!tts ну привет как дела привет как дела привет как дела пока"
+        ),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not embedded.accepted
+    assert embedded.reason_text == "Повтор фразы «привет как дела» (3 раза)"
+
+    two = evaluate_message(
+        make_msg(text="!tts привет как дела привет как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert two.accepted
+
+    cfg_two = make_cfg(skip_repeated_token=True, repeat_token_limit=2)
+    two_limited = evaluate_message(
+        make_msg(text="!tts привет как дела привет как дела"),
+        cfg_two,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not two_limited.accepted
+    assert two_limited.reason_text == "Повтор фразы «привет как дела» (2 раза)"
+
+
+def test_repeated_phrase_normalizes_long_phrase_reason() -> None:
+    cfg = make_cfg(skip_repeated_token=True, repeat_token_limit=3)
+    phrase = " ".join(f"слово{i}" for i in range(1, 15))
+    decision = evaluate_message(
+        make_msg(text="!tts " + " ".join([phrase] * 3)),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not decision.accepted
+    assert decision.reason_text is not None
+    assert decision.reason_text.startswith("Повтор фразы «")
+    assert decision.reason_text.endswith("…» (3 раза)")
+
+
+def test_consecutive_repeat_filter_normalizes_phrase_chain() -> None:
+    cfg = make_cfg(
+        skip_consecutive_repeats=True,
+        repeat_message_limit=2,
+        repeat_window_sec=30,
+    )
+    state = ChatFilterState()
+    assert normalize_message_text(
+        "привет как дела привет как дела"
+    ) == "привет как дела"
+    assert normalize_message_text(
+        "привет как дела привет как дела привет как дела"
+    ) == "привет как дела"
+
+    first = evaluate_message(
+        make_msg(text="!tts привет как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        filter_state=state,
+    )
+    assert first.accepted
+
+    second = evaluate_message(
+        make_msg(text="!tts привет как дела привет как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        101.0,
+        filter_state=state,
+    )
+    assert not second.accepted
+    assert second.reason_text == "Повтор сообщения подряд (2-й раз)"
+
+    third = evaluate_message(
+        make_msg(text="!tts привет как дела привет как дела привет как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        102.0,
+        filter_state=state,
+    )
+    assert not third.accepted
+    assert third.reason_text == "Повтор сообщения подряд (3-й раз)"
+
+
 def test_consecutive_repeat_filter_normalizes_series_and_window() -> None:
     cfg = make_cfg(
         skip_consecutive_repeats=True,
@@ -518,6 +645,38 @@ def test_pipeline_records_filter_skip_before_cooldown_and_does_not_consume_it(se
     filter_logs = [line for line in logs if "фильтр сообщений" in line]
     assert len(filter_logs) == 1
     assert "Только смайлы" in filter_logs[0]
+
+
+def test_pipeline_skips_repeated_phrase_and_logs_reason(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "fast_chat": {"enabled": False},
+            "chat_filters": {"skip_repeated_token": True, "repeat_token_limit": 3},
+        }
+    )
+    text = "!tts " + " ".join(["привет как дела"] * 4)
+    svc.handle_chat_event(_pipeline_event(text, "phr-1"))
+    assert svc.gen_queue.qsize() == 0
+    skipped = [job for job in svc.jobs_snapshot() if job["id"] == "phr-1"]
+    assert len(skipped) == 1
+    assert skipped[0]["status"] == "skipped"
+    assert skipped[0]["skip_reason"] == "Повтор фразы «привет как дела» (4 раза)"
+    assert svc.stats["skipped"] == 1
+    assert svc.last_used == {}
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    assert any(
+        "фильтр сообщений" in line
+        and "Повтор фразы «привет как дела» (4 раза)" in line
+        for line in logs
+    )
+
+    svc.handle_chat_event(_pipeline_event("!tts привет как дела", "phr-2"))
+    assert svc.gen_queue.qsize() == 1
+    job = svc.gen_queue.get_nowait()
+    assert job.text == "привет как дела"
 
 
 def test_pipeline_stores_text_segments_and_logs_dropped_words(service) -> None:

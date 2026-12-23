@@ -17,10 +17,10 @@ from .chat_filters import (
     clean_invisible,
     direction_filter_reason,
     filter_text,
+    find_repeated_block,
     format_dropped_tokens,
     normalize_message_text,
     plural_ru,
-    repeated_token_run,
 )
 from .config import Config
 from .models import ChatMessage, Decision, UserEntry
@@ -280,13 +280,22 @@ def evaluate_message(
         )
 
     if filters.skip_repeated_token:
-        _token, run = repeated_token_run(tts_text)
-        if run >= filters.repeat_token_limit:
-            times = plural_ru(run, "раз", "раза", "раз")
+        block = find_repeated_block(tts_text)
+        if block is not None and block.count >= filters.repeat_token_limit:
+            times = plural_ru(block.count, "раз", "раза", "раз")
+            if len(block.tokens) == 1:
+                reason_text = (
+                    f"Повтор слова/смайла подряд ({block.count} {times})"
+                )
+            else:
+                phrase = block.phrase
+                if len(phrase) > 60:
+                    phrase = phrase[:59].rstrip() + "…"
+                reason_text = f"Повтор фразы «{phrase}» ({block.count} {times})"
             return Decision(
                 accepted=False,
                 reason="chat_filter",
-                reason_text=f"Повтор слова/смайла подряд ({run} {times})",
+                reason_text=reason_text,
                 level=level,
                 tts_text=tts_text,
                 text_segments=tts_segments if dropped_tokens else [],

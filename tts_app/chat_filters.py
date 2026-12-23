@@ -136,42 +136,97 @@ def format_dropped_tokens(tokens: Iterable[str], limit: int = 160) -> str:
     return text
 
 
-def repeated_token_run(text: str) -> tuple[str, int]:
-    """Самый длинный подряд идущий повтор одного токена (без регистра и пунктуации)."""
-    tokens = [
-        core
-        for core in (
-            strip_token_punct(raw).lower()
-            for raw in _TOKEN_RE.findall(clean_invisible(text or ""))
-        )
-        if core
-    ]
-    best_token = ""
-    best_count = 0
-    current_token = ""
-    current_count = 0
+def _normalized_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall(clean_invisible(text or "")):
+        core = strip_token_punct(raw).lower()
+        if core:
+            tokens.append(core)
+    return tokens
+
+
+@dataclass(frozen=True)
+class RepeatedBlock:
+    tokens: tuple[str, ...]
+    count: int
+
+    @property
+    def phrase(self) -> str:
+        return " ".join(self.tokens)
+
+
+def _find_repetition(tokens: list[str]) -> tuple[int, int, int] | None:
+    """Найти повторяющийся блок подряд: (start, period, count) с максимальным count."""
+    n = len(tokens)
+    best: tuple[int, int, int, int] | None = None  # start, period, count, span
+    for period in range(1, n // 2 + 1):
+        i = 0
+        while i + period < n:
+            if tokens[i] != tokens[i + period]:
+                i += 1
+                continue
+            j = i + 1
+            while j + period < n and tokens[j] == tokens[j + period]:
+                j += 1
+            q = j - i
+            count = q // period + 1
+            if count >= 2:
+                span = count * period
+                if best is None or (count, span) > (best[2], best[3]):
+                    best = (i, period, count, span)
+            i = j
+    if best is None:
+        return None
+    return best[0], best[1], best[2]
+
+
+def find_repeated_block(text: str) -> RepeatedBlock | None:
+    """Самый выраженный подряд идущий повтор слова или фразы (без регистра и пунктуации)."""
+    tokens = _normalized_tokens(text)
+    found = _find_repetition(tokens)
+    if found is None:
+        return None
+    start, period, count = found
+    return RepeatedBlock(tuple(tokens[start : start + period]), count)
+
+
+def _collapse_repetitions(tokens: list[str]) -> list[str]:
+    result: list[str] = []
     for token in tokens:
-        if token == current_token:
-            current_count += 1
-        else:
-            current_token = token
-            current_count = 1
-        if current_count > best_count:
-            best_token = token
-            best_count = current_count
-    return best_token, best_count
+        if not result or result[-1] != token:
+            result.append(token)
+    while True:
+        n = len(result)
+        best: tuple[int, int, int, int] | None = None  # start, period, count, span
+        for period in range(1, n // 2 + 1):
+            i = 0
+            while i + period < n:
+                if result[i] != result[i + period]:
+                    i += 1
+                    continue
+                j = i + 1
+                while j + period < n and result[j] == result[j + period]:
+                    j += 1
+                q = j - i
+                count = q // period + 1
+                if count >= 2:
+                    span = count * period
+                    if (
+                        best is None
+                        or span > best[3]
+                        or (span == best[3] and i < best[0])
+                    ):
+                        best = (i, period, count, span)
+                i = j
+        if best is None:
+            return result
+        start, period, _count, span = best
+        result[start : start + span] = result[start : start + period]
 
 
 def normalize_message_text(text: str) -> str:
-    """Нормализовать текст для серии повторов: схлопнуть подряд идущие одинаковые токены."""
-    out: list[str] = []
-    for raw in _TOKEN_RE.findall(clean_invisible(text or "")):
-        core = strip_token_punct(raw).lower()
-        if not core:
-            continue
-        if not out or out[-1] != core:
-            out.append(core)
-    return " ".join(out)
+    """Нормализовать текст для серии повторов: схлопнуть повторы слов и фраз."""
+    return " ".join(_collapse_repetitions(_normalized_tokens(text)))
 
 
 def plural_ru(number: int, one: str, few: str, many: str) -> str:

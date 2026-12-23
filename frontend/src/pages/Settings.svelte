@@ -675,10 +675,10 @@
       <div class="mt-3 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <p class="text-[13px] font-medium text-zinc-200">Пропускать повтор одного слова или смайла</p>
+            <p class="text-[13px] font-medium text-zinc-200">Пропускать повторы слов, смайлов и фраз</p>
             <p class="mt-0.5 text-[11.5px] text-zinc-500">
-              Например: «привет привет привет» или «Kappa Kappa Kappa». Работает для любых слов и кодов,
-              даже если смайл не распознан.
+              Например: «привет привет привет», «Kappa Kappa Kappa» или «привет как дела» три раза подряд.
+              Работает для любых слов, фраз и кодов, даже если смайл не распознан.
             </p>
           </div>
           <Toggle
@@ -688,7 +688,7 @@
         </div>
         {#if draft.chat_filters.skip_repeated_token}
           <div class="max-w-[220px]">
-            <label class="label mb-1.5 block" for="set-repeat-token-limit">Повторов подряд</label>
+            <label class="label mb-1.5 block" for="set-repeat-token-limit">Повторов подряд (слова или фразы)</label>
             <input
               id="set-repeat-token-limit"
               type="number"
@@ -705,7 +705,7 @@
             <p class="text-[13px] font-medium text-zinc-200">Пропускать одинаковые сообщения подряд</p>
             <p class="mt-0.5 text-[11.5px] text-zinc-500">
               Тот же зритель и тот же текст в пределах окна; «привет» → «привет привет» → «привет привет привет»
-              считаются одной серией. Другой текст сбрасывает серию.
+              и повторы одной фразы считаются одной серией. Другой текст сбрасывает серию.
             </p>
           </div>
           <Toggle

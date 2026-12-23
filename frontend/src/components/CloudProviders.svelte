@@ -12,7 +12,7 @@
   } from '@lucide/svelte'
   import Toggle from './Toggle.svelte'
   import { app } from '../lib/state.svelte'
-  import { formatMs, formatTime } from '../lib/format'
+  import { formatMs, formatTime, pluralize } from '../lib/format'
   import type { ProviderInfo } from '../lib/types'
 
   const LANGUAGES = ['ru-RU', 'en-US', 'en-GB', 'de-DE', 'fr-FR', 'es-ES']
@@ -154,7 +154,9 @@
             <h3 class="text-[13.5px] font-semibold text-zinc-100">{provider.name}</h3>
             <span class="chip {statusChip(provider)}">{provider.status_text}</span>
             {#if provider.voices.length > 0 && provider.configured}
-              <span class="chip chip-gray">{provider.voices.length} голосов</span>
+              <span class="chip chip-gray">
+                {provider.voices.length} {pluralize(provider.voices.length, 'голос', 'голоса', 'голосов')}
+              </span>
             {/if}
           </div>
           {#if provider.hint}
@@ -355,7 +357,7 @@
 
   {#if app.providers.length > 0}
     <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-start justify-between gap-4">
         <div class="min-w-0">
           <p class="text-[13px] font-medium text-zinc-200">При сбое облака говорить локальным голосом</p>
           <p class="mt-0.5 text-[11.5px] text-zinc-500">
@@ -363,7 +365,9 @@
             Кнопка «Прослушать» в панели резерв не использует и показывает реальную ошибку.
           </p>
         </div>
-        <Toggle checked={app.fallback.to_local} onchange={(value) => updateFallbackToggle(value)} />
+        <div class="shrink-0 pt-0.5">
+          <Toggle checked={app.fallback.to_local} onchange={(value) => updateFallbackToggle(value)} />
+        </div>
       </div>
       <div class="mt-3 max-w-xs">
         <label class="label mb-1.5 block" for="set-fallback-voice">Резервный локальный голос</label>

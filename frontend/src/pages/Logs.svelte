@@ -2,6 +2,7 @@
   import { Search, ArrowDownToLine, Terminal } from '@lucide/svelte'
   import Toggle from '../components/Toggle.svelte'
   import { app } from '../lib/state.svelte'
+  import { pluralize } from '../lib/format'
 
   let autoScroll = $state(true)
   let query = $state('')
@@ -43,7 +44,7 @@
   <section class="card flex min-h-0 flex-1 flex-col overflow-hidden">
     <div class="flex items-center gap-2 border-b border-white/[0.06] px-4 py-2.5 text-xs text-zinc-500">
       <Terminal size={14} />
-      <span>{filtered.length} записей</span>
+      <span>{filtered.length} {pluralize(filtered.length, 'запись', 'записи', 'записей')}</span>
       <span class="ml-auto flex items-center gap-1.5">
         <span class="h-1.5 w-1.5 rounded-full {app.sseConnected ? 'bg-emerald-400' : 'bg-rose-400'}"></span>
         {app.sseConnected ? 'поток подключён' : 'переподключение…'}

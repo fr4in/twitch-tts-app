@@ -73,22 +73,17 @@
     return Math.min(durationMs, Math.max(0, elapsed))
   })
 
-  function lowerFirst(text: string): string {
-    if (!text) return text
-    return text.charAt(0).toLowerCase() + text.slice(1)
-  }
-
   function parseLog(entry: LogItem): ParsedLog {
     const match = /^\[([^\]]+)\]\s*([\s\S]*)$/.exec(entry.message)
     if (!match) {
-      return { ts: entry.ts, time: entry.time, level: entry.level, tag: '', text: lowerFirst(entry.message) }
+      return { ts: entry.ts, time: entry.time, level: entry.level, tag: '', text: entry.message }
     }
     return {
       ts: entry.ts,
       time: entry.time,
       level: entry.level,
       tag: `[${match[1]}]`,
-      text: lowerFirst(match[2] ?? ''),
+      text: match[2] ?? '',
     }
   }
 
@@ -280,8 +275,8 @@
         </button>
       </div>
       {#if queuedJobs.length === 0}
-        <p class="py-4 text-center text-sm text-zinc-500">
-          Очередь пуста. Команда <span class="mono text-zinc-400">{command} &lt;текст&gt;</span> добавит сообщение в очередь.
+        <p class="mx-auto max-w-md py-4 text-center text-sm text-balance text-zinc-500">
+          Очередь пуста. Команда <span class="mono whitespace-nowrap text-zinc-400">{command} &lt;текст&gt;</span> добавит сообщение в очередь.
         </p>
       {:else}
         <ul class="flex flex-col gap-1.5">
@@ -329,7 +324,7 @@
           {#each recentLogs as entry, index (entry.ts + '-' + index)}
             <li class="flex items-start gap-2">
               <span class="w-[52px] shrink-0 tabular-nums text-zinc-600">{entry.time}</span>
-              <span class="w-[88px] shrink-0 truncate {logTagClass(entry)}" title={entry.tag}>{entry.tag}</span>
+              <span class="w-[72px] shrink-0 truncate {logTagClass(entry)}" title={entry.tag}>{entry.tag}</span>
               <span class="min-w-0 flex-1 break-words {logTextClass(entry)}">{entry.text}</span>
             </li>
           {/each}

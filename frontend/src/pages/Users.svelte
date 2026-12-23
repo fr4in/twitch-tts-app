@@ -352,7 +352,7 @@
               <tr class="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]">
                 <td class="px-4 py-3 font-medium text-zinc-100">{user.nick}</td>
                 <td class="px-4 py-3">
-                  <span class="chip chip-purple">{LEVEL_LABELS[user.level] || user.level}</span>
+                  <span class="chip {user.level === 'all' ? 'chip-gray' : 'chip-purple'}">{LEVEL_LABELS[user.level] || user.level}</span>
                 </td>
                 <td class="px-4 py-3 text-zinc-300">
                   {user.voice ? voiceLabel(app.voices, user.voice) : 'по умолчанию'}

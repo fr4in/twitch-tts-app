@@ -120,9 +120,18 @@
     background: transparent;
     color: #c8c8d4;
   }
+  .btn-ghost:not(.btn-icon) {
+    background: rgba(255, 255, 255, 0.03);
+    border-color: rgba(255, 255, 255, 0.07);
+    color: #d4d4dc;
+  }
   .btn-ghost:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.06);
     color: #fff;
+  }
+  .btn-ghost:not(.btn-icon):hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.075);
+    border-color: rgba(255, 255, 255, 0.12);
   }
   .btn-danger {
     background: rgba(244, 63, 94, 0.16);

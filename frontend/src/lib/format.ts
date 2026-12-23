@@ -83,6 +83,15 @@ const HOTKEY_KEYS: Record<string, string> = {
   period: '.',
 }
 
+export function pluralize(count: number, one: string, few: string, many: string): string {
+  const value = Math.abs(Math.trunc(Number(count) || 0)) % 100
+  if (value >= 11 && value <= 14) return many
+  const last = value % 10
+  if (last === 1) return one
+  if (last === 2 || last === 3 || last === 4) return few
+  return many
+}
+
 export function formatHotkey(value: string | null | undefined): string {
   const raw = String(value || '').trim()
   if (!raw) return ''

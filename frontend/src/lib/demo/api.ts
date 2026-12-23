@@ -39,7 +39,7 @@ const LOCAL_VOICES: Voice[] = [
     engine: 'supertonic',
     voice_id: id,
     label: `Supertonic ${id}`,
-    description: 'Supertonic 3 · локальный ONNX · 24 кГц (демо)',
+    description: 'Supertonic 3 · локальный ONNX · 24 кГц',
     available: true,
   })),
   ...[
@@ -53,7 +53,7 @@ const LOCAL_VOICES: Voice[] = [
     engine: 'piper',
     voice_id: alias,
     label: `Piper ${label}`,
-    description: 'Piper · локальный ONNX · 24 кГц (демо)',
+    description: 'Piper · локальный ONNX · 24 кГц',
     available: true,
   })),
 ]
@@ -72,7 +72,7 @@ const initialConfig: Config = {
   twitch_client_secret_set: false,
   auto_start: false,
   allow_roles: { all: true, subscriber: false, vip: true, mod: true },
-  cooldown: { all: 0, subscriber: 10, vip: 8, mod: 0, broadcaster: 0, whitelist: 5 },
+  cooldown: { all: 15, subscriber: 10, vip: 8, mod: 0, broadcaster: 0, whitelist: 5 },
   max_chars: { all: 80, subscriber: 150, vip: 150, mod: 300, broadcaster: 500, whitelist: 200 },
   nick_prefix: {
     everyone: false,
@@ -83,7 +83,7 @@ const initialConfig: Config = {
     whitelist: false,
   },
   audio: { output: 'device', device: null },
-  audio_fx: { enabled: true, preset: 'level' },
+  audio_fx: { enabled: false, preset: 'level' },
   latency: { warn_enabled: true, warn_ms: 3000, show_after_each: false },
   chat_filters: {
     skip_replies_to_others: true,

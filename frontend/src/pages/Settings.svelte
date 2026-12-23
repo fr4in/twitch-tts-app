@@ -19,11 +19,12 @@
     LogOut,
     LoaderCircle,
     Filter,
+    X,
   } from '@lucide/svelte'
   import Toggle from '../components/Toggle.svelte'
   import CloudProviders from '../components/CloudProviders.svelte'
   import { app } from '../lib/state.svelte'
-  import { LEVEL_LABELS, LEVEL_ORDER } from '../lib/format'
+  import { formatHotkey, LEVEL_LABELS, LEVEL_ORDER, pluralize } from '../lib/format'
   import { HOTKEY_MODIFIER_HINT, isAllowedHotkey } from '../lib/hotkeys'
   import type { Config, Level } from '../lib/types'
 
@@ -336,11 +337,38 @@
       /* ignore */
     }
   }
+
+  function scrollToSection(id: string): void {
+    const target = document.getElementById(id)
+    if (!target) return
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' })
+  }
 </script>
 
 <div class="mx-auto flex max-w-4xl flex-col gap-4 pb-24">
+    <nav
+      class="sticky top-0 z-20 -mx-1 flex flex-wrap gap-1.5 rounded-2xl border border-white/[0.06] bg-[#0b0b0f]/90 p-1.5 backdrop-blur"
+      aria-label="Быстрый переход по разделам настроек"
+    >
+      {#each [
+        { id: 'settings-chat', label: 'Общее и чат' },
+        { id: 'settings-sound', label: 'Звук и голоса' },
+        { id: 'settings-connections', label: 'Подключения' },
+        { id: 'settings-app', label: 'Приложение' },
+      ] as item (item.id)}
+        <button
+          type="button"
+          class="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-[12px] text-zinc-300 transition-colors hover:border-[#9146ff]/40 hover:bg-white/[0.06] hover:text-white"
+          onclick={() => scrollToSection(item.id)}
+        >
+          {item.label}
+        </button>
+      {/each}
+    </nav>
+
     <!-- Канал и команда -->
-    <section class="card p-5">
+    <section id="settings-chat" class="card scroll-mt-20 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-[#9146ff]/15 text-[#c4a7ff]">
           <Radio size={17} />
@@ -402,7 +430,7 @@
       <div class="mt-4 flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
         <div>
           <p class="text-[13px] font-medium text-zinc-200">Запускать бота сразу при старте приложения</p>
-          <p class="text-[11.5px] text-zinc-500">Иначе бота нужно включить кнопкой «Старт» в шапке</p>
+          <p class="text-[11.5px] text-zinc-500">Иначе бота нужно включить кнопкой «Запустить бота» в шапке</p>
         </div>
         <Toggle checked={draft.auto_start} onchange={(value) => (draft.auto_start = value)} />
       </div>
@@ -478,7 +506,7 @@
           </p>
           <div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
             <label class="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2">
-              <span class="text-[13px] text-zinc-200">Всем</span>
+              <span class="text-[13px] text-zinc-200">Все зрители</span>
               <Toggle
                 checked={draft.nick_prefix.everyone}
                 onchange={(value) => (draft.nick_prefix.everyone = value)}
@@ -517,7 +545,8 @@
           <label class="label mb-1.5 block" for="set-first-voice">Голос для первого сообщения</label>
           <select
             id="set-first-voice"
-            class="select max-w-xs"
+            class="select max-w-xs disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={!draft.special_rules.first_msg_without_command}
             value={draft.special_rules.first_msg_random ? RANDOM_VOICE : draft.special_rules.first_msg_voice}
             onchange={(event) => setFirstMsgVoiceChoice(event.currentTarget.value)}
           >
@@ -663,7 +692,7 @@
           id="set-stop-words"
           rows="3"
           class="input resize-y"
-          placeholder="привет&#10;эх"
+          placeholder="например: эх, хм"
           value={stopWordsInput}
           oninput={(event) => setStopWordsInput(event.currentTarget.value)}
         ></textarea>
@@ -749,7 +778,7 @@
     </section>
 
     <!-- Аудио -->
-    <section class="card p-5">
+    <section id="settings-sound" class="card scroll-mt-20 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-400/10 text-sky-300">
           <Volume2 size={17} />
@@ -767,7 +796,7 @@
         >
           <p class="text-[13px] font-semibold text-zinc-100">Устройство вывода</p>
           <p class="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
-            directly в Windows: колонки, наушники или <span class="text-zinc-300">CABLE Input</span> для VB-Cable.
+            напрямую в Windows: колонки, наушники или <span class="text-zinc-300">CABLE Input</span> для VB-Cable.
             Для OBS подойдёт «Захват звука приложения».
           </p>
         </button>
@@ -916,7 +945,7 @@
     </section>
 
     <!-- Облачные TTS -->
-    <section class="card p-5">
+    <section id="settings-connections" class="card scroll-mt-20 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-400/10 text-indigo-300">
           <Cloud size={17} />
@@ -959,7 +988,7 @@
               </p>
               {#if extraScopes.length > 0}
                 <p class="mt-1 text-[11.5px] leading-relaxed text-amber-300/90">
-                  В этом токене ещё {extraScopes.length} лишних прав — он скопирован из другого приложения
+                  В этом токене ещё {extraScopes.length} {pluralize(extraScopes.length, 'лишнее право', 'лишних права', 'лишних прав')} — он скопирован из другого приложения
                   (например, Twitch AI Moderator). Twitch TTS их не запрашивает и не использует:
                   нажмите «Выйти», затем «Войти с Twitch» — новый токен получит только
                   <span class="mono">{requiredScopes.join(', ')}</span>.
@@ -1133,7 +1162,7 @@
     </section>
 
     <!-- Хоткеи -->
-    <section class="card p-5">
+    <section id="settings-app" class="card scroll-mt-20 p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/10 text-amber-300">
           <Keyboard size={17} />
@@ -1151,26 +1180,34 @@
         {#each [{ key: 'start', label: 'Старт бота' }, { key: 'stop', label: 'Стоп бота' }, { key: 'skip', label: 'Пропустить' }] as const as item}
           <div>
             <label class="label mb-1.5 block" for={`hk-${item.key}`}>{item.label}</label>
-            <div class="flex gap-1.5">
+            <div class="relative">
               <input
                 id={`hk-${item.key}`}
-                class="input mono cursor-pointer text-center"
+                class="input mono cursor-pointer pr-9 text-center"
                 readonly
-                value={draft.hotkeys[item.key]}
+                value={draft.hotkeys[item.key] ? formatHotkey(draft.hotkeys[item.key]) : ''}
                 placeholder="Нажмите комбинацию…"
                 onkeydown={(event) => captureHotkey(event, item.key)}
                 onfocus={(event) => event.currentTarget.select()}
               />
               {#if draft.hotkeys[item.key]}
-                <button type="button" class="btn btn-ghost btn-icon" title="Очистить" onclick={() => clearHotkey(item.key)}>×</button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon absolute right-1 top-1/2 -translate-y-1/2 p-1"
+                  title="Очистить"
+                  aria-label={`Очистить хоткей «${item.label}»`}
+                  onclick={() => clearHotkey(item.key)}
+                >
+                  <X size={13} />
+                </button>
               {/if}
             </div>
           </div>
         {/each}
       </div>
       <p class="mt-2 text-[11.5px] text-zinc-500">
-        Нажмите на поле и введите комбинацию, например <span class="mono text-zinc-400">kp_5</span>,
-        <span class="mono text-zinc-400">ctrl+alt+k</span> или <span class="mono text-zinc-400">f9</span>.
+        Нажмите на поле и введите комбинацию, например <span class="mono text-zinc-400">{formatHotkey('kp_5')}</span>,
+        <span class="mono text-zinc-400">{formatHotkey('ctrl+alt+k')}</span> или <span class="mono text-zinc-400">{formatHotkey('f9')}</span>.
         Без модификатора допустимы только F1–F24 и NumPad. Изменения применяются после сохранения.
       </p>
     </section>

@@ -20,7 +20,10 @@
   import FishVoiceSettings from '../components/FishVoiceSettings.svelte'
   import SupertonicVoiceSettings from '../components/SupertonicVoiceSettings.svelte'
   import { app } from '../lib/state.svelte'
+  import { pluralize } from '../lib/format'
   import type { FishLibraryEntry, Voice } from '../lib/types'
+
+  const demoMode = import.meta.env.MODE === 'demo'
 
   type ViewMode = 'list' | 'cards'
   type SortMode = 'service' | 'name_asc' | 'name_desc' | 'added' | 'default_first'
@@ -339,28 +342,34 @@
 </script>
 
 <div class="mx-auto flex max-w-6xl flex-col gap-5">
-  <section class="card flex flex-col gap-3 p-4 sm:flex-row sm:items-end">
-    <div class="flex-1">
+  <section class="card flex flex-col gap-3 p-4">
+    <div>
       <label class="label mb-1.5 block" for="voice-test-text">Текст для прослушивания</label>
       <input
         id="voice-test-text"
-        class="input"
+        class="input w-full"
         maxlength="300"
         bind:value={testText}
         placeholder="Введите фразу…"
       />
-      <p class="mt-1.5 text-[11.5px] text-zinc-500">
-        Локальные голоса синтезируются на этом ПК (Supertonic 3 / Piper), облачные — через подключённые сервисы.
-        Кнопка «Прослушать» показывает реальную ошибку сервиса без резервной подмены.
+      <p class="mt-1.5 text-[11.5px] leading-relaxed text-zinc-500">
+        {#if demoMode}
+          В демо-режиме кнопка «Прослушать» использует системный синтез браузера; локальные и облачные голоса не подключаются.
+        {:else}
+          Локальные голоса синтезируются на этом ПК (Supertonic 3 / Piper), облачные — через подключённые сервисы.
+          Кнопка «Прослушать» показывает реальную ошибку сервиса без резервной подмены.
+        {/if}
       </p>
-      <label class="mt-2 inline-flex cursor-pointer items-center gap-2 text-[12px] text-zinc-400">
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <label class="inline-flex cursor-pointer items-center gap-2 text-[12px] text-zinc-400">
         <input type="checkbox" class="h-4 w-4 accent-[#9146ff]" bind:checked={bypassFx} />
         Прослушивать без обработки звука
         <span class="text-zinc-600">(A/B, только для кнопки «Прослушать»)</span>
       </label>
-    </div>
-    <div class="shrink-0 chip chip-purple h-9 px-3">
-      <Check size={13} /> По умолчанию: {defaultVoiceRandom ? 'случайный голос' : defaultVoiceSetting || '—'}
+      <div class="shrink-0 chip chip-purple h-9 px-3">
+        <Check size={13} /> По умолчанию: {defaultVoiceRandom ? 'случайный голос' : defaultVoiceSetting || '—'}
+      </div>
     </div>
   </section>
 
@@ -631,7 +640,9 @@
             <Cloud size={16} class="text-indigo-300" />
           {/if}
           <h2 class="text-sm font-semibold text-zinc-200">{group.title}</h2>
-          <span class="chip chip-gray">{group.rows.length} голосов</span>
+          <span class="chip chip-gray">
+            {group.rows.length} {pluralize(group.rows.length, 'голос', 'голоса', 'голосов')}
+          </span>
           {#if group.kind === 'cloud' && providerModel(group.key)}
             <span class="chip chip-gray mono">{providerModel(group.key)}</span>
           {/if}

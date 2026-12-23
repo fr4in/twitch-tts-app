@@ -7,6 +7,7 @@ import {
   formatMs,
   jobTone,
   latencyTone,
+  pluralize,
   queueWaitMs,
   segmentsText,
   timingsBreakdown,
@@ -30,6 +31,16 @@ describe('format helpers', () => {
     expect(formatHotkey('ctrl++')).toBe('Ctrl++')
     expect(formatHotkey('f9')).toBe('F9')
     expect(formatHotkey('space')).toBe('Space')
+  })
+
+  it('pluralizes russian nouns', () => {
+    expect(pluralize(1, 'запись', 'записи', 'записей')).toBe('запись')
+    expect(pluralize(2, 'запись', 'записи', 'записей')).toBe('записи')
+    expect(pluralize(5, 'запись', 'записи', 'записей')).toBe('записей')
+    expect(pluralize(11, 'запись', 'записи', 'записей')).toBe('записей')
+    expect(pluralize(21, 'запись', 'записи', 'записей')).toBe('запись')
+    expect(pluralize(22, 'запись', 'записи', 'записей')).toBe('записи')
+    expect(pluralize(0, 'голос', 'голоса', 'голосов')).toBe('голосов')
   })
 
   it('builds timings breakdown with optional first sound', () => {

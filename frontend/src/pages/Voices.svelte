@@ -17,7 +17,6 @@
     Terminal,
     ArrowRight,
   } from '@lucide/svelte'
-  import { tick } from 'svelte'
   import CloudVoiceCard from '../components/CloudVoiceCard.svelte'
   import FishVoiceSettings from '../components/FishVoiceSettings.svelte'
   import SupertonicVoiceSettings from '../components/SupertonicVoiceSettings.svelte'
@@ -325,13 +324,8 @@
     }
   }
 
-  async function openProviderSettings(): Promise<void> {
-    app.navigate('settings')
-    await tick()
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    document
-      .getElementById('settings-connections')
-      ?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' })
+  function openProviderSettings(): void {
+    app.openSettingsSection('connections')
   }
 
   async function addFishVoice(): Promise<void> {

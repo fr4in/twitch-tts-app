@@ -20,6 +20,7 @@ import type {
 } from './types'
 
 export type PageId = 'overview' | 'voices' | 'users' | 'queue' | 'logs' | 'settings'
+export type SettingsSection = 'chat' | 'sound' | 'connections' | 'app'
 
 export interface Toast {
   id: number
@@ -48,6 +49,7 @@ class AppState {
   fallback = $state<FallbackSettings>({ to_local: true, voice: '' })
   localVoices = $state<LocalVoiceOption[]>([])
   page = $state<PageId>('overview')
+  settingsSection = $state<SettingsSection>('chat')
   sseConnected = $state(false)
   toasts = $state<Toast[]>([])
   busyAction = $state<string | null>(null)
@@ -124,6 +126,11 @@ class AppState {
     if (window.location.hash !== `#${page}`) {
       history.replaceState(null, '', `#${page}`)
     }
+  }
+
+  openSettingsSection(section: SettingsSection): void {
+    this.settingsSection = section
+    this.navigate('settings')
   }
 
   connectEvents(): void {

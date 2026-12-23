@@ -24,6 +24,7 @@
   import Toggle from '../components/Toggle.svelte'
   import CloudProviders from '../components/CloudProviders.svelte'
   import { app } from '../lib/state.svelte'
+  import type { SettingsSection } from '../lib/state.svelte'
   import { formatHotkey, LEVEL_LABELS, LEVEL_ORDER, pluralize } from '../lib/format'
   import { HOTKEY_MODIFIER_HINT, isAllowedHotkey } from '../lib/hotkeys'
   import type { Config, Level } from '../lib/types'
@@ -338,40 +339,64 @@
     }
   }
 
-  function scrollToSection(id: string): void {
-    const target = document.getElementById(id)
-    if (!target) return
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' })
+  const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
+    { id: 'chat', label: 'Общее и чат' },
+    { id: 'sound', label: 'Звук и голоса' },
+    { id: 'connections', label: 'Подключения' },
+    { id: 'app', label: 'Приложение' },
+  ]
+
+  function selectSection(section: SettingsSection): void {
+    if (app.settingsSection === section) return
+    app.settingsSection = section
+    document.querySelector('main')?.scrollTo({ top: 0 })
+    window.scrollTo({ top: 0 })
+  }
+
+  function handleTabKeydown(event: KeyboardEvent, index: number): void {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    let next = index
+    if (event.key === 'ArrowRight') next = (index + 1) % SETTINGS_SECTIONS.length
+    else if (event.key === 'ArrowLeft') next = (index - 1 + SETTINGS_SECTIONS.length) % SETTINGS_SECTIONS.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = SETTINGS_SECTIONS.length - 1
+    const section = SETTINGS_SECTIONS[next]
+    selectSection(section.id)
+    document.getElementById(`settings-tab-${section.id}`)?.focus()
   }
 </script>
 
-<div class="pb-24">
-    <nav
-      class="sticky -top-4 z-20 -mx-4 -mt-4 mb-4 border-b border-white/[0.08] bg-[var(--bg)] px-4 py-2 sm:-top-5 sm:-mx-6 sm:-mt-5 sm:px-6"
-      aria-label="Быстрый переход по разделам настроек"
-    >
-      <div class="mx-auto flex max-w-4xl flex-wrap gap-1.5">
-        {#each [
-          { id: 'settings-chat', label: 'Общее и чат' },
-          { id: 'settings-sound', label: 'Звук и голоса' },
-          { id: 'settings-connections', label: 'Подключения' },
-          { id: 'settings-app', label: 'Приложение' },
-        ] as item (item.id)}
+<div class="mx-auto flex max-w-4xl flex-col gap-4 pb-24">
+    <div class="border-b border-white/[0.08]">
+      <div class="flex flex-wrap gap-1" role="tablist" aria-label="Разделы настроек">
+        {#each SETTINGS_SECTIONS as section, index (section.id)}
           <button
             type="button"
-            class="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1.5 text-[12px] text-zinc-300 transition-colors hover:border-[#9146ff]/40 hover:bg-white/[0.06] hover:text-white"
-            onclick={() => scrollToSection(item.id)}
+            role="tab"
+            id={`settings-tab-${section.id}`}
+            aria-selected={app.settingsSection === section.id}
+            aria-controls="settings-panel"
+            tabindex={app.settingsSection === section.id ? 0 : -1}
+            class="-mb-px border-b-2 px-3 py-2 text-[13px] font-medium transition-colors {app.settingsSection === section.id ? 'border-[var(--accent)] text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-200'}"
+            onclick={() => selectSection(section.id)}
+            onkeydown={(event) => handleTabKeydown(event, index)}
           >
-            {item.label}
+            {section.label}
           </button>
         {/each}
       </div>
-    </nav>
+    </div>
 
-    <div class="mx-auto flex max-w-4xl flex-col gap-4">
+    <div
+      id="settings-panel"
+      role="tabpanel"
+      aria-labelledby={`settings-tab-${app.settingsSection}`}
+      class="flex flex-col gap-4"
+    >
+    {#if app.settingsSection === 'chat'}
     <!-- Канал и команда -->
-    <section id="settings-chat" class="card scroll-mt-16 p-5">
+    <section class="card p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-[#9146ff]/15 text-[#c4a7ff]">
           <Radio size={17} />
@@ -780,8 +805,9 @@
       </p>
     </section>
 
+    {:else if app.settingsSection === 'sound'}
     <!-- Аудио -->
-    <section id="settings-sound" class="card scroll-mt-16 p-5">
+    <section class="card p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-400/10 text-sky-300">
           <Volume2 size={17} />
@@ -947,12 +973,10 @@
       </p>
     </section>
 
-    <div
-      id="settings-connections"
-      class="flex scroll-mt-16 items-center gap-3 pt-2 text-[11px] uppercase tracking-wider text-zinc-500"
-    >
+    {:else if app.settingsSection === 'connections'}
+    <div class="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500">
       <span class="font-medium">Подключения</span>
-      <span class="h-px flex-1 bg-white/[0.08]"></span>
+      <span class="h-px min-w-6 flex-1 bg-white/[0.08]"></span>
       <span class="normal-case tracking-normal text-zinc-600">сохраняются сразу, без кнопки внизу</span>
     </div>
 
@@ -1173,8 +1197,9 @@
       {/if}
     </section>
 
+    {:else if app.settingsSection === 'app'}
     <!-- Хоткеи -->
-    <section id="settings-app" class="card scroll-mt-16 p-5">
+    <section class="card p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/10 text-amber-300">
           <Keyboard size={17} />
@@ -1341,6 +1366,7 @@
         {/if}
       </div>
     </section>
+    {/if}
 
     <!-- Панель сохранения -->
     {#if dirty}

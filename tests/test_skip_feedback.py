@@ -238,17 +238,22 @@ def test_estimated_backlog_sums_playing_ready_and_queued() -> None:
     assert state.estimated_backlog_ms(now) == 2000 + 1800 + 4000
 
 
-def test_stale_skip_reason_respects_enable_and_grace() -> None:
+def test_stale_skip_reason_uses_playback_wait_not_synthesis_age() -> None:
     entry = {"created_at": 100.0}
     cfg = Config.model_validate({"fast_chat": {"enabled": True, "max_backlog_sec": 3.0}})
-    assert _stale_skip_reason(entry, cfg, 104.0) is None
-    assert _stale_skip_reason(entry, cfg, 105.1) == "Устарело: ожидание 5.1 с"
+    # Медленный синтез (например, Fish 10 секунд) сам по себе не должен приводить к пропуску.
+    assert _stale_skip_reason(entry, cfg, 125.0, ready_at=124.9) is None
+    assert _stale_skip_reason(entry, cfg, 104.0, ready_at=100.0) is None
+    assert (
+        _stale_skip_reason(entry, cfg, 105.1, ready_at=100.0)
+        == "Устарело: ожидание 5.1 с"
+    )
 
     cfg_off = Config.model_validate({"fast_chat": {"enabled": False, "max_backlog_sec": 3.0}})
-    assert _stale_skip_reason(entry, cfg_off, 200.0) is None
+    assert _stale_skip_reason(entry, cfg_off, 200.0, ready_at=100.0) is None
 
     cfg_zero = Config.model_validate({"fast_chat": {"enabled": True, "max_backlog_sec": 0}})
-    assert _stale_skip_reason(entry, cfg_zero, 200.0) is None
+    assert _stale_skip_reason(entry, cfg_zero, 200.0, ready_at=100.0) is None
 
 
 def test_manual_and_custom_skip_reasons_are_saved(service) -> None:

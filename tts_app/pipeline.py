@@ -46,17 +46,22 @@ def _estimate_speech_ms(text: str) -> float:
     return float(max(MIN_ESTIMATED_SPEECH_MS, min(MAX_ESTIMATED_SPEECH_MS, estimated)))
 
 
-def _stale_skip_reason(entry: dict[str, Any], cfg: Any, now: float) -> str | None:
+def _stale_skip_reason(
+    entry: dict[str, Any], cfg: Any, now: float, *, ready_at: float | None = None
+) -> str | None:
+    """Пропускать только залежавшееся в очереди воспроизведения, не медленный синтез."""
     fast = cfg.fast_chat
     if not fast.enabled:
         return None
     limit_ms = float(fast.max_backlog_sec or 0.0) * 1000.0
     if limit_ms <= 0:
         return None
-    created_at = float(entry.get("created_at") or now)
-    age_ms = max(0.0, (now - created_at) * 1000.0)
-    if age_ms > limit_ms + STALE_GRACE_MS:
-        return f"Устарело: ожидание {age_ms / 1000.0:.1f} с"
+    wait_start = ready_at if ready_at is not None else entry.get("ready_at")
+    if wait_start is None:
+        return None
+    wait_ms = max(0.0, (now - float(wait_start)) * 1000.0)
+    if wait_ms > limit_ms + STALE_GRACE_MS:
+        return f"Устарело: ожидание {wait_ms / 1000.0:.1f} с"
     return None
 
 
@@ -848,15 +853,17 @@ class TtsPipeline:
                 continue
             cfg = self.store.get()
             dispatch_at = time.time()
-            stale_reason = _stale_skip_reason(entry, cfg, dispatch_at)
+            marks, job_entry = self.state.pop_timing_marks_and_entry(job_id)
+            ready_at = float(marks.get("ready_at") or dispatch_at)
+            stale_reason = _stale_skip_reason(
+                job_entry or entry, cfg, dispatch_at, ready_at=ready_at
+            )
             if stale_reason is not None:
                 self._skip_job(job_id, stale_reason)
                 continue
-            marks, job_entry = self.state.pop_timing_marks_and_entry(job_id)
             engine = str(marks.get("engine") or "")
             timings: dict[str, Any] = {}
             if marks:
-                ready_at = float(marks.get("ready_at") or dispatch_at)
                 queue_ms = max(0, int(round(marks.get("queue_ms", 0.0))))
                 synth_ms = max(0, int(round(marks.get("synth_ms", 0.0))))
                 fx_ms = max(0, int(round(marks.get("fx_ms", 0.0))))

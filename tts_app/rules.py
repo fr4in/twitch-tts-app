@@ -14,6 +14,7 @@ from .chat_filters import (
     FILTER_REASON_ONLY_EMOTES,
     FILTER_REASON_ONLY_STOP_WORDS,
     ChatFilterState,
+    clean_invisible,
     direction_filter_reason,
     filter_text,
     format_dropped_tokens,
@@ -252,6 +253,13 @@ def evaluate_message(
         dropped_tokens = filtered.dropped
         emote_removed = filtered.emote_removed
         stop_removed = filtered.stop_removed
+    else:
+        tts_text = clean_invisible(tts_text).strip()
+    display_body = (
+        " ".join(str(segment["text"]) for segment in tts_segments)
+        if tts_segments
+        else clean_invisible(original_body).strip()
+    )
 
     if not tts_text:
         if emote_removed and stop_removed:
@@ -267,7 +275,7 @@ def evaluate_message(
             reason="chat_filter",
             reason_text=reason,
             level=level,
-            tts_text=original_body,
+            tts_text=display_body,
             text_segments=tts_segments,
         )
 

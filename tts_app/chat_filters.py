@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import threading
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Iterable
@@ -27,6 +28,25 @@ _TOKEN_RE = re.compile(r"\S+", re.UNICODE)
 
 def strip_token_punct(token: str) -> str:
     return token.strip(_PUNCT)
+
+
+def clean_invisible(text: str) -> str:
+    """Убрать невидимые служебные символы (Twitch добавляет U+034F, есть ZWJ/ZWSP и т.п.)."""
+    if not text:
+        return ""
+    out: list[str] = []
+    for char in text:
+        if char == "\u034f":
+            continue
+        category = unicodedata.category(char)
+        if category == "Cf":
+            continue
+        if category == "Cc":
+            if char.isspace():
+                out.append(" ")
+            continue
+        out.append(char)
+    return "".join(out)
 
 
 @dataclass
@@ -72,7 +92,9 @@ def filter_text(
     emote_removed = False
     stop_removed = False
     for match in _TOKEN_RE.finditer(text or ""):
-        raw = match.group(0)
+        raw = clean_invisible(match.group(0)).strip()
+        if not raw:
+            continue
         token_start, token_end = match.span()
         core = strip_token_punct(raw)
         is_emote = False
@@ -118,7 +140,10 @@ def repeated_token_run(text: str) -> tuple[str, int]:
     """Самый длинный подряд идущий повтор одного токена (без регистра и пунктуации)."""
     tokens = [
         core
-        for core in (strip_token_punct(raw).lower() for raw in _TOKEN_RE.findall(text or ""))
+        for core in (
+            strip_token_punct(raw).lower()
+            for raw in _TOKEN_RE.findall(clean_invisible(text or ""))
+        )
         if core
     ]
     best_token = ""
@@ -140,7 +165,7 @@ def repeated_token_run(text: str) -> tuple[str, int]:
 def normalize_message_text(text: str) -> str:
     """Нормализовать текст для серии повторов: схлопнуть подряд идущие одинаковые токены."""
     out: list[str] = []
-    for raw in _TOKEN_RE.findall(text or ""):
+    for raw in _TOKEN_RE.findall(clean_invisible(text or "")):
         core = strip_token_punct(raw).lower()
         if not core:
             continue

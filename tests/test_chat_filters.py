@@ -4,7 +4,7 @@ import time
 
 import httpx
 
-from tts_app.chat_filters import ChatFilterState
+from tts_app.chat_filters import ChatFilterState, normalize_message_text
 from tts_app.config import Config
 from tts_app.emote_catalog import (
     EmoteCatalog,
@@ -248,6 +248,59 @@ def test_third_party_emotes_respect_case_and_toggle() -> None:
         emote_codes={"pepeD"},
     )
     assert disabled.accepted and disabled.tts_text == "pepeD привет"
+
+
+def test_invisible_twitch_padding_is_ignored() -> None:
+    cfg = make_cfg(strip_emotes=True, third_party_emote_sets=True)
+    # Twitch добавляет U+034F к повторным сообщениям; он не должен попадать в TTS.
+    only = evaluate_message(
+        make_msg(text="!tts LOL \u034f"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"LOL"},
+    )
+    assert not only.accepted and only.reason_text == "Только смайлы"
+    assert only.tts_text == "LOL"
+    assert only.text_segments == [{"text": "LOL", "spoken": False}]
+
+    attached = evaluate_message(
+        make_msg(text="!tts LOL\u034f"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"LOL"},
+    )
+    assert not attached.accepted and attached.reason_text == "Только смайлы"
+    assert attached.text_segments == [{"text": "LOL", "spoken": False}]
+
+    mixed = evaluate_message(
+        make_msg(text="!tts LOL \u034f привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"LOL"},
+    )
+    assert mixed.accepted and mixed.tts_text == "привет"
+    assert mixed.text_segments == [
+        {"text": "LOL", "spoken": False},
+        {"text": "привет", "spoken": True},
+    ]
+    assert all("\u034f" not in line for line in mixed.log_lines)
+
+    # Без включённых фильтров служебный символ тоже вычищается из текста.
+    plain = evaluate_message(
+        make_msg(text="!tts привет\u034f"), make_cfg(), None, VOICES, {}, 100.0
+    )
+    assert plain.accepted and plain.tts_text == "привет"
+
+    assert normalize_message_text("привет \u034f") == "привет"
 
 
 def test_stop_words_are_removed_case_insensitively_and_skip_empty_text() -> None:
@@ -564,6 +617,26 @@ def test_pipeline_uses_loaded_third_party_emote_codes(service, monkeypatch) -> N
     svc.handle_chat_event(_pipeline_event("!tts pepeD", "tp-2"))
     skipped = [j for j in svc.jobs_snapshot() if j["status"] == "skipped"]
     assert skipped and skipped[-1]["skip_reason"] == "Только смайлы"
+
+    svc.handle_chat_event(_pipeline_event("!tts pepeD \u034f", "tp-3"))
+    assert svc.gen_queue.qsize() == 0
+    skipped = [j for j in svc.jobs_snapshot() if j["status"] == "skipped"]
+    assert skipped[-1]["id"] == "tp-3"
+    assert skipped[-1]["skip_reason"] == "Только смайлы"
+    assert skipped[-1]["text"] == "pepeD"
+    assert skipped[-1]["text_segments"] == [{"text": "pepeD", "spoken": False}]
+
+    svc.handle_chat_event(_pipeline_event("!tts pepeD \u034f привет", "tp-4"))
+    assert svc.gen_queue.qsize() == 1
+    job = svc.gen_queue.get_nowait()
+    assert job.text == "привет"
+    accepted = [j for j in svc.jobs_snapshot() if j["id"] == "tp-4"][0]
+    assert accepted["text_segments"] == [
+        {"text": "pepeD", "spoken": False},
+        {"text": "привет", "spoken": True},
+    ]
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    assert all("\u034f" not in line for line in logs)
 
 
 def test_emote_catalog_parses_provider_payloads() -> None:

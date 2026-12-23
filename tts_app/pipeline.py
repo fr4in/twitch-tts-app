@@ -9,7 +9,7 @@ import uuid
 from collections import OrderedDict, deque
 from typing import Any, Callable
 
-from .chat_filters import ChatFilterState
+from .chat_filters import ChatFilterState, clean_invisible
 from .config import ConfigStore
 from .emote_catalog import EmoteCatalog
 from .models import ChatMessage, Decision, TtsJob
@@ -415,7 +415,7 @@ class TtsPipeline:
     def _log_filter_skip(self, reason: str, detail: str, event_time: float) -> None:
         self._filter_skips += 1
         self._filter_last_reason = reason
-        self._filter_last_detail = " ".join(detail.split())[:160]
+        self._filter_last_detail = " ".join(clean_invisible(detail).split())[:160]
         if (
             self._filter_last_log_at <= 0.0
             or event_time - self._filter_last_log_at >= FAST_CHAT_LOG_INTERVAL
@@ -470,7 +470,7 @@ class TtsPipeline:
         text = (
             decision.tts_text
             if decision is not None and decision.tts_text
-            else msg.text
+            else clean_invisible(msg.text)
         )
         speak_text = (
             decision.speak_text

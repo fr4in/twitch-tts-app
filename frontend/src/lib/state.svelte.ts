@@ -1,4 +1,4 @@
-import { api, fetchVoiceTest } from './api'
+import { api, fetchVoiceTest, subscribeEvents } from './api'
 import { formatMs, queueWaitMs, timingsBreakdown } from './format'
 import type {
   AuthStatus,
@@ -52,7 +52,7 @@ class AppState {
   toasts = $state<Toast[]>([])
   busyAction = $state<string | null>(null)
   voiceTestLoading = $state<string | null>(null)
-  private source: EventSource | null = null
+  private source: { close(): void } | null = null
   private audio: HTMLAudioElement | null = null
   private voiceAudioUrl: string | null = null
   private hashHandler: (() => void) | null = null
@@ -129,91 +129,93 @@ class AppState {
   connectEvents(): void {
     if (this.source) this.source.close()
     this.sseHadError = false
-    const source = new EventSource('/api/events')
-    this.source = source
-    source.onopen = () => {
-      const reconnected = this.sseHadError
-      this.sseHadError = false
-      this.sseConnected = true
-      if (reconnected) {
-        void this.refreshStatus()
-        void this.refreshJobs()
-      }
-    }
-    source.onerror = () => {
-      this.sseConnected = false
-      this.sseHadError = true
-    }
-    source.addEventListener('status', (event) => {
-      const data = this.parseEvent<Status>(event)
-      if (data) this.status = data
-    })
-    source.addEventListener('jobs', (event) => {
-      const data = this.parseEvent<Job[]>(event)
-      if (data) this.jobs = data
-    })
-    source.addEventListener('log', (event) => {
-      const item = this.parseEvent<LogItem>(event)
-      if (item) this.logs = [...this.logs.slice(-499), item]
-    })
-    source.addEventListener('auth', (event) => {
-      const data = this.parseEvent<AuthStatus>(event)
-      if (data) this.auth = data
-    })
-    source.addEventListener('config', (event) => {
-      const data = this.parseEvent<Config>(event)
-      if (data) this.config = data
-    })
-    source.addEventListener('users', () => {
-      void this.refreshUsers()
-    })
-    source.addEventListener('providers', () => {
-      void this.refreshProviders()
-      void this.refreshVoices()
-    })
-    source.addEventListener('update', (event) => {
-      try {
-        this.applyUpdateStatus(JSON.parse((event as MessageEvent).data) as UpdateStatus)
-      } catch {
-        /* ignore */
-      }
-    })
-    source.addEventListener('latency', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent).data) as {
-          job_id?: string
-          nick?: string
-          voice?: string
-          engine?: string
-          engine_label?: string
-          timings?: JobTimings
-          slow_synth?: boolean
+    this.source = subscribeEvents({
+      onOpen: () => {
+        const reconnected = this.sseHadError
+        this.sseHadError = false
+        this.sseConnected = true
+        if (reconnected) {
+          void this.refreshStatus()
+          void this.refreshJobs()
         }
-        const cfg = this.config?.latency
-        const timings = data?.timings
-        if (!cfg || !timings) return
-        const synthMs = timings.synth_ms ?? 0
-        const slowSynth = Boolean(
-          cfg.warn_enabled &&
-            (typeof data.slow_synth === 'boolean' ? data.slow_synth : synthMs >= cfg.warn_ms),
-        )
-        if (!slowSynth && !cfg.show_after_each) return
-        const who =
-          (data.nick ? `${data.nick} → ` : '') + (data.engine_label || data.engine || '—')
-        if (slowSynth) {
-          this.toast(
-            `Медленный синтез ${formatMs(synthMs)} · ${who}: ${timingsBreakdown(timings)}`,
-            'error',
-          )
-        } else {
-          this.toast(
-            `Синтез ${formatMs(synthMs)} · ожидание ${formatMs(queueWaitMs(timings))} · ${who}: ${timingsBreakdown(timings)}`,
-            'info',
-          )
-        }
-      } catch {
-        /* некорректное событие — игнорируем */
-      }
+      },
+      onError: () => {
+        this.sseConnected = false
+        this.sseHadError = true
+      },
+      events: {
+        status: (event) => {
+          const data = this.parseEvent<Status>(event)
+          if (data) this.status = data
+        },
+        jobs: (event) => {
+          const data = this.parseEvent<Job[]>(event)
+          if (data) this.jobs = data
+        },
+        log: (event) => {
+          const item = this.parseEvent<LogItem>(event)
+          if (item) this.logs = [...this.logs.slice(-499), item]
+        },
+        auth: (event) => {
+          const data = this.parseEvent<AuthStatus>(event)
+          if (data) this.auth = data
+        },
+        config: (event) => {
+          const data = this.parseEvent<Config>(event)
+          if (data) this.config = data
+        },
+        users: () => {
+          void this.refreshUsers()
+        },
+        providers: () => {
+          void this.refreshProviders()
+          void this.refreshVoices()
+        },
+        update: (event) => {
+          try {
+            this.applyUpdateStatus(JSON.parse((event as MessageEvent).data) as UpdateStatus)
+          } catch {
+            /* ignore */
+          }
+        },
+        latency: (event) => {
+          try {
+            const data = JSON.parse((event as MessageEvent).data) as {
+              job_id?: string
+              nick?: string
+              voice?: string
+              engine?: string
+              engine_label?: string
+              timings?: JobTimings
+              slow_synth?: boolean
+            }
+            const cfg = this.config?.latency
+            const timings = data?.timings
+            if (!cfg || !timings) return
+            const synthMs = timings.synth_ms ?? 0
+            const slowSynth = Boolean(
+              cfg.warn_enabled &&
+                (typeof data.slow_synth === 'boolean' ? data.slow_synth : synthMs >= cfg.warn_ms),
+            )
+            if (!slowSynth && !cfg.show_after_each) return
+            const who =
+              (data.nick ? `${data.nick} → ` : '') + (data.engine_label || data.engine || '—')
+            if (slowSynth) {
+              this.toast(
+                `Медленный синтез ${formatMs(synthMs)} · ${who}: ${timingsBreakdown(timings)}`,
+                'error',
+              )
+            } else {
+              this.toast(
+                `Синтез ${formatMs(synthMs)} · ожидание ${formatMs(queueWaitMs(timings))} · ${who}: ${timingsBreakdown(timings)}`,
+                'info',
+              )
+            }
+          } catch {
+            /* некорректное событие — игнорируем */
+          }
+        },
+      },
     })
   }
 

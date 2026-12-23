@@ -30,6 +30,30 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
   return response as unknown as T
 }
 
+export interface EventStreamOptions {
+  onOpen?: () => void
+  onError?: () => void
+  events?: Record<string, (event: MessageEvent) => void>
+}
+
+export interface EventStreamSubscription {
+  close(): void
+}
+
+export function subscribeEvents(options: EventStreamOptions): EventStreamSubscription {
+  const source = new EventSource('/api/events')
+  source.onopen = () => options.onOpen?.()
+  source.onerror = () => options.onError?.()
+  for (const [type, handler] of Object.entries(options.events ?? {})) {
+    source.addEventListener(type, handler as EventListener)
+  }
+  return {
+    close() {
+      source.close()
+    },
+  }
+}
+
 export async function fetchVoiceTest(
   voice: string,
   text: string,

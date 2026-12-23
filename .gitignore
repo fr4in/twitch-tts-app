@@ -217,6 +217,7 @@ audio_cache/
 config.json
 users.json
 frontend/node_modules/
+frontend/dist-demo/
 tts_app/web_dist/
 .tmp/
 !tts_app.spec

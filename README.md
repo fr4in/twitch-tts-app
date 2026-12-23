@@ -10,6 +10,7 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Frontend](https://img.shields.io/badge/Frontend-Svelte%205-FF3E00?style=flat-square&logo=svelte&logoColor=white)
 [![CI](https://github.com/fr4in/twitch-tts-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fr4in/twitch-tts-app/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/demo-GitHub%20Pages-9146ff?style=flat-square&logo=github)](https://fr4in.github.io/twitch-tts-app/)
 
 </div>
 
@@ -20,6 +21,8 @@ EventSub WebSocket · Supertonic 3 & Piper (ONNX) · OBS Overlay · WebView2
 Утилита для озвучки чата Twitch. Читает сообщения через **EventSub WebSocket** (плюс авторизованный IRC для точного тега `first-msg`), синтезирует речь локально (**Supertonic 3** или **Piper** через ONNX Runtime, без `torch`) либо через облачные сервисы и выводит звук на устройство Windows или в **OBS Browser Source**. Управляется через панель в окне WebView2 с иконкой в трее.
 
 Архитектура и потоки данных: [docs/architecture.md](docs/architecture.md).
+
+**Живая демка панели:** [fr4in.github.io/twitch-tts-app](https://fr4in.github.io/twitch-tts-app/) — интерактивный интерфейс с демо-данными в браузере (без реального Twitch и облачного TTS; кнопка проверки голоса использует системный синтез браузера).
 
 ## Быстрый старт
 

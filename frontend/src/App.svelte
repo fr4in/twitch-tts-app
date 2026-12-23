@@ -68,6 +68,7 @@
     Boolean(queue && (queue.fast_chat_active || activeCount > 1)),
   )
   const queueBacklogMs = $derived(Math.max(0, queue?.backlog_ms ?? 0))
+  const demoMode = import.meta.env.MODE === 'demo'
   let sidebarOpen = $state(false)
 
   const toastClasses: Record<string, string> = {
@@ -79,7 +80,19 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === 'Escape' && sidebarOpen) sidebarOpen = false }} />
 
-<div class="flex h-full min-h-0">
+<div class="flex h-full min-h-0 flex-col">
+  {#if demoMode}
+    <div class="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 border-b border-[#9146ff]/25 bg-[#9146ff]/10 px-3 py-2 text-center text-[12px] leading-snug text-[#d4bcff]">
+      <span>Интерактивное демо — данные хранятся только в браузере, звук озвучивает системный синтез браузера.</span>
+      <a
+        class="font-medium underline decoration-[#c4a7ff]/50 underline-offset-2 hover:text-white"
+        href="https://github.com/fr4in/twitch-tts-app/releases/latest"
+        target="_blank"
+        rel="noreferrer"
+      >Скачать версию для Windows</a>
+    </div>
+  {/if}
+  <div class="flex min-h-0 flex-1">
   {#if sidebarOpen}
     <button
       type="button"
@@ -231,6 +244,7 @@
         <SettingsPage />
       {/if}
     </main>
+  </div>
   </div>
 </div>
 

@@ -40,8 +40,13 @@ from .store import atomic_write_json, read_json_file
 
 DEFAULT_URL = "https://api.fish.audio"
 DEFAULT_MODEL = "s3-pro-free"
+# Таймауты потока: заголовки, первый звук, пауза между чанками и общий потолок.
+# Общий потолок не даёт зависшему запросу надолго занять единственный поток генерации.
 SPEAK_HEADER_TIMEOUT = 10.0
-STALL_TIMEOUT = 1.5
+SPEAK_FIRST_CHUNK_TIMEOUT = 10.0
+STALL_TIMEOUT = 5.0
+SPEAK_TOTAL_TIMEOUT = 25.0
+EVENT_POLL_INTERVAL = 0.1
 HEALTH_TIMEOUT = 5.0
 MODELS_TIMEOUT = 10.0
 CALIBRATION_PHRASES = (
@@ -79,11 +84,17 @@ class FishProvider(CloudProvider):
         data_dir: Path,
         transport: httpx.BaseTransport | None = None,
         *,
+        header_timeout: float = SPEAK_HEADER_TIMEOUT,
+        first_chunk_timeout: float = SPEAK_FIRST_CHUNK_TIMEOUT,
         stall_timeout: float = STALL_TIMEOUT,
+        total_timeout: float = SPEAK_TOTAL_TIMEOUT,
         base_url: str = DEFAULT_URL,
     ) -> None:
         super().__init__(data_dir, transport)
+        self.header_timeout = max(0.01, float(header_timeout))
+        self.first_chunk_timeout = max(0.01, float(first_chunk_timeout))
         self.stall_timeout = max(0.01, float(stall_timeout))
+        self.total_timeout = max(0.01, float(total_timeout))
         self.base_url = base_url.rstrip("/")
         self._library_path = self.data_dir / "fish_voices.json"
         self._library = self._load_library()
@@ -456,7 +467,10 @@ class FishProvider(CloudProvider):
             "model": self.model,
         }
         url = f"{self.base_url}/v1/tts"
-        header_timeout = httpx.Timeout(connect=5.0, read=SPEAK_HEADER_TIMEOUT, write=5.0, pool=5.0)
+        header_timeout = httpx.Timeout(
+            connect=5.0, read=self.header_timeout, write=5.0, pool=5.0
+        )
+        deadline = time.monotonic() + self.total_timeout
         chunks: list[bytes] = []
         try:
             with httpx.Client(
@@ -491,23 +505,49 @@ class FishProvider(CloudProvider):
                     threading.Thread(target=_reader, name="fish-stream", daemon=True).start()
                     got_any = False
                     received_bytes = 0
+                    wait_until: float | None = None
                     while True:
                         if stop_event.is_set():
                             response.close()
                             return None
+                        now = time.monotonic()
+                        if now >= deadline:
+                            response.close()
+                            raise self.note_failure(
+                                f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
+                                "запрос прерван"
+                            )
+                        if wait_until is None:
+                            wait = self.first_chunk_timeout if not got_any else self.stall_timeout
+                            wait_until = now + wait
+                        slice_timeout = max(0.0, min(wait_until, deadline) - now)
                         try:
-                            kind, payload = events.get(timeout=self.stall_timeout)
+                            kind, payload = events.get(
+                                timeout=min(slice_timeout, EVENT_POLL_INTERVAL)
+                            )
                         except queue.Empty:
+                            now = time.monotonic()
+                            if now >= deadline:
+                                response.close()
+                                raise self.note_failure(
+                                    f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
+                                    "запрос прерван"
+                                )
+                            if now < wait_until:
+                                continue
                             response.close()
                             if got_any:
                                 message = (
                                     "Fish Audio замолчал после "
                                     f"{pcm_duration_text(sum(len(c) for c in chunks))} с — "
-                                    "не прислал остаток фразы"
+                                    f"пауза в потоке больше {self.stall_timeout:g} с"
                                 )
                             else:
-                                message = "Fish Audio не начал говорить вовремя"
+                                message = (
+                                    f"Fish Audio не начал говорить за {self.first_chunk_timeout:g} с"
+                                )
                             raise self.note_failure(message)
+                        wait_until = None
                         if kind == "data":
                             received_bytes += len(payload)
                             if received_bytes > MAX_AUDIO_BYTES:

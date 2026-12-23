@@ -63,8 +63,8 @@ class EdgeProvider(CloudProvider):
     default_model = ""
     models: list[dict[str, str]] = []
     hint = (
-        "Бесплатные онлайн-голоса Microsoft Edge Neural, без ключа и регистрации. "
-        "Протокол неофициальный; нужны пакеты edge-tts и soundfile (есть в requirements.txt)."
+        "Бесплатно, без ключа и регистрации. Онлайн-голоса Microsoft Edge Neural; "
+        "протокол неофициальный; нужны пакеты edge-tts и soundfile (есть в requirements.txt)."
     )
 
     def __init__(

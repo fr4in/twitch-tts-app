@@ -72,6 +72,8 @@ class GoogleProvider(CloudProvider):
     models: list[dict[str, str]] = []
     hint = (
         "Google Cloud Text-to-Speech по API-ключу (X-Goog-Api-Key). "
+        "Бесплатно в месяц: 4 млн символов Standard и 4 млн WaveNet, 1 млн Chirp 3: HD "
+        "(нужен включённый биллинг; сверх лимита — платно). "
         "Список голосов зависит от языка; «Обновить голоса» загружает актуальные голоса выбранного языка."
     )
 

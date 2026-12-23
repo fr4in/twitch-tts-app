@@ -170,6 +170,81 @@ class _SlowStream(httpx.SyncByteStream):
         yield b"\x00\x00" * 200
 
 
+class _DelayedFirstChunkStream(httpx.SyncByteStream):
+    def __iter__(self):
+        time.sleep(0.3)
+        yield b"\x00\x00" * 200
+
+
+class _GappedStream(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b"\x00\x00" * 200
+        time.sleep(0.12)
+        yield b"\x00\x00" * 200
+
+
+class _TrickleStream(httpx.SyncByteStream):
+    def __iter__(self):
+        for _ in range(10):
+            time.sleep(0.02)
+            yield b"\x00\x00" * 200
+
+
+def test_fish_first_chunk_timeout(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_DelayedFirstChunkStream())
+
+    provider = FishProvider(
+        tmp_path,
+        make_transport(handler),
+        first_chunk_timeout=0.05,
+        stall_timeout=0.5,
+        total_timeout=1.0,
+    )
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    started = time.time()
+    with pytest.raises(ProviderError, match="не начал говорить"):
+        list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+    assert time.time() - started < 0.25
+
+
+def test_fish_stall_timeout_is_separate_from_first_chunk_timeout(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_GappedStream())
+
+    provider = FishProvider(
+        tmp_path,
+        make_transport(handler),
+        first_chunk_timeout=0.05,
+        stall_timeout=0.5,
+        total_timeout=1.0,
+    )
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    chunks = list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+    assert sum(len(chunk) for chunk in chunks) == 800
+
+
+def test_fish_total_timeout(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_TrickleStream())
+
+    provider = FishProvider(
+        tmp_path,
+        make_transport(handler),
+        first_chunk_timeout=0.5,
+        stall_timeout=0.5,
+        total_timeout=0.12,
+    )
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    started = time.time()
+    with pytest.raises(ProviderError, match="общий лимит"):
+        list(provider.synthesize("Привет", FISH_ID, __import__("threading").Event()))
+    assert time.time() - started < 0.6
+
+
 def test_fish_stream_stall_and_empty(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, stream=_SlowStream())

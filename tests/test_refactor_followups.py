@@ -5,8 +5,11 @@ import logging
 import threading
 import time
 
+from tts_app.config import Config
+from tts_app.models import TtsJob
 from tts_app.pipeline import MAX_OVERLAY_AUDIO, OVERLAY_AUDIO_TTL, PipelineState
 from tts_app.providers_facade import ProviderFacade
+from tts_app.tts.providers import ProviderError
 
 
 def test_worker_stop_joins_and_restart_uses_fresh_stop_event(service) -> None:
@@ -86,6 +89,156 @@ def test_synthesis_error_callback_runs_outside_lock(service) -> None:
     assert len(calls) == 1
     assert calls[0][1] is False
     assert "boom" in calls[0][0]
+
+
+def _enqueue_pipeline_job(pipeline, job_id: str, voice: str, text: str = "Привет") -> None:
+    cancel = threading.Event()
+    now = time.time()
+    entry = {
+        "id": job_id,
+        "message_id": job_id,
+        "nick": "tester",
+        "display_name": "Tester",
+        "level": "all",
+        "voice": voice,
+        "text": text,
+        "speak_text": text,
+        "text_segments": [],
+        "status": "queued",
+        "skip_reason": None,
+        "error": None,
+        "engine": None,
+        "timings": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    pipeline.state.add_job(job_id, entry, cancel)
+    pipeline.gen_queue.put(
+        TtsJob(
+            id=job_id,
+            message_id=job_id,
+            nick="tester",
+            display_name="Tester",
+            level="all",
+            voice=voice,
+            text=text,
+            created_at=now,
+            cancel_event=cancel,
+        )
+    )
+
+
+def _wait_pipeline_jobs(
+    pipeline, job_ids: list[str], statuses: set[str], timeout: float = 5.0
+) -> dict[str, dict]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        jobs = {item["id"]: item for item in pipeline.jobs_snapshot()}
+        if all(jobs.get(job_id, {}).get("status") in statuses for job_id in job_ids):
+            return jobs
+        time.sleep(0.02)
+    jobs = {item["id"]: item for item in pipeline.jobs_snapshot()}
+    raise AssertionError(f"задания не дошли до {statuses}: {jobs}")
+
+
+def _overlay_config() -> Config:
+    return Config(
+        auto_start=False,
+        channel="testchan",
+        default_voice="f1",
+        audio={"output": "overlay", "device": None},
+    )
+
+
+def test_fallback_recovered_cloud_errors_do_not_trigger_emergency_stop(service, monkeypatch) -> None:
+    service.store.save(_overlay_config())
+    pipeline = service._pipeline
+    service.cloud_store.update_fallback({"fallback_to_local": True, "fallback_voice": "f1"})
+    calls: list[str] = []
+    pipeline._on_emergency_stop = calls.append
+    pcm = b"\x00\x00" * 2400
+
+    def fake_synth(voice: str, text: str, stop_event=None) -> bytes:
+        if voice.startswith("fish_"):
+            raise ProviderError("Fish Audio замолчал после 0,5 с")
+        assert voice == "f1"
+        return pcm
+
+    monkeypatch.setattr(service.registry, "synthesize_pcm", fake_synth)
+    job_ids = [f"recovered-{index}" for index in range(3)]
+    pipeline.start_workers()
+    try:
+        for job_id in job_ids:
+            _enqueue_pipeline_job(pipeline, job_id, "fish_vasya")
+        jobs = _wait_pipeline_jobs(pipeline, job_ids, {"playing"})
+    finally:
+        pipeline.stop_workers()
+
+    assert calls == []
+    assert list(pipeline._synthesis_error_times) == []
+    assert service.stats["errors"] == 0
+    for job_id in job_ids:
+        job = jobs[job_id]
+        assert job["status"] == "playing"
+        assert job["fallback_from"] == "fish_vasya"
+        assert job["fallback_voice"] == "f1"
+        assert "замолчал" in (job.get("fallback_error") or "")
+
+
+def test_unvoiced_cloud_errors_still_trigger_emergency_stop(service, monkeypatch) -> None:
+    service.store.save(_overlay_config())
+    pipeline = service._pipeline
+    service.cloud_store.update_fallback({"fallback_to_local": False, "fallback_voice": ""})
+    calls: list[str] = []
+    pipeline._on_emergency_stop = calls.append
+
+    def fake_synth(voice: str, text: str, stop_event=None) -> bytes:
+        raise ProviderError(f"boom {voice}")
+
+    monkeypatch.setattr(service.registry, "synthesize_pcm", fake_synth)
+    job_ids = [f"unvoiced-{index}" for index in range(3)]
+    pipeline.start_workers()
+    try:
+        for job_id in job_ids:
+            _enqueue_pipeline_job(pipeline, job_id, "fish_vasya")
+        jobs = _wait_pipeline_jobs(pipeline, job_ids, {"error"})
+    finally:
+        pipeline.stop_workers()
+
+    assert len(pipeline._synthesis_error_times) == 3
+    assert len(calls) == 1
+    assert "частые ошибки синтеза" in calls[0]
+    assert all(jobs[job_id]["status"] == "error" for job_id in job_ids)
+    assert service.stats["errors"] == 3
+
+
+def test_failed_fallback_counts_once_per_unvoiced_job(service, monkeypatch) -> None:
+    service.store.save(_overlay_config())
+    pipeline = service._pipeline
+    service.cloud_store.update_fallback({"fallback_to_local": True, "fallback_voice": "f1"})
+    calls: list[str] = []
+    pipeline._on_emergency_stop = calls.append
+
+    def fake_synth(voice: str, text: str, stop_event=None) -> bytes:
+        if voice.startswith("fish_"):
+            raise ProviderError("cloud boom")
+        raise ProviderError("local boom")
+
+    monkeypatch.setattr(service.registry, "synthesize_pcm", fake_synth)
+    job_ids = [f"failed-fallback-{index}" for index in range(3)]
+    pipeline.start_workers()
+    try:
+        for job_id in job_ids:
+            _enqueue_pipeline_job(pipeline, job_id, "fish_vasya")
+        jobs = _wait_pipeline_jobs(pipeline, job_ids, {"error"})
+    finally:
+        pipeline.stop_workers()
+
+    assert len(pipeline._synthesis_error_times) == 3
+    assert len(calls) == 1
+    assert "частые ошибки синтеза" in calls[0]
+    assert all("local boom" in (jobs[job_id].get("error") or "") for job_id in job_ids)
+    assert service.stats["errors"] == 3
 
 
 def test_skip_publishes_jobs_snapshot_once(service, monkeypatch) -> None:

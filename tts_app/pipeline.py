@@ -854,6 +854,7 @@ class TtsPipeline:
         return self.registry.choose_fallback_voice(preferred)
 
     def _record_synthesis_error(self, message: str) -> None:
+        """Учесть фразу, которая осталась неозвученной (запасной голос не спас)."""
         now = time.time()
         with self._synthesis_lock:
             self._synthesis_error_times.append(now)
@@ -911,8 +912,6 @@ class TtsPipeline:
                 pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
             except Exception as exc:  # noqa: BLE001
                 unavailable = isinstance(exc, VoiceUnavailableError)
-                if not unavailable:
-                    self._record_synthesis_error(str(exc))
                 fallback_voice = self._fallback_voice_for(job.voice)
                 if fallback_voice is None and unavailable:
                     # Голос удалён/недоступен у провайдера: переозвучиваем локальным
@@ -921,6 +920,8 @@ class TtsPipeline:
                     preferred = settings.fallback_voice or self.store.get().default_voice
                     fallback_voice = self.registry.choose_fallback_voice(preferred)
                 if fallback_voice is None:
+                    if not unavailable:
+                        self._record_synthesis_error(str(exc))
                     self.stats["errors"] += 1
                     self.log.error("[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc)
                     self._update_job(job.id, status="error", error=str(exc))
@@ -948,6 +949,7 @@ class TtsPipeline:
                 try:
                     pcm = self.registry.synthesize_pcm(fallback_voice, job.text, job.cancel_event)
                 except Exception as exc2:  # noqa: BLE001
+                    self._record_synthesis_error(str(exc2))
                     self.stats["errors"] += 1
                     self.log.error(
                         "[озвучка] ошибка резервного синтеза (%s, %s): %s", job.nick, fallback_voice, exc2

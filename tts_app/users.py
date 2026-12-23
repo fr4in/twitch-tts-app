@@ -43,10 +43,19 @@ class UserStore:
                     level TEXT NOT NULL DEFAULT 'whitelist',
                     voice TEXT,
                     speak_nick INTEGER NOT NULL DEFAULT 0,
-                    no_command INTEGER NOT NULL DEFAULT 0
+                    no_command INTEGER NOT NULL DEFAULT 0,
+                    blocked INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            columns = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(whitelist)").fetchall()
+            }
+            if "blocked" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE whitelist ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chatters (
@@ -76,6 +85,7 @@ class UserStore:
             voice=row["voice"],
             speak_nick=bool(row["speak_nick"]),
             no_command=bool(row["no_command"]),
+            blocked=bool(row["blocked"]),
         )
 
     def list_users(self) -> list[UserEntry]:
@@ -98,6 +108,7 @@ class UserStore:
         voice: Optional[str] = None,
         speak_nick: bool = False,
         no_command: bool = False,
+        blocked: bool = False,
     ) -> UserEntry:
         key = _clean_nick(nick)
         if not key:
@@ -109,18 +120,33 @@ class UserStore:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO whitelist(nick, level, voice, speak_nick, no_command)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO whitelist(nick, level, voice, speak_nick, no_command, blocked)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(nick) DO UPDATE SET
                     level = excluded.level,
                     voice = excluded.voice,
                     speak_nick = excluded.speak_nick,
-                    no_command = excluded.no_command
+                    no_command = excluded.no_command,
+                    blocked = excluded.blocked
                 """,
-                (key, level, voice_value, int(bool(speak_nick)), int(bool(no_command))),
+                (
+                    key,
+                    level,
+                    voice_value,
+                    int(bool(speak_nick)),
+                    int(bool(no_command)),
+                    int(bool(blocked)),
+                ),
             )
             self._conn.commit()
-        return UserEntry(key, level, voice_value, bool(speak_nick), bool(no_command))
+        return UserEntry(
+            key,
+            level,
+            voice_value,
+            bool(speak_nick),
+            bool(no_command),
+            bool(blocked),
+        )
 
     def remove_user(self, nick: str) -> bool:
         key = _clean_nick(nick)

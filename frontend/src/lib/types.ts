@@ -284,6 +284,7 @@ export interface UserEntry {
   voice: string | null
   speak_nick: boolean
   no_command: boolean
+  blocked: boolean
 }
 
 export interface Device {

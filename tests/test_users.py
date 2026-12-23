@@ -41,12 +41,47 @@ def test_legacy_migration_and_crud(tmp_path: Path) -> None:
     assert other.speak_nick is True
     assert other.level == "whitelist"
 
-    store.set_user("NewUser", level="vip", voice="natasha", speak_nick=True, no_command=False)
+    store.set_user("NewUser", level="vip", voice="natasha", speak_nick=True, no_command=False, blocked=True)
     assert store.get_user("newuser").voice == "natasha"
+    assert store.get_user("newuser").blocked is True
+    assert store.get_user("newuser").to_dict()["blocked"] is True
     assert len(store.list_users()) == 3
     assert store.remove_user("newuser") is True
     assert store.remove_user("newuser") is False
     store.close()
+
+
+def test_existing_db_without_blocked_column_is_migrated(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "tts.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE whitelist (
+            nick TEXT PRIMARY KEY,
+            level TEXT NOT NULL DEFAULT 'whitelist',
+            voice TEXT,
+            speak_nick INTEGER NOT NULL DEFAULT 0,
+            no_command INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("INSERT INTO whitelist(nick, level) VALUES ('old', 'vip')")
+    conn.commit()
+    conn.close()
+
+    store = UserStore(db)
+    old = store.get_user("old")
+    assert old is not None and old.level == "vip" and old.blocked is False
+    store.set_user("old", level="vip", blocked=True)
+    assert store.get_user("old").blocked is True
+    store.close()
+
+    reopened = UserStore(db)
+    saved = reopened.get_user("old")
+    assert saved is not None and saved.blocked is True
+    reopened.close()
 
 
 def test_legacy_migration_failure_does_not_mark_done_and_retries(

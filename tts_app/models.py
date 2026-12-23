@@ -30,6 +30,7 @@ class UserEntry:
     voice: Optional[str] = None
     speak_nick: bool = False
     no_command: bool = False
+    blocked: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -38,6 +39,7 @@ class UserEntry:
             "voice": self.voice,
             "speak_nick": bool(self.speak_nick),
             "no_command": bool(self.no_command),
+            "blocked": bool(self.blocked),
         }
 
 

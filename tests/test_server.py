@@ -62,12 +62,21 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
 
         created = client.post(
             "/api/users",
-            json={"nick": "Viewer", "level": "whitelist", "voice": "irina", "speak_nick": True, "no_command": False},
+            json={
+                "nick": "Viewer",
+                "level": "whitelist",
+                "voice": "irina",
+                "speak_nick": True,
+                "no_command": False,
+                "blocked": True,
+            },
         )
         assert created.status_code == 200
         assert created.json()["nick"] == "viewer"
+        assert created.json()["blocked"] is True
         users = client.get("/api/users").json()["users"]
         assert len(users) == 1 and users[0]["voice"] == "irina"
+        assert users[0]["blocked"] is True
         deleted = client.delete("/api/users/viewer")
         assert deleted.json()["ok"] is True
         assert client.get("/api/users").json()["users"] == []

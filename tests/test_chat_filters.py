@@ -647,6 +647,45 @@ def test_pipeline_records_filter_skip_before_cooldown_and_does_not_consume_it(se
     assert "Только смайлы" in filter_logs[0]
 
 
+def test_pipeline_skips_blocked_user_with_history_and_rate_limited_log(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 100},
+            "fast_chat": {"enabled": False},
+            "all_messages": {"enabled": False},
+        }
+    )
+    svc.users.set_user("viewer", level="whitelist", blocked=True, no_command=True)
+
+    svc.handle_chat_event(_pipeline_event("привет", "blk-1"))
+    assert svc.gen_queue.qsize() == 0
+    skipped = [job for job in svc.jobs_snapshot() if job["id"] == "blk-1"]
+    assert len(skipped) == 1
+    assert skipped[0]["status"] == "skipped"
+    assert skipped[0]["skip_reason"] == "Озвучка запрещена (настройка пользователя)"
+    assert svc.stats["skipped"] == 1
+    assert svc.last_used == {}
+
+    svc.handle_chat_event(_pipeline_event("!tts снова", "blk-2"))
+    assert svc.gen_queue.qsize() == 0
+    skipped = [job for job in svc.jobs_snapshot() if job["status"] == "skipped"]
+    assert [job["id"] for job in skipped] == ["blk-1", "blk-2"]
+    assert svc.stats["skipped"] == 2
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    blocked_logs = [line for line in logs if "запрет озвучки" in line]
+    assert len(blocked_logs) == 1
+    assert "пропущено 1" in blocked_logs[0]
+    assert "viewer" in blocked_logs[0]
+
+    svc.users.set_user("viewer", level="whitelist", blocked=False, no_command=True)
+    svc.handle_chat_event(_pipeline_event("можно", "blk-3"))
+    assert svc.gen_queue.qsize() == 1
+    job = svc.gen_queue.get_nowait()
+    assert job.text == "можно"
+
+
 def test_pipeline_skips_repeated_phrase_and_logs_reason(service) -> None:
     svc = service
     svc.store.update(

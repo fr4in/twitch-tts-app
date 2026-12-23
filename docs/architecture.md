@@ -49,7 +49,7 @@ flowchart LR
 | `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob`; `ChatMessage` хранит mentions/reply и диапазоны смайлов из `message.fragments` |
 | `tts_app/chat_filters.py` | Чистые фильтры допуска: reply/упоминания, вырезание смайлов и стоп-слов с сегментами `spoken` для зачёркивания в UI, повторы слов/смайлов и фраз подряд, одинаковые сообщения подряд (`ChatFilterState`) |
 | `tts_app/emote_catalog.py` | Фоновый кэш кодов сторонних смайлов канала из публичных API 7TV, BTTV и FFZ; ошибки сети не ломают фильтрацию смайлов Twitch |
-| `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `first-seen` |
+| `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `no_command`, запрет озвучки (`blocked`), `first-seen` |
 | `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
 | `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
 | `tts_app/tts/providers/` | Облачные TTS-провайдеры, `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
@@ -82,7 +82,7 @@ flowchart LR
 | `data/api_token` | Локальный API-токен (DPAPI) |
 | `data/tokens.json` | Токены Twitch (DPAPI), при повреждении уходит в `*.broken-*` |
 | `data/cloud_tts.json` | Настройки облачных провайдеров и ключи (DPAPI), при повреждении уходит в `*.broken-*` |
-| `data/tts.db` | SQLite: пользователи, whitelist, персональные голоса |
+| `data/tts.db` | SQLite: пользователи, whitelist, персональные голоса, запрет озвучки |
 | `data/fish_voices.json`, `data/cloud_voices.json` | Локальные библиотеки голосов/кэш каталогов |
 | `models/` | Локальные ONNX-модели Supertonic 3 / Piper (в git и релиз не входят) |
 | `logs/` | Логи приложения (с маскированием секретов) |

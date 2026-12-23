@@ -41,7 +41,7 @@
   const titles: Record<PageId, { title: string; subtitle: string }> = {
     overview: { title: 'Обзор', subtitle: '' },
     voices: { title: 'Голоса', subtitle: 'Локальные голоса и подключённые облачные TTS-сервисы' },
-    users: { title: 'Пользователи', subtitle: 'Whitelist, роли и персональные голоса' },
+    users: { title: 'Пользователи', subtitle: 'Whitelist, персональные голоса и запрет озвучки' },
     queue: { title: 'Очередь', subtitle: 'Активные сообщения и история озвучки' },
     logs: { title: 'Логи', subtitle: 'События бота, Twitch и синтеза в реальном времени' },
     settings: { title: 'Настройки', subtitle: 'Канал, доступ, звук, облачные TTS, Twitch, хоткеи и автозапуск' },

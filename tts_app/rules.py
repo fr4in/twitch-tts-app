@@ -133,6 +133,14 @@ def evaluate_message(
     if not has_command and not accepts_without_command and not plain_all:
         return Decision(accepted=False, reason="no_command", silent=True)
 
+    if user_entry is not None and user_entry.blocked:
+        return Decision(
+            accepted=False,
+            reason="blocked",
+            reason_text="Озвучка запрещена (настройка пользователя)",
+            level=effective_level(msg, user_entry),
+        )
+
     if not accepts_without_command and not can_use_command(msg, cfg, user_entry):
         role_title = _ROLE_TITLES.get(dynamic_role(msg), dynamic_role(msg))
         reason_text = f"Нет доступа: {role_title}"

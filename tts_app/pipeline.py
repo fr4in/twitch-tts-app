@@ -315,6 +315,9 @@ class TtsPipeline:
         self._fast_chat_last_log_at = 0.0
         self._permission_skips = 0
         self._permission_skip_last_log_at = 0.0
+        self._blocked_skips = 0
+        self._blocked_skip_last_log_at = 0.0
+        self._blocked_skip_last_nick = ""
         self._filter_skips = 0
         self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
@@ -393,6 +396,9 @@ class TtsPipeline:
         self._fast_chat_last_log_at = 0.0
         self._permission_skips = 0
         self._permission_skip_last_log_at = 0.0
+        self._blocked_skips = 0
+        self._blocked_skip_last_log_at = 0.0
+        self._blocked_skip_last_nick = ""
         self._filter_skips = 0
         self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
@@ -411,6 +417,21 @@ class TtsPipeline:
         filters = self.store.get().chat_filters
         if filters.strip_emotes and filters.third_party_emote_sets:
             self.emote_catalog.ensure_refresh()
+
+    def _log_blocked_skip(self, nick: str, event_time: float) -> None:
+        self._blocked_skips += 1
+        self._blocked_skip_last_nick = str(nick or "")
+        if (
+            self._blocked_skip_last_log_at <= 0.0
+            or event_time - self._blocked_skip_last_log_at >= FAST_CHAT_LOG_INTERVAL
+        ):
+            self.log.info(
+                "[бот] запрет озвучки: пропущено %d (последний: %s)",
+                self._blocked_skips,
+                self._blocked_skip_last_nick or "—",
+            )
+            self._blocked_skip_last_log_at = event_time
+            self._blocked_skips = 0
 
     def _log_filter_skip(self, reason: str, detail: str, event_time: float) -> None:
         self._filter_skips += 1
@@ -570,6 +591,16 @@ class TtsPipeline:
             self.log.info(line)
         event_time = float(received_at) if received_at is not None else time.time()
         if not decision.accepted:
+            if decision.reason == "blocked":
+                reason = decision.reason_text or "Озвучка запрещена"
+                self.stats["skipped"] += 1
+                self._record_skipped_job(
+                    msg, decision, event_time, reason, user_entry=user_entry
+                )
+                self._log_blocked_skip(msg.nick, event_time)
+                self._publish_jobs()
+                self._publish_status()
+                return
             if decision.reason == "chat_filter":
                 reason = decision.reason_text or "Фильтр сообщения"
                 self.stats["skipped"] += 1

@@ -446,3 +446,50 @@ def test_allow_roles_all_covers_every_role_and_role_toggles_are_independent() ->
         make_msg(text="!tts привет", is_mod=True), cfg_roles, None, VOICES, {}, 100.0
     ).accepted
 
+
+def test_blocked_user_is_not_voiced_even_if_roles_allow() -> None:
+    cfg = Config.model_validate(
+        {
+            "allow_roles": {"all": True},
+            "all_messages": {"enabled": True},
+            "special_rules": {"first_msg_without_command": True},
+        }
+    )
+    blocked = UserEntry("viewer", level="whitelist", blocked=True)
+    expected = "Озвучка запрещена (настройка пользователя)"
+    for msg in (
+        make_msg(text="!tts привет"),
+        make_msg(text="привет"),
+        make_msg(text="!tts привет", is_broadcaster=True),
+        make_msg(text="привет", is_first_msg=True),
+    ):
+        decision = evaluate_message(msg, cfg, blocked, VOICES, {}, 100.0)
+        assert not decision.accepted and decision.reason == "blocked", msg
+        assert decision.reason_text == expected
+
+    # Без all_messages обычное сообщение без команды игнорируется как раньше.
+    cfg_command_only = Config.model_validate({"allow_roles": {"all": True}})
+    silent = evaluate_message(
+        make_msg(text="привет"), cfg_command_only, blocked, VOICES, {}, 100.0
+    )
+    assert not silent.accepted and silent.reason == "no_command" and silent.silent
+    command = evaluate_message(
+        make_msg(text="!tts привет"), cfg_command_only, blocked, VOICES, {}, 100.0
+    )
+    assert not command.accepted and command.reason == "blocked"
+    no_command_cfg = Config.model_validate({"allow_roles": {"all": True}})
+    no_command_blocked = evaluate_message(
+        make_msg(text="привет"),
+        no_command_cfg,
+        UserEntry("viewer", no_command=True, blocked=True),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not no_command_blocked.accepted and no_command_blocked.reason == "blocked"
+
+    allowed = UserEntry("viewer", level="whitelist", blocked=False)
+    assert evaluate_message(
+        make_msg(text="!tts привет"), cfg_command_only, allowed, VOICES, {}, 100.0
+    ).accepted
+

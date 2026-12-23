@@ -72,6 +72,7 @@ class UserBody(BaseModel):
     voice: str | None = None
     speak_nick: bool = False
     no_command: bool = False
+    blocked: bool = False
 
 
 class AutostartBody(BaseModel):
@@ -402,6 +403,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
                 voice=voice,
                 speak_nick=body.speak_nick,
                 no_command=body.no_command,
+                blocked=body.blocked,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

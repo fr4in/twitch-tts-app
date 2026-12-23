@@ -16,13 +16,13 @@
   import { LEVEL_LABELS, LEVEL_ORDER, voiceLabel } from '../lib/format'
   import type { UserEntry } from '../lib/types'
 
-  type SortKey = 'nick' | 'level' | 'voice' | 'speak_nick' | 'no_command'
+  type SortKey = 'nick' | 'level' | 'voice' | 'speak_nick' | 'no_command' | 'blocked'
   type SortDir = 'asc' | 'desc'
 
   const SORT_KEY = 'tts.users.sort'
   const DIR_KEY = 'tts.users.dir'
   const LEVEL_KEY = 'tts.users.level'
-  const SORT_KEYS: SortKey[] = ['nick', 'level', 'voice', 'speak_nick', 'no_command']
+  const SORT_KEYS: SortKey[] = ['nick', 'level', 'voice', 'speak_nick', 'no_command', 'blocked']
   const LEVEL_RANK: Record<string, number> = {
     broadcaster: 0,
     mod: 1,
@@ -52,7 +52,7 @@
   }
 
   function defaultDir(key: SortKey): SortDir {
-    return key === 'speak_nick' || key === 'no_command' ? 'desc' : 'asc'
+    return key === 'speak_nick' || key === 'no_command' || key === 'blocked' ? 'desc' : 'asc'
   }
 
   let modalOpen = $state(false)
@@ -65,6 +65,7 @@
     voice: null,
     speak_nick: false,
     no_command: false,
+    blocked: false,
   })
 
   let sortKey = $state<SortKey>(
@@ -133,6 +134,8 @@
           return Number(a.speak_nick) - Number(b.speak_nick) || byNick(a, b)
         case 'no_command':
           return Number(a.no_command) - Number(b.no_command) || byNick(a, b)
+        case 'blocked':
+          return Number(a.blocked) - Number(b.blocked) || byNick(a, b)
         default:
           return byNick(a, b)
       }
@@ -163,13 +166,13 @@
 
   function openAdd(): void {
     editing = false
-    form = { nick: '', level: 'whitelist', voice: null, speak_nick: false, no_command: false }
+    form = { nick: '', level: 'whitelist', voice: null, speak_nick: false, no_command: false, blocked: false }
     modalOpen = true
   }
 
   function openEdit(user: UserEntry): void {
     editing = true
-    form = { ...user }
+    form = { ...user, blocked: Boolean(user.blocked) }
     modalOpen = true
   }
 
@@ -186,6 +189,7 @@
         voice: form.voice || null,
         speak_nick: form.speak_nick,
         no_command: form.no_command,
+        blocked: form.blocked,
       })
       modalOpen = false
       app.toast(editing ? 'Пользователь обновлён' : 'Пользователь добавлен', 'success')
@@ -214,6 +218,7 @@
       <p class="mt-1 max-w-2xl text-xs leading-relaxed text-zinc-500">
         Пользователи из whitelist всегда могут вызвать озвучку, даже если их роль отключена в настройках.
         Персональный голос и префикс «ник пишет:» применяются только к ним.
+        Тумблер «Не озвучивать сообщения» полностью запрещает озвучку ника — с командой и без неё.
       </p>
     </div>
     <button type="button" class="btn btn-primary btn-sm" onclick={openAdd}>
@@ -325,6 +330,14 @@
                   {:else}<ChevronsUpDown size={12} class="opacity-40" />{/if}
                 </button>
               </th>
+              <th class="px-4 py-3 font-medium">
+                <button type="button" class="inline-flex items-center gap-1 uppercase tracking-wider transition-colors hover:text-zinc-200" onclick={() => setSort('blocked')}>
+                  Не озвучивать
+                  {#if sortKey === 'blocked'}
+                    {#if sortDir === 'asc'}<ArrowUp size={12} />{:else}<ArrowDown size={12} />{/if}
+                  {:else}<ChevronsUpDown size={12} class="opacity-40" />{/if}
+                </button>
+              </th>
               <th class="px-4 py-3 text-right font-medium">Действия</th>
             </tr>
           </thead>
@@ -343,6 +356,11 @@
                 </td>
                 <td class="px-4 py-3">
                   {#if user.no_command}Да{:else}<span class="text-zinc-600">Нет</span>{/if}
+                </td>
+                <td class="px-4 py-3">
+                  {#if user.blocked}
+                    <span class="chip chip-red">Запрещено</span>
+                  {:else}<span class="text-zinc-600">Нет</span>{/if}
                 </td>
                 <td class="px-4 py-3">
                   <div class="flex justify-end gap-1">
@@ -399,12 +417,24 @@
           </div>
           <Toggle checked={form.speak_nick} onchange={(value) => (form.speak_nick = value)} />
         </div>
+        <div class="divider"></div>
         <div class="flex items-center justify-between gap-4">
           <div>
             <p class="text-[13px] font-medium text-zinc-200">Без команды</p>
             <p class="text-[11.5px] text-zinc-500">Озвучивать все сообщения пользователя без !tts</p>
           </div>
           <Toggle checked={form.no_command} onchange={(value) => (form.no_command = value)} />
+        </div>
+        <div class="divider"></div>
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Не озвучивать сообщения</p>
+            <p class="text-[11.5px] text-zinc-500">
+              Полный запрет: сообщения не озвучиваются ни с командой, ни без неё, даже если роль,
+              whitelist или «Все зрители» разрешают. Остальные настройки сохранятся.
+            </p>
+          </div>
+          <Toggle checked={form.blocked} onchange={(value) => (form.blocked = value)} />
         </div>
       </div>
       <div class="flex justify-end gap-2 pt-1">

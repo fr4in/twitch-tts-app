@@ -12,8 +12,6 @@ import time
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
-from scipy.signal import butter, sosfilt
 
 from .audio_utils import OUTPUT_RATE
 
@@ -131,6 +129,8 @@ def _highpass(samples: np.ndarray, rate: int, cutoff_hz: float) -> np.ndarray:
     cutoff = float(cutoff_hz or 0.0)
     if cutoff <= 0 or rate <= cutoff * 4 or len(samples) < 8:
         return samples
+    from scipy.signal import butter, sosfilt
+
     sos = butter(2, cutoff, btype="highpass", fs=rate, output="sos")
     return sosfilt(sos, samples)
 
@@ -153,6 +153,8 @@ def _repair_clicks(samples: np.ndarray, rate: int) -> np.ndarray:
     """Осторожно убрать одиночные импульсные щелчки, не трогая речь."""
     if len(samples) < 8:
         return samples
+    from scipy.ndimage import uniform_filter1d
+
     window = max(3, int(rate * 0.005))
     local_rms = np.sqrt(uniform_filter1d(samples * samples, size=window, mode="nearest") + 1e-12)
     average = 0.5 * (samples[:-2] + samples[2:])
@@ -180,6 +182,9 @@ def _deess(samples: np.ndarray, rate: int, strength: str) -> np.ndarray:
         max_reduction_db = 3.0
     if rate <= 10000:
         return samples
+    from scipy.ndimage import uniform_filter1d
+    from scipy.signal import butter, sosfilt
+
     sos = butter(2, 5000.0, btype="lowpass", fs=rate, output="sos")
     low = sosfilt(sos, samples)
     high = samples - low
@@ -285,6 +290,8 @@ def process_pcm(
 def _sibilance_db(samples: np.ndarray, rate: int) -> float:
     if len(samples) < 64 or rate < 12000:
         return -120.0
+    from scipy.signal import butter, sosfilt
+
     sos = butter(2, 5000.0, btype="highpass", fs=rate, output="sos")
     high = sosfilt(sos, samples)
     rms, _ = _frame_rms(samples, rate, 10.0)

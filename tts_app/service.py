@@ -267,13 +267,17 @@ class TTSService:
         await self._auto_start()
 
     def start_local_warmup(self) -> None:
-        """Запустить фоновый прогрев локальных голосов, не блокируя старт приложения."""
+        """Запустить фоновый прогрев нужных локальных голосов после старта бота."""
 
         def _run() -> None:
             try:
                 cfg = self.store.get()
                 fallback = self.cloud_store.get().fallback_voice
-                warmed = self.registry.warmup_local_voices(cfg.default_voice, fallback)
+                warmed = self.registry.warmup_local_voices(
+                    cfg.default_voice,
+                    fallback,
+                    random_choice=bool(cfg.default_voice_random),
+                )
                 if warmed:
                     self.log.info(
                         "[озвучка] локальные голоса прогреты: %s", ", ".join(warmed)
@@ -282,6 +286,17 @@ class TTSService:
                 self.log.warning("[озвучка] прогрев локальных голосов не удался: %s", exc)
 
         threading.Thread(target=_run, name="tts-warmup", daemon=True).start()
+
+    async def _unload_local_models(self) -> None:
+        try:
+            unloaded = await asyncio.to_thread(self.registry.unload_local_voices)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[озвучка] не удалось выгрузить локальные модели: %s", exc)
+            return
+        if unloaded:
+            self.log.info(
+                "[озвучка] локальные модели выгружены: %s", ", ".join(unloaded)
+            )
 
     async def shutdown(self) -> None:
         await self._stop_token_keepalive()
@@ -328,6 +343,7 @@ class TTSService:
 
     async def start_bot(self) -> None:
         await self._twitch.start_bot()
+        self.start_local_warmup()
 
     async def _run_twitch(self, cfg: Config) -> None:
         await self._twitch._run_twitch(cfg)
@@ -357,7 +373,10 @@ class TTSService:
         await self._twitch._stop_twitch_task()
 
     async def stop_bot(self) -> None:
-        await self._twitch.stop_bot()
+        try:
+            await self._twitch.stop_bot()
+        finally:
+            await self._unload_local_models()
 
     def auth_status(self) -> dict[str, Any]:
         return self._twitch.auth_status()

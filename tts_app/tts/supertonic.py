@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Iterator
 
@@ -38,8 +39,9 @@ class SupertonicEngine:
         self._styles_dir = self.model_dir / "voice_styles"
         self._model = None
         self._sample_rate = OUTPUT_RATE
-        self._styles: dict[str, object] = {}
-        self._lock = threading.Lock()
+        self._styles: OrderedDict[str, object] = OrderedDict()
+        self._max_style_cache = 2
+        self._lock = threading.RLock()
         self._warmed = False
         self._load_failed: str | None = None
 
@@ -71,16 +73,21 @@ class SupertonicEngine:
 
     def _get_style(self, voice_id: str):
         key = voice_id.upper()
-        if key in self._styles:
-            return self._styles[key]
-        from .supertonic_helper import load_voice_style
+        with self._lock:
+            cached = self._styles.get(key)
+            if cached is not None:
+                self._styles.move_to_end(key)
+                return cached
+            from .supertonic_helper import load_voice_style
 
-        path = self._styles_dir / f"{key}.json"
-        if key not in self.available_voices() or not path.is_file():
-            raise ValueError(f"нет такого голоса Supertonic: {voice_id}. Есть: {', '.join(self.available_voices())}")
-        style = load_voice_style([str(path)])
-        self._styles[key] = style
-        return style
+            path = self._styles_dir / f"{key}.json"
+            if key not in self.available_voices() or not path.is_file():
+                raise ValueError(f"нет такого голоса Supertonic: {voice_id}. Есть: {', '.join(self.available_voices())}")
+            style = load_voice_style([str(path)])
+            self._styles[key] = style
+            while len(self._styles) > self._max_style_cache:
+                self._styles.popitem(last=False)
+            return style
 
     def _synthesize_impl(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
         from .supertonic_helper import chunk_text
@@ -106,9 +113,9 @@ class SupertonicEngine:
             yield float_to_pcm16_mono(audio, rate, OUTPUT_RATE)
 
     def warmup(self) -> None:
-        """Заранее загрузить модель и прогреть первый синтез (в фоне при старте)."""
-        self._ensure_loaded()
+        """Заранее загрузить модель и прогреть первый синтез (в фоне при старте бота)."""
         with self._lock:
+            self._ensure_loaded()
             if self._warmed:
                 return
             self._warmed = True
@@ -121,6 +128,18 @@ class SupertonicEngine:
             except Exception:  # noqa: BLE001
                 pass
 
+    def unload(self) -> bool:
+        """Освободить ONNX-модель и кэш стилей; при следующем синтезе загрузятся заново."""
+        with self._lock:
+            had_model = self._model is not None
+            had_resources = bool(self._styles) or self._warmed
+            self._model = None
+            self._styles.clear()
+            self._warmed = False
+            self._load_failed = None
+            return had_model or had_resources
+
     def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
-        self.warmup()
-        yield from self._synthesize_impl(text, voice_id, stop_event)
+        with self._lock:
+            self.warmup()
+            yield from self._synthesize_impl(text, voice_id, stop_event)

@@ -45,8 +45,19 @@
   const warnMs = $derived(app.config?.latency.warn_ms ?? 3000)
 
   let nowMs = $state(Date.now())
+  let pageVisible = $state(
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+  )
   $effect(() => {
-    if (!current) return
+    const update = () => {
+      pageVisible = document.visibilityState === 'visible'
+    }
+    document.addEventListener('visibilitychange', update)
+    update()
+    return () => document.removeEventListener('visibilitychange', update)
+  })
+  $effect(() => {
+    if (!current || !pageVisible) return
     nowMs = Date.now()
     const timer = window.setInterval(() => {
       nowMs = Date.now()

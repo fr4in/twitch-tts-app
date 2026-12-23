@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from typing import Iterable
 
 import numpy as np
-from scipy.signal import butter, sosfilt
 
 from .audio_utils import OUTPUT_RATE
 
@@ -109,6 +108,8 @@ def _peaking_sos(sample_rate: int, freq: float, q: float, gain_db: float) -> np.
 
 
 def _apply_eq(samples: np.ndarray, sample_rate: int, eq: Iterable[tuple[float, float, float]]) -> np.ndarray:
+    from scipy.signal import sosfilt
+
     result = samples
     nyquist = sample_rate / 2.0
     for freq, q, gain_db in eq:
@@ -229,6 +230,8 @@ def apply_preset(samples: np.ndarray, sample_rate: int, preset: AudioFxPreset) -
         x = _trim_silence(x, sample_rate)
     x = _apply_fades(x, sample_rate, preset.fade_ms)
     if preset.highpass_hz > 0 and sample_rate > preset.highpass_hz * 4:
+        from scipy.signal import butter, sosfilt
+
         sos = butter(2, preset.highpass_hz, btype="highpass", fs=sample_rate, output="sos")
         x = sosfilt(sos, x)
     if preset.eq:

@@ -29,7 +29,7 @@ class PiperEngine:
         self.models_dir = Path(models_dir)
         self._voices: dict[str, Path] = {}
         self._loaded: dict[str, object] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._discover()
 
     def _discover(self) -> None:
@@ -49,9 +49,6 @@ class PiperEngine:
 
     def _get_voice(self, voice_id: str):
         key = voice_id.lower()
-        cached = self._loaded.get(key)
-        if cached is not None:
-            return cached
         with self._lock:
             cached = self._loaded.get(key)
             if cached is not None:
@@ -80,14 +77,22 @@ class PiperEngine:
         """Загрузить и прогреть голос Piper, чтобы первая фраза не ждала загрузки."""
         self._get_voice(voice_id)
 
-    def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
-        from piper_tts import SynthesisConfig
+    def unload(self) -> bool:
+        """Выгрузить загруженные голоса Piper; при следующем синтезе загрузятся заново."""
+        with self._lock:
+            had_loaded = bool(self._loaded)
+            self._loaded.clear()
+            return had_loaded
 
-        voice = self._get_voice(voice_id)
-        synth = SynthesisConfig(noise_scale=0.5, noise_w_scale=0.333)
-        for chunk in voice.synthesize(text, synth):
-            if stop_event.is_set():
-                return
-            audio = np.frombuffer(chunk.audio_int16_bytes, dtype="<i2").astype(np.float32) / 32768.0
-            if len(audio):
-                yield float_to_pcm16_mono(audio, int(chunk.sample_rate), OUTPUT_RATE)
+    def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
+        with self._lock:
+            from piper_tts import SynthesisConfig
+
+            voice = self._get_voice(voice_id)
+            synth = SynthesisConfig(noise_scale=0.5, noise_w_scale=0.333)
+            for chunk in voice.synthesize(text, synth):
+                if stop_event.is_set():
+                    return
+                audio = np.frombuffer(chunk.audio_int16_bytes, dtype="<i2").astype(np.float32) / 32768.0
+                if len(audio):
+                    yield float_to_pcm16_mono(audio, int(chunk.sample_rate), OUTPUT_RATE)

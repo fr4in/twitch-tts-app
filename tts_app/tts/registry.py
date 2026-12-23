@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 import threading
 import time
@@ -61,6 +62,10 @@ class VoiceRegistry:
         }
         self._catalog: dict[str, VoiceInfo] | None = None
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._last_local_use = 0.0
+        self._local_active = 0
+        self._warming = 0
         self._cloud = CloudTtsSettings()
         self.configure_cloud(provider_settings or CloudTtsSettings())
 
@@ -209,24 +214,75 @@ class VoiceRegistry:
             return "f1"
         return sorted(local)[0]
 
-    def warmup_local_voices(self, preferred: str = "", fallback: str = "") -> list[str]:
-        """Фоновый прогрев Supertonic и выбранных Piper-голосов; ошибки не критичны."""
+    def warmup_local_voices(
+        self,
+        preferred: str = "",
+        fallback: str = "",
+        *,
+        random_choice: bool = False,
+    ) -> list[str]:
+        """Фоновый прогрев только тех локальных движков, которые могут участвовать в озвучке."""
+        preferred_alias = normalize_voice_alias(preferred)
+        fallback_alias = normalize_voice_alias(fallback)
+        supertonic_aliases = {voice.lower() for voice in SUPERTONIC_VOICES}
+        warm_supertonic = (
+            preferred_alias in supertonic_aliases
+            or fallback_alias in supertonic_aliases
+            or (random_choice and bool(self.supertonic.available_voices()))
+        )
+        piper_aliases = set(self.piper.available_voices())
+        piper_targets: list[str] = []
+        for candidate in (preferred_alias, fallback_alias):
+            if candidate and candidate in piper_aliases and candidate not in piper_targets:
+                piper_targets.append(candidate)
+
+        with self._lifecycle_lock:
+            self._warming += 1
+            self._last_local_use = time.monotonic()
         warmed: list[str] = []
         try:
-            self.supertonic.warmup()
-            warmed.append("supertonic")
-        except Exception:  # noqa: BLE001
-            pass
-        piper_aliases = set(self.piper.available_voices())
-        for candidate in (preferred, fallback):
-            alias = normalize_voice_alias(candidate)
-            if alias and alias in piper_aliases and alias not in warmed:
+            if warm_supertonic:
+                try:
+                    self.supertonic.warmup()
+                    warmed.append("supertonic")
+                except Exception:  # noqa: BLE001
+                    pass
+            for alias in piper_targets:
                 try:
                     self.piper.warmup(alias)
                     warmed.append(alias)
                 except Exception:  # noqa: BLE001
                     pass
+        finally:
+            with self._lifecycle_lock:
+                self._warming -= 1
+                self._last_local_use = time.monotonic()
         return warmed
+
+    def unload_local_voices(self) -> list[str]:
+        """Выгрузить локальные модели и кэши голосов из памяти."""
+        with self._lifecycle_lock:
+            self._last_local_use = 0.0
+        unloaded: list[str] = []
+        if self.supertonic.unload():
+            unloaded.append("supertonic")
+        if self.piper.unload():
+            unloaded.append("piper")
+        if unloaded:
+            gc.collect()
+        return unloaded
+
+    def unload_local_voices_if_idle(self, idle_sec: float) -> list[str]:
+        """Выгрузить локальные модели, если ими не пользовались дольше `idle_sec`."""
+        if idle_sec <= 0:
+            return []
+        now = time.monotonic()
+        with self._lifecycle_lock:
+            if self._warming > 0 or self._local_active > 0:
+                return []
+            if self._last_local_use <= 0.0 or now - self._last_local_use < idle_sec:
+                return []
+        return self.unload_local_voices()
 
     def resolve(self, alias: str | None) -> VoiceInfo | None:
         canonical = normalize_voice_alias(alias)
@@ -248,6 +304,11 @@ class VoiceRegistry:
             raise ValueError(f"голос недоступен: {alias}")
         stop = stop_event or threading.Event()
         engine = self._engines[info.engine]
+        is_local = info.engine in LOCAL_ENGINES
+        if is_local:
+            with self._lifecycle_lock:
+                self._local_active += 1
+                self._last_local_use = time.monotonic()
         started = time.perf_counter()
         completed = False
         try:
@@ -260,6 +321,10 @@ class VoiceRegistry:
                 self.refresh_catalog()
             raise
         finally:
+            if is_local:
+                with self._lifecycle_lock:
+                    self._local_active = max(0, self._local_active - 1)
+                    self._last_local_use = time.monotonic()
             if completed and isinstance(engine, CloudProvider) and not stop.is_set():
                 engine.record_timing((time.perf_counter() - started) * 1000.0)
 

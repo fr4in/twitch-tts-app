@@ -42,6 +42,8 @@ SKIP_REASON_EMERGENCY_STOP = "Аварийная остановка"
 SKIP_REASON_CANCELLED = "Отменено"
 SKIP_REASON_EMPTY_AUDIO = "Синтез не дал звука"
 SKIP_REASON_PLAYBACK_INTERRUPTED = "Воспроизведение прервано"
+LOCAL_MODEL_IDLE_UNLOAD_SEC = 10 * 60.0
+LOCAL_MODEL_IDLE_CHECK_SEC = 60.0
 
 
 def _estimate_speech_ms(text: str) -> float:
@@ -328,6 +330,7 @@ class TtsPipeline:
         self._synthesis_lock = threading.Lock()
         self._synthesis_error_times: deque[float] = deque()
         self._emergency_stop_scheduled = False
+        self._next_local_idle_check = 0.0
 
     # ------------------------------------------------------------------ workers
 
@@ -847,12 +850,31 @@ class TtsPipeline:
 
     # ------------------------------------------------------------------ workers
 
+    def _maybe_unload_idle_local_models(self) -> None:
+        now = time.monotonic()
+        if now < self._next_local_idle_check:
+            return
+        self._next_local_idle_check = now + LOCAL_MODEL_IDLE_CHECK_SEC
+        try:
+            unloaded = self.registry.unload_local_voices_if_idle(
+                LOCAL_MODEL_IDLE_UNLOAD_SEC
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[озвучка] не удалось выгрузить локальные модели: %s", exc)
+            return
+        if unloaded:
+            self.log.info(
+                "[озвучка] локальные модели выгружены после простоя: %s",
+                ", ".join(unloaded),
+            )
+
     def _generation_loop(self) -> None:
         stop = self._workers_stop
         while not stop.is_set():
             try:
                 job = self.gen_queue.get(timeout=0.2)
             except queue.Empty:
+                self._maybe_unload_idle_local_models()
                 continue
             if job is None:
                 break

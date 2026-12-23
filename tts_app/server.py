@@ -239,7 +239,9 @@ def create_app(service: TTSService | None = None) -> FastAPI:
             shown = await asyncio.to_thread(callback)
         except Exception as exc:  # noqa: BLE001
             log.warning("[окно] не удалось показать окно: %s", exc)
-            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=503)
+            return JSONResponse(
+                {"ok": False, "detail": "не удалось показать окно"}, status_code=503
+            )
         if not shown:
             return JSONResponse({"ok": False, "detail": "не удалось показать окно"}, status_code=503)
         return {"ok": True}
@@ -592,13 +594,6 @@ def create_app(service: TTSService | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path in ("docs", "redoc", "openapi.json") or full_path.startswith(("docs/", "redoc/")):
             raise HTTPException(status_code=404, detail="Not Found")
-        candidate = (web_dist / full_path).resolve()
-        try:
-            candidate.relative_to(web_dist.resolve())
-        except ValueError:
-            raise HTTPException(status_code=404, detail="Not Found")
-        if candidate.is_file():
-            return FileResponse(candidate)
         if "." in Path(full_path).name and full_path not in ("", "index.html"):
             raise HTTPException(status_code=404, detail="Not Found")
         return _index_response()

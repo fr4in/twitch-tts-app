@@ -902,15 +902,15 @@ def _provider_transport(*, fail: set[str] | None = None) -> httpx.MockTransport:
     failing = fail or set()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if "7tv.io" in url:
+        host = (request.url.host or "").lower()
+        if host == "7tv.io":
             if "7tv" in failing:
                 return httpx.Response(500, text="down")
             return httpx.Response(
                 200,
                 json={"emote_set": {"emotes": [{"name": "pepeD"}, {"name": "Kappa"}]}},
             )
-        if "betterttv" in url:
+        if host == "api.betterttv.net":
             if "bttv" in failing:
                 return httpx.Response(503, text="down")
             return httpx.Response(
@@ -920,7 +920,7 @@ def _provider_transport(*, fail: set[str] | None = None) -> httpx.MockTransport:
                     "sharedEmotes": [{"code": "KEKW"}],
                 },
             )
-        if "frankerfacez" in url:
+        if host == "api.frankerfacez.com":
             if "ffz" in failing:
                 return httpx.Response(502, text="down")
             return httpx.Response(

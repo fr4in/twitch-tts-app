@@ -1187,6 +1187,39 @@ audio { height: 32px; max-width: 100%; min-width: 210px; flex: 1 1 210px; }
 # --------------------------------------------------------------------------- сервер
 
 
+def _wav_lookup(base: Path, rel: str) -> Path | None:
+    """Найти разрешённый WAV по относительному пути через обход файлов (без сборки пути из URL)."""
+    folder, sep, rest = rel.partition("/")
+    if folder not in ("app", "raw") or not sep:
+        return None
+    voice, sep2, filename = rest.partition("/")
+    if (
+        not sep2
+        or not voice
+        or voice in (".", "..")
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in rel
+        or not filename.endswith(".wav")
+    ):
+        return None
+    root = base / folder
+    if not root.is_dir():
+        return None
+    for candidate in root.glob("*/*.wav"):
+        if candidate.parent.name != voice or candidate.name != filename:
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if base in resolved.parents and resolved.is_file():
+            return resolved
+        return None
+    return None
+
+
 def make_handler(
     out_dir: Path,
     valid_keys: set[str] | None = None,
@@ -1264,17 +1297,8 @@ def make_handler(
                 self._send(200, data, "application/json; charset=utf-8")
                 return
             rel = unquote(path).lstrip("/")
-            parts = rel.split("/")
-            if (
-                len(parts) == 3
-                and parts[0] in ("app", "raw")
-                and parts[2].endswith(".wav")
-                and all(part not in ("", ".", "..") and "\\" not in part for part in parts)
-            ):
-                target = (base / parts[0] / parts[1] / parts[2]).resolve()
-                if base not in target.parents or not target.is_file():
-                    self._send(404, b"not found")
-                    return
+            target = _wav_lookup(base, rel)
+            if target is not None:
                 self._serve_wav(target)
                 return
             self._send(404, b"not found")

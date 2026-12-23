@@ -188,6 +188,15 @@ def test_window_show_endpoint(tmp_path: Path) -> None:
 
         svc.on_show_window = lambda: False
         assert client.post("/api/window/show").status_code == 503
+
+        def fail() -> bool:
+            raise RuntimeError("internal secret detail")
+
+        svc.on_show_window = fail
+        hidden = client.post("/api/window/show")
+        assert hidden.status_code == 503
+        assert hidden.json() == {"ok": False, "detail": "не удалось показать окно"}
+        assert "internal secret detail" not in hidden.text
         assert client.post("/api/overlay/started", json={"job_id": "missing"}).json() == {"ok": True}
 
 

@@ -172,6 +172,10 @@ def test_local_api_requires_cookie_or_header_and_hides_secret(tmp_path: Path) ->
         assert client.get("/docs").status_code == 404
         assert client.get("/redoc").status_code == 404
         assert client.get("/openapi.json").status_code == 404
+        assert client.get("/index.html").status_code == 200
+        assert client.get("/some/spa/route").status_code == 200
+        assert client.get("/missing.txt").status_code == 404
+        assert client.get("/..%2fconfig.json").status_code == 404
 
         # Загрузка панели выдаёт HttpOnly SameSite=Strict cookie.
         page = client.get("/")

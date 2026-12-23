@@ -12,7 +12,7 @@ import threading
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .models import ChatMessage
 
@@ -24,6 +24,7 @@ FILTER_REASON_EMOTES_AND_STOP_WORDS = "Только смайлы и стоп-с�
 
 _PUNCT = "\"'`.,!?;:()[]{}<>«»„“”‘’…—–-"
 _TOKEN_RE = re.compile(r"\S+", re.UNICODE)
+MAX_COLLAPSE_PASSES = 32
 
 
 def strip_token_punct(token: str) -> str:
@@ -166,10 +167,9 @@ class RepeatedBlock:
         return " ".join(self.tokens)
 
 
-def _find_repetition(tokens: list[str]) -> tuple[int, int, int] | None:
-    """Найти повторяющийся блок подряд: (start, period, count) с максимальным count."""
+def _iter_repetitions(tokens: list[str]) -> Iterator[tuple[int, int, int]]:
+    """Периодические участки подряд: (start, period, полных повторов)."""
     n = len(tokens)
-    best: tuple[int, int, int, int] | None = None  # start, period, count, span
     for period in range(1, n // 2 + 1):
         i = 0
         while i + period < n:
@@ -182,13 +182,20 @@ def _find_repetition(tokens: list[str]) -> tuple[int, int, int] | None:
             q = j - i
             count = q // period + 1
             if count >= 2:
-                span = count * period
-                if best is None or (count, span) > (best[2], best[3]):
-                    best = (i, period, count, span)
+                yield i, period, count
             i = j
-    if best is None:
-        return None
-    return best[0], best[1], best[2]
+
+
+def _find_repetition(tokens: list[str]) -> tuple[int, int, int] | None:
+    """Найти повторяющийся блок подряд: (start, period, count) с максимальным count."""
+    best: tuple[int, int, int] | None = None
+    best_score = (0, 0)
+    for start, period, count in _iter_repetitions(tokens):
+        score = (count, count * period)
+        if score > best_score:
+            best_score = score
+            best = (start, period, count)
+    return best
 
 
 def find_repeated_block(text: str) -> RepeatedBlock | None:
@@ -206,33 +213,21 @@ def _collapse_repetitions(tokens: list[str]) -> list[str]:
     for token in tokens:
         if not result or result[-1] != token:
             result.append(token)
-    while True:
-        n = len(result)
-        best: tuple[int, int, int, int] | None = None  # start, period, count, span
-        for period in range(1, n // 2 + 1):
-            i = 0
-            while i + period < n:
-                if result[i] != result[i + period]:
-                    i += 1
-                    continue
-                j = i + 1
-                while j + period < n and result[j] == result[j + period]:
-                    j += 1
-                q = j - i
-                count = q // period + 1
-                if count >= 2:
-                    span = count * period
-                    if (
-                        best is None
-                        or span > best[3]
-                        or (span == best[3] and i < best[0])
-                    ):
-                        best = (i, period, count, span)
-                i = j
+    for _ in range(MAX_COLLAPSE_PASSES):
+        best: tuple[int, int, int] | None = None  # span, start, period
+        for start, period, count in _iter_repetitions(result):
+            span = count * period
+            if (
+                best is None
+                or span > best[0]
+                or (span == best[0] and start < best[1])
+            ):
+                best = (span, start, period)
         if best is None:
-            return result
-        start, period, _count, span = best
+            break
+        span, start, period = best
         result[start : start + span] = result[start : start + period]
+    return result
 
 
 def normalize_message_text(text: str) -> str:

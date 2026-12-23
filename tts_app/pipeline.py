@@ -51,6 +51,28 @@ def _estimate_speech_ms(text: str) -> float:
     return float(max(MIN_ESTIMATED_SPEECH_MS, min(MAX_ESTIMATED_SPEECH_MS, estimated)))
 
 
+class _ThrottledLog:
+    """Счётчик событий с ограничением частоты записи в лог."""
+
+    def __init__(self, interval: float = FAST_CHAT_LOG_INTERVAL) -> None:
+        self.interval = float(interval)
+        self.count = 0
+        self.last_at = 0.0
+
+    def reset(self) -> None:
+        self.count = 0
+        self.last_at = 0.0
+
+    def hit(self, event_time: float) -> int | None:
+        self.count += 1
+        if self.last_at <= 0.0 or event_time - self.last_at >= self.interval:
+            count = self.count
+            self.last_at = event_time
+            self.count = 0
+            return count
+        return None
+
+
 def _stale_skip_reason(
     entry: dict[str, Any], cfg: Any, now: float, *, ready_at: float | None = None
 ) -> str | None:
@@ -313,15 +335,11 @@ class TtsPipeline:
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
         self._chat_lock = threading.Lock()
         self._fast_chat_times: deque[float] = deque()
-        self._fast_chat_skips = 0
-        self._fast_chat_last_log_at = 0.0
-        self._permission_skips = 0
-        self._permission_skip_last_log_at = 0.0
-        self._blocked_skips = 0
-        self._blocked_skip_last_log_at = 0.0
+        self._fast_chat_log = _ThrottledLog()
+        self._permission_log = _ThrottledLog()
+        self._blocked_log = _ThrottledLog()
+        self._filter_log = _ThrottledLog()
         self._blocked_skip_last_nick = ""
-        self._filter_skips = 0
-        self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
         self._filter_last_detail = ""
         self._chat_filter_state = ChatFilterState()
@@ -331,6 +349,22 @@ class TtsPipeline:
         self._synthesis_error_times: deque[float] = deque()
         self._emergency_stop_scheduled = False
         self._next_local_idle_check = 0.0
+
+    @property
+    def _fast_chat_skips(self) -> int:
+        return self._fast_chat_log.count
+
+    @_fast_chat_skips.setter
+    def _fast_chat_skips(self, value: int) -> None:
+        self._fast_chat_log.count = int(value)
+
+    @property
+    def _fast_chat_last_log_at(self) -> float:
+        return self._fast_chat_log.last_at
+
+    @_fast_chat_last_log_at.setter
+    def _fast_chat_last_log_at(self, value: float) -> None:
+        self._fast_chat_log.last_at = float(value)
 
     # ------------------------------------------------------------------ workers
 
@@ -395,15 +429,11 @@ class TtsPipeline:
     def reset_chat_guards(self) -> None:
         with self._chat_lock:
             self._fast_chat_times.clear()
-        self._fast_chat_skips = 0
-        self._fast_chat_last_log_at = 0.0
-        self._permission_skips = 0
-        self._permission_skip_last_log_at = 0.0
-        self._blocked_skips = 0
-        self._blocked_skip_last_log_at = 0.0
+        self._fast_chat_log.reset()
+        self._permission_log.reset()
+        self._blocked_log.reset()
+        self._filter_log.reset()
         self._blocked_skip_last_nick = ""
-        self._filter_skips = 0
-        self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
         self._filter_last_detail = ""
         self._chat_filter_state.reset()
@@ -422,64 +452,44 @@ class TtsPipeline:
             self.emote_catalog.ensure_refresh()
 
     def _log_blocked_skip(self, nick: str, event_time: float) -> None:
-        self._blocked_skips += 1
         self._blocked_skip_last_nick = str(nick or "")
-        if (
-            self._blocked_skip_last_log_at <= 0.0
-            or event_time - self._blocked_skip_last_log_at >= FAST_CHAT_LOG_INTERVAL
-        ):
+        count = self._blocked_log.hit(event_time)
+        if count is not None:
             self.log.info(
                 "[бот] запрет озвучки: пропущено %d (последний: %s)",
-                self._blocked_skips,
+                count,
                 self._blocked_skip_last_nick or "—",
             )
-            self._blocked_skip_last_log_at = event_time
-            self._blocked_skips = 0
 
     def _log_filter_skip(self, reason: str, detail: str, event_time: float) -> None:
-        self._filter_skips += 1
         self._filter_last_reason = reason
         self._filter_last_detail = " ".join(clean_invisible(detail).split())[:160]
-        if (
-            self._filter_last_log_at <= 0.0
-            or event_time - self._filter_last_log_at >= FAST_CHAT_LOG_INTERVAL
-        ):
+        count = self._filter_log.hit(event_time)
+        if count is not None:
             suffix = f" — «{self._filter_last_detail}»" if self._filter_last_detail else ""
             self.log.info(
                 "[бот] фильтр сообщений: пропущено %d (последняя причина: %s%s)",
-                self._filter_skips,
+                count,
                 self._filter_last_reason,
                 suffix,
             )
-            self._filter_last_log_at = event_time
-            self._filter_skips = 0
 
     def _skip_fast_message(self, event_time: float) -> None:
         self.stats["skipped"] += 1
-        self._fast_chat_skips += 1
-        if (
-            self._fast_chat_last_log_at <= 0.0
-            or event_time - self._fast_chat_last_log_at >= FAST_CHAT_LOG_INTERVAL
-        ):
+        count = self._fast_chat_log.hit(event_time)
+        if count is not None:
             self.log.info(
-                "[бот] чат слишком быстрый: пропущено %d сообщений", self._fast_chat_skips
+                "[бот] чат слишком быстрый: пропущено %d сообщений", count
             )
-            self._fast_chat_last_log_at = event_time
-            self._fast_chat_skips = 0
             self._publish_status()
 
     def _log_permission_skip(self, event_time: float) -> None:
-        self._permission_skips += 1
-        if (
-            self._permission_skip_last_log_at <= 0.0
-            or event_time - self._permission_skip_last_log_at >= FAST_CHAT_LOG_INTERVAL
-        ):
+        count = self._permission_log.hit(event_time)
+        if count is not None:
             self.log.info(
                 "[бот] нет доступа (роль не включена в настройках): пропущено %d сообщений",
-                self._permission_skips,
+                count,
             )
-            self._permission_skip_last_log_at = event_time
-            self._permission_skips = 0
 
     def _record_skipped_job(
         self,
@@ -552,6 +562,47 @@ class TtsPipeline:
             "fast_chat_active": fast_active,
         }
 
+    def _handle_rejected_decision(
+        self,
+        msg: ChatMessage,
+        decision: Decision,
+        cfg: Any,
+        user_entry: Any,
+        event_time: float,
+    ) -> None:
+        if decision.reason == "blocked":
+            reason = decision.reason_text or "Озвучка запрещена"
+            self.stats["skipped"] += 1
+            self._record_skipped_job(
+                msg, decision, event_time, reason, user_entry=user_entry
+            )
+            self._log_blocked_skip(msg.nick, event_time)
+            self._publish_jobs()
+            self._publish_status()
+            return
+        if decision.reason == "chat_filter":
+            reason = decision.reason_text or "Фильтр сообщения"
+            self.stats["skipped"] += 1
+            self._record_skipped_job(
+                msg, decision, event_time, reason, user_entry=user_entry
+            )
+            self._log_filter_skip(reason, msg.text, event_time)
+            self._publish_jobs()
+            self._publish_status()
+            return
+        if cfg.all_messages.enabled and decision.reason in ("cooldown", "no_permission"):
+            reason = decision.reason_text or (
+                "Кулдаун" if decision.reason == "cooldown" else "Нет доступа"
+            )
+            self.stats["skipped"] += 1
+            self._record_skipped_job(
+                msg, decision, event_time, reason, user_entry=user_entry
+            )
+            if decision.reason == "no_permission":
+                self._log_permission_skip(event_time)
+            self._publish_jobs()
+            self._publish_status()
+
     def handle_chat_event(
         self,
         event: dict[str, Any],
@@ -594,38 +645,9 @@ class TtsPipeline:
             self.log.info(line)
         event_time = float(received_at) if received_at is not None else time.time()
         if not decision.accepted:
-            if decision.reason == "blocked":
-                reason = decision.reason_text or "Озвучка запрещена"
-                self.stats["skipped"] += 1
-                self._record_skipped_job(
-                    msg, decision, event_time, reason, user_entry=user_entry
-                )
-                self._log_blocked_skip(msg.nick, event_time)
-                self._publish_jobs()
-                self._publish_status()
-                return
-            if decision.reason == "chat_filter":
-                reason = decision.reason_text or "Фильтр сообщения"
-                self.stats["skipped"] += 1
-                self._record_skipped_job(
-                    msg, decision, event_time, reason, user_entry=user_entry
-                )
-                self._log_filter_skip(reason, msg.text, event_time)
-                self._publish_jobs()
-                self._publish_status()
-                return
-            if cfg.all_messages.enabled and decision.reason in ("cooldown", "no_permission"):
-                reason = decision.reason_text or (
-                    "Кулдаун" if decision.reason == "cooldown" else "Нет доступа"
-                )
-                self.stats["skipped"] += 1
-                self._record_skipped_job(
-                    msg, decision, event_time, reason, user_entry=user_entry
-                )
-                if decision.reason == "no_permission":
-                    self._log_permission_skip(event_time)
-                self._publish_jobs()
-                self._publish_status()
+            self._handle_rejected_decision(
+                msg, decision, cfg, user_entry, event_time
+            )
             return
 
         effective_limit = cfg.max_queue

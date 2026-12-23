@@ -538,6 +538,15 @@ def test_consecutive_repeat_filter_normalizes_phrase_chain() -> None:
     assert third.reason_text == "Повтор сообщения подряд (3-й раз)"
 
 
+def test_normalize_message_text_collapses_mixed_and_long_repeats() -> None:
+    assert normalize_message_text("a a b b a a b b a a b b") == "a b"
+    assert normalize_message_text(" ".join(["слово"] * 500)) == "слово"
+    assert (
+        normalize_message_text(" ".join(["привет как дела"] * 40))
+        == "привет как дела"
+    )
+
+
 def test_consecutive_repeat_filter_normalizes_series_and_window() -> None:
     cfg = make_cfg(
         skip_consecutive_repeats=True,

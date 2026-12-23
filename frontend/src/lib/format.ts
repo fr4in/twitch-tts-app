@@ -1,7 +1,7 @@
 import type { Job, JobTimings } from './types'
 
 export const LEVEL_LABELS: Record<string, string> = {
-  all: 'Все',
+  all: 'Без роли',
   subscriber: 'Подписчики',
   vip: 'VIP',
   mod: 'Модераторы',

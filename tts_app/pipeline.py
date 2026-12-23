@@ -32,6 +32,7 @@ WORKER_JOIN_TIMEOUT = 2.0
 ESTIMATED_SPEECH_MS_PER_CHAR = 90.0
 MIN_ESTIMATED_SPEECH_MS = 1000.0
 MAX_ESTIMATED_SPEECH_MS = 15000.0
+ESTIMATED_SYNTH_MS = 800.0
 STALE_GRACE_MS = 2000.0
 SKIP_REASON_MANUAL = "Пропуск вручную"
 SKIP_REASON_BOT_STOPPED = "Бот остановлен"
@@ -129,9 +130,6 @@ class PipelineState:
         now = time.time() if now is None else float(now)
         with self._jobs_lock:
             entries = list(self.jobs.values())
-            has_active_playback = any(
-                entry.get("status") in ("playing", "ready") for entry in entries
-            )
             total = 0.0
             for entry in entries:
                 status = entry.get("status")
@@ -145,9 +143,9 @@ class PipelineState:
                         total += duration
                 elif status == "ready":
                     total += max(0.0, float(entry.get("duration_ms") or 0.0))
-                elif status in ("queued", "synthesizing") and has_active_playback:
+                elif status in ("queued", "synthesizing"):
                     text = str(entry.get("speak_text") or entry.get("text") or "")
-                    total += _estimate_speech_ms(text)
+                    total += _estimate_speech_ms(text) + ESTIMATED_SYNTH_MS
             return total
 
     def update_job(self, job_id: str, fields: dict[str, Any]) -> bool:

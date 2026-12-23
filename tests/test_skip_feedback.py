@@ -223,7 +223,7 @@ def test_estimated_backlog_sums_playing_ready_and_queued() -> None:
         {"id": "queued", "status": "queued", "text": "x" * 20, "created_at": now},
         threading.Event(),
     )
-    assert state.estimated_backlog_ms(now) == 2000 + 1800
+    assert state.estimated_backlog_ms(now) == 2000 + 1800 + 800
     state.add_job(
         "playing",
         {
@@ -235,7 +235,37 @@ def test_estimated_backlog_sums_playing_ready_and_queued() -> None:
         },
         threading.Event(),
     )
-    assert state.estimated_backlog_ms(now) == 2000 + 1800 + 4000
+    assert state.estimated_backlog_ms(now) == 2000 + 1800 + 800 + 4000
+
+
+def test_backlog_guard_counts_queued_synthesis_without_playing(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "fast_chat": {
+                "enabled": True,
+                "threshold": 100,
+                "window_sec": 10,
+                "pause_sec": 0,
+                "max_queue": 30,
+                "max_backlog_sec": 3.0,
+            },
+        }
+    )
+
+    svc.handle_chat_event(_event("!tts " + "а" * 40, "burst-1", "viewer1"))
+    assert svc.gen_queue.qsize() == 1
+
+    svc.handle_chat_event(_event("!tts второе", "burst-2", "viewer2"))
+
+    assert svc.gen_queue.qsize() == 1
+    second = next(
+        job for job in svc.jobs_snapshot() if job["id"] == "burst-2"
+    )
+    assert second["status"] == "skipped"
+    assert second["skip_reason"].startswith("Быстрый чат: отставание")
 
 
 def test_stale_skip_reason_uses_playback_wait_not_synthesis_age() -> None:

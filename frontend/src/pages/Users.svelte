@@ -86,7 +86,7 @@
       if (count > 0) {
         chips.push({
           key: level,
-          label: level === 'all' ? 'Роль: все' : LEVEL_LABELS[level] || level,
+          label: LEVEL_LABELS[level] || level,
           count,
         })
       }

@@ -85,6 +85,10 @@
   const initialConfig = cloneConfig(app.config ?? FALLBACK)
   let draft = $state<Config>(initialConfig)
   let original = $state(JSON.stringify(initialConfig))
+
+  function resetCooldowns() {
+    for (const level of LEVEL_ORDER) draft.cooldown[level] = 0
+  }
   let saving = $state(false)
   let copied = $state(false)
   let showSecret = $state(false)
@@ -396,7 +400,11 @@
           Доступ открыт всем зрителям, включая подписчиков, VIP и модераторов.
         </p>
       {/if}
-      <div class="mt-4 overflow-x-auto">
+      <div class="mt-4 flex items-center justify-between gap-3">
+        <span class="text-[11px] uppercase tracking-wider text-zinc-500">Кулдаун и лимит по ролям</span>
+        <button type="button" class="btn btn-outline btn-sm" onclick={resetCooldowns}>Все кулдауны = 0</button>
+      </div>
+      <div class="mt-2 overflow-x-auto">
         <table class="w-full text-left text-[13px]">
           <thead>
             <tr class="border-b border-white/[0.06] text-[11px] uppercase tracking-wider text-zinc-500">
@@ -421,6 +429,7 @@
         </table>
       </div>
       <p class="mt-2 text-[11px] text-zinc-500">
+        Кулдаун и лимит выбираются по роли зрителя: подписчик — «Подписчики», VIP — «VIP», зритель без бейджа — «Без роли».
         Лимит применяется к тексту сообщения; префикс «ник пишет:» добавляется сверх лимита.
       </p>
       <div class="mt-4 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">

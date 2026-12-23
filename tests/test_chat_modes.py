@@ -100,6 +100,7 @@ def test_fast_chat_throttles_pause_and_queue_then_recovers(tmp_path: Path) -> No
                 "window_sec": 10,
                 "pause_sec": 3,
                 "max_queue": 5,
+                "max_backlog_sec": 0,
             },
             "max_queue": 30,
         },

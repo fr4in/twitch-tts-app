@@ -369,7 +369,7 @@
 
 <div class="mx-auto flex max-w-4xl flex-col gap-4 pb-24">
     <div class="border-b border-white/[0.08]">
-      <div class="flex flex-wrap gap-1" role="tablist" aria-label="Разделы настроек">
+      <div class="flex flex-wrap gap-6" role="tablist" aria-label="Разделы настроек">
         {#each SETTINGS_SECTIONS as section, index (section.id)}
           <button
             type="button"
@@ -378,7 +378,7 @@
             aria-selected={app.settingsSection === section.id}
             aria-controls="settings-panel"
             tabindex={app.settingsSection === section.id ? 0 : -1}
-            class="-mb-px border-b-2 px-3 py-2 text-[13px] font-medium transition-colors {app.settingsSection === section.id ? 'border-[var(--accent)] text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-200'}"
+            class="-mb-px border-b-2 px-0 py-2 text-[13px] font-medium transition-colors {app.settingsSection === section.id ? 'border-[var(--accent)] text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-200'}"
             onclick={() => selectSection(section.id)}
             onkeydown={(event) => handleTabKeydown(event, index)}
           >
@@ -974,11 +974,9 @@
     </section>
 
     {:else if app.settingsSection === 'connections'}
-    <div class="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500">
-      <span class="font-medium">Подключения</span>
-      <span class="h-px min-w-6 flex-1 bg-white/[0.08]"></span>
-      <span class="normal-case tracking-normal text-zinc-600">сохраняются сразу, без кнопки внизу</span>
-    </div>
+    <p class="text-[11.5px] leading-relaxed text-zinc-500">
+      Настройки на этой вкладке сохраняются сразу, без кнопки внизу.
+    </p>
 
     <!-- Облачные TTS -->
     <section class="card p-5">

@@ -127,12 +127,14 @@ class EventSubClient:
         channel_login: str,
         on_chat: Callable[[dict[str, Any]], None],
         on_state: Callable[[str, str], None] | None = None,
+        on_broadcaster_id: Callable[[str], None] | None = None,
     ):
         self.token_manager = token_manager
         self.client_id = client_id or ""
         self.channel_login = str(channel_login or "").strip().lstrip("#").lower()
         self.on_chat = on_chat
         self.on_state = on_state
+        self.on_broadcaster_id = on_broadcaster_id
         self.api = TwitchApi(self.client_id)
         self.state = "idle"
         self.broadcaster_user_id = ""
@@ -293,6 +295,11 @@ class EventSubClient:
         if not channel:
             raise RuntimeError(f"канал Twitch не найден: {self.channel_login}")
         self.broadcaster_user_id = str(channel["id"])
+        if self.on_broadcaster_id is not None:
+            try:
+                self.on_broadcaster_id(self.broadcaster_user_id)
+            except Exception:  # noqa: BLE001
+                pass
         condition = {
             "broadcaster_user_id": self.broadcaster_user_id,
             "user_id": str(tokens.get("user_id") or ""),

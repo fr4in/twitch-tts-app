@@ -135,6 +135,7 @@ class TTSService:
             start_bot_callback=lambda: self.start_bot(),
             stop_bot_callback=lambda: self.stop_bot(),
             irc_client_factory=lambda *args, **kwargs: IrcFirstMsgClient(*args, **kwargs),
+            on_broadcaster_id=self._on_broadcaster_id,
         )
         self._pipeline = TtsPipeline(
             store=self.store,
@@ -428,6 +429,7 @@ class TTSService:
         self._validate_hotkeys_patch(old, patch)
         new = self.store.update(patch)
         self._apply_supertonic_speeds(new)
+        self._pipeline.refresh_emote_catalog_if_needed()
         self._publish("config", public_config_dict(new))
         self.log.info("[настройки] сохранены")
         for listener in list(self._config_listeners):
@@ -501,6 +503,9 @@ class TTSService:
 
     def _reset_chat_guards(self) -> None:
         self._pipeline.reset_chat_guards()
+
+    def _on_broadcaster_id(self, broadcaster_id: str) -> None:
+        self._pipeline.set_broadcaster_id(broadcaster_id)
 
     def _skip_fast_message(self, event_time: float) -> None:
         self._pipeline._skip_fast_message(event_time)

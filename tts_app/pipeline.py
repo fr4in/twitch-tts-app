@@ -9,7 +9,9 @@ import uuid
 from collections import OrderedDict, deque
 from typing import Any, Callable
 
+from .chat_filters import ChatFilterState
 from .config import ConfigStore
+from .emote_catalog import EmoteCatalog
 from .models import ChatMessage, Decision, TtsJob
 from .rules import effective_level, evaluate_message
 from .tts.audio import play_pcm
@@ -313,6 +315,11 @@ class TtsPipeline:
         self._fast_chat_last_log_at = 0.0
         self._permission_skips = 0
         self._permission_skip_last_log_at = 0.0
+        self._filter_skips = 0
+        self._filter_last_log_at = 0.0
+        self._filter_last_reason = ""
+        self._chat_filter_state = ChatFilterState()
+        self.emote_catalog = EmoteCatalog(log=log)
         self._last_voiced_at: float | None = None
         self._synthesis_lock = threading.Lock()
         self._synthesis_error_times: deque[float] = deque()
@@ -385,10 +392,38 @@ class TtsPipeline:
         self._fast_chat_last_log_at = 0.0
         self._permission_skips = 0
         self._permission_skip_last_log_at = 0.0
+        self._filter_skips = 0
+        self._filter_last_log_at = 0.0
+        self._filter_last_reason = ""
+        self._chat_filter_state.reset()
         self._last_voiced_at = None
         with self._synthesis_lock:
             self._synthesis_error_times.clear()
             self._emergency_stop_scheduled = False
+
+    def set_broadcaster_id(self, broadcaster_id: str) -> None:
+        self.emote_catalog.set_broadcaster_id(broadcaster_id)
+        self.refresh_emote_catalog_if_needed()
+
+    def refresh_emote_catalog_if_needed(self) -> None:
+        filters = self.store.get().chat_filters
+        if filters.strip_emotes and filters.third_party_emote_sets:
+            self.emote_catalog.ensure_refresh()
+
+    def _log_filter_skip(self, reason: str, event_time: float) -> None:
+        self._filter_skips += 1
+        self._filter_last_reason = reason
+        if (
+            self._filter_last_log_at <= 0.0
+            or event_time - self._filter_last_log_at >= FAST_CHAT_LOG_INTERVAL
+        ):
+            self.log.info(
+                "[бот] фильтр сообщений: пропущено %d (последняя причина: %s)",
+                self._filter_skips,
+                self._filter_last_reason,
+            )
+            self._filter_last_log_at = event_time
+            self._filter_skips = 0
 
     def _skip_fast_message(self, event_time: float) -> None:
         self.stats["skipped"] += 1
@@ -510,6 +545,11 @@ class TtsPipeline:
         self.users.mark_chatter_seen(msg.nick)
         msg.is_first_msg = bool(first_msg)
         user_entry = self.users.get_user(msg.nick)
+        filters = cfg.chat_filters
+        emote_codes: frozenset[str] = frozenset()
+        if filters.strip_emotes and filters.third_party_emote_sets:
+            self.refresh_emote_catalog_if_needed()
+            emote_codes = self.emote_catalog.codes()
         decision = evaluate_message(
             msg,
             cfg,
@@ -517,11 +557,23 @@ class TtsPipeline:
             self.registry.available_aliases(),
             self.last_used,
             time.time(),
+            filter_state=self._chat_filter_state,
+            emote_codes=emote_codes,
         )
         for line in decision.log_lines:
             self.log.info(line)
         event_time = float(received_at) if received_at is not None else time.time()
         if not decision.accepted:
+            if decision.reason == "chat_filter":
+                reason = decision.reason_text or "Фильтр сообщения"
+                self.stats["skipped"] += 1
+                self._record_skipped_job(
+                    msg, decision, event_time, reason, user_entry=user_entry
+                )
+                self._log_filter_skip(reason, event_time)
+                self._publish_jobs()
+                self._publish_status()
+                return
             if cfg.all_messages.enabled and decision.reason in ("cooldown", "no_permission"):
                 reason = decision.reason_text or (
                     "Кулдаун" if decision.reason == "cooldown" else "Нет доступа"

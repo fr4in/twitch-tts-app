@@ -6,8 +6,20 @@
 from __future__ import annotations
 
 import random
-from typing import Iterable
+from collections.abc import Iterable
 
+from .chat_filters import (
+    FILTER_REASON_EMOTES_AND_STOP_WORDS,
+    FILTER_REASON_ONLY_EMOTES,
+    FILTER_REASON_ONLY_STOP_WORDS,
+    ChatFilterState,
+    apply_word_filters,
+    direction_filter_reason,
+    normalize_message_text,
+    plural_ru,
+    repeated_token_run,
+    strip_native_emotes,
+)
 from .config import Config
 from .models import ChatMessage, Decision, UserEntry
 from .voice_aliases import normalize_voice_alias
@@ -88,6 +100,8 @@ def evaluate_message(
     now: float,
     *,
     rng: random.Random | None = None,
+    filter_state: ChatFilterState | None = None,
+    emote_codes: Iterable[str] | None = None,
 ) -> Decision:
     voices = {normalize_voice_alias(v) for v in available_voices}
     voices.discard("")
@@ -137,19 +151,26 @@ def evaluate_message(
         )
 
     level = effective_level(msg, user_entry)
+    filters = cfg.chat_filters
 
-    cooldown = int(cfg.cooldown.get(level, 15))
-    last = float(last_used.get(nick.lower(), 0.0))
-    remaining = cooldown - (now - last)
-    if remaining > 0:
+    direction_reason = direction_filter_reason(msg, cfg)
+    if direction_reason is not None:
         return Decision(
             accepted=False,
-            reason="cooldown",
-            log_lines=[f"[бот] {nick}: кулдаун {remaining:.0f}с, пропущено"],
-            reason_text=f"Кулдаун: осталось {remaining:.0f} с",
+            reason="chat_filter",
+            reason_text=direction_reason,
+            level=level,
         )
 
-    args = text[len(command):].strip() if has_command else text.strip()
+    if has_command:
+        raw_args = text[len(command):]
+        args_left = len(raw_args) - len(raw_args.lstrip())
+        args = raw_args.strip()
+        args_start = len(command) + args_left
+    else:
+        args_left = len(text) - len(text.lstrip())
+        args = text.strip()
+        args_start = args_left
     if not args:
         return Decision(accepted=False, reason="empty", silent=True)
 
@@ -163,12 +184,14 @@ def evaluate_message(
 
     voice_alias = ""
     tts_text = args
+    tts_start = args_start
     log_lines: list[str] = []
     explicit_voice = False
 
     if has_command and len(parts) > 1 and normalize_voice_alias(parts[0]) in voices:
         voice_alias = normalize_voice_alias(parts[0])
         tts_text = parts[1].strip()
+        tts_start = args_start + max(0, args.find(parts[1], len(parts[0])))
         explicit_voice = True
         if not tts_text:
             return Decision(accepted=False, reason="empty", silent=True)
@@ -201,6 +224,81 @@ def evaluate_message(
             accepted=False,
             reason="no_voices",
             log_lines=log_lines + ["[бот] нет доступных голосов TTS"],
+        )
+
+    emote_removed = False
+    stop_removed = False
+    if filters.strip_emotes and msg.emote_spans:
+        tts_text, native_removed = strip_native_emotes(
+            tts_text, msg.emote_spans, tts_start
+        )
+        emote_removed = emote_removed or native_removed
+    third_party_codes: Iterable[str] = (
+        emote_codes or ()
+        if filters.strip_emotes and filters.third_party_emote_sets
+        else ()
+    )
+    stop_words: Iterable[str] = filters.stop_words or ()
+    if (
+        filters.strip_emotes
+        and filters.third_party_emote_sets
+        and third_party_codes
+    ) or stop_words:
+        tts_text, third_removed, stop_removed = apply_word_filters(
+            tts_text, emote_codes=third_party_codes, stop_words=stop_words
+        )
+        emote_removed = emote_removed or third_removed
+
+    if not tts_text:
+        if emote_removed and stop_removed:
+            reason = FILTER_REASON_EMOTES_AND_STOP_WORDS
+        elif emote_removed:
+            reason = FILTER_REASON_ONLY_EMOTES
+        elif stop_removed:
+            reason = FILTER_REASON_ONLY_STOP_WORDS
+        else:
+            return Decision(accepted=False, reason="empty", silent=True)
+        return Decision(
+            accepted=False,
+            reason="chat_filter",
+            reason_text=reason,
+            level=level,
+        )
+
+    if filters.skip_repeated_token:
+        _token, run = repeated_token_run(tts_text)
+        if run >= filters.repeat_token_limit:
+            times = plural_ru(run, "раз", "раза", "раз")
+            return Decision(
+                accepted=False,
+                reason="chat_filter",
+                reason_text=f"Повтор слова/смайла подряд ({run} {times})",
+                level=level,
+            )
+
+    if filters.skip_consecutive_repeats and filter_state is not None:
+        normalized = normalize_message_text(tts_text)
+        count = filter_state.observe(
+            nick, normalized, now, float(filters.repeat_window_sec)
+        )
+        if count >= filters.repeat_message_limit:
+            return Decision(
+                accepted=False,
+                reason="chat_filter",
+                reason_text=f"Повтор сообщения подряд ({count}-й раз)",
+                level=level,
+            )
+
+    cooldown = int(cfg.cooldown.get(level, 15))
+    last = float(last_used.get(nick.lower(), 0.0))
+    remaining = cooldown - (now - last)
+    if remaining > 0:
+        return Decision(
+            accepted=False,
+            reason="cooldown",
+            log_lines=[f"[бот] {nick}: кулдаун {remaining:.0f}с, пропущено"],
+            reason_text=f"Кулдаун: осталось {remaining:.0f} с",
+            level=level,
         )
 
     max_chars = max(1, int(cfg.max_chars.get(level, 80)))

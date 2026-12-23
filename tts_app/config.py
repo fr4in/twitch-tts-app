@@ -86,6 +86,43 @@ class FastChatConfig(BaseModel):
     max_backlog_sec: float = Field(default=3.0, ge=0, le=120)
 
 
+class ChatFiltersConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    skip_replies_to_others: bool = False
+    skip_mentions_of_others: bool = False
+    allow_streamer_exception: bool = True
+    strip_emotes: bool = False
+    third_party_emote_sets: bool = True
+    stop_words: list[str] = Field(default_factory=list)
+    skip_repeated_token: bool = False
+    repeat_token_limit: int = Field(default=3, ge=2, le=50)
+    skip_consecutive_repeats: bool = False
+    repeat_message_limit: int = Field(default=2, ge=2, le=100)
+    repeat_window_sec: int = Field(default=30, ge=1, le=3600)
+
+    @field_validator("stop_words", mode="before")
+    @classmethod
+    def _clean_stop_words(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = [value]
+        elif isinstance(value, (list, tuple, set)):
+            raw = list(value)
+        else:
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            for word in re.split(r"[\s,]+", str(item or "").strip().lower()):
+                if word and word not in seen:
+                    seen.add(word)
+                    out.append(word)
+                    if len(out) >= 500:
+                        return out
+        return out
+
+
 class NickPrefixConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     everyone: bool = False
@@ -134,6 +171,7 @@ class Config(BaseModel):
     audio: AudioConfig = Field(default_factory=AudioConfig)
     audio_fx: AudioFxConfig = Field(default_factory=AudioFxConfig)
     latency: LatencyConfig = Field(default_factory=LatencyConfig)
+    chat_filters: ChatFiltersConfig = Field(default_factory=ChatFiltersConfig)
     special_rules: SpecialRules = Field(default_factory=SpecialRules)
     all_messages: AllMessagesConfig = Field(default_factory=AllMessagesConfig)
     fast_chat: FastChatConfig = Field(default_factory=FastChatConfig)

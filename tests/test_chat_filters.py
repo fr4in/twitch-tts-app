@@ -1,0 +1,591 @@
+from __future__ import annotations
+
+import time
+
+import httpx
+
+from tts_app.chat_filters import ChatFilterState
+from tts_app.config import Config
+from tts_app.emote_catalog import (
+    EmoteCatalog,
+    fetch_emote_codes,
+    parse_7tv_emotes,
+    parse_bttv_emotes,
+    parse_ffz_emotes,
+)
+from tts_app.models import ChatMessage
+from tts_app.rules import evaluate_message
+from tts_app.twitch.chat import parse_chat_event
+
+VOICES = {"f1", "irina", "natasha"}
+
+
+def make_msg(**kwargs) -> ChatMessage:
+    data = {
+        "message_id": "m1",
+        "nick": "viewer",
+        "display_name": "Viewer",
+        "text": "!tts привет",
+    }
+    data.update(kwargs)
+    return ChatMessage(**data)
+
+
+def make_cfg(**filters) -> Config:
+    return Config.model_validate(
+        {
+            "channel": "testchan",
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "chat_filters": filters,
+        }
+    )
+
+
+def span_of(text: str, token: str) -> tuple[int, int]:
+    start = text.index(token)
+    return start, start + len(token)
+
+
+def test_parse_chat_event_extracts_fragments_and_reply() -> None:
+    event = {
+        "message_id": "m1",
+        "chatter_user_login": "viewer",
+        "chatter_user_name": "Viewer",
+        "message": {
+            "text": "!tts Kappa @streamer Cheer100 привет",
+            "fragments": [
+                {"type": "text", "text": "!tts "},
+                {"type": "emote", "text": "Kappa", "emote": {"id": "25"}},
+                {"type": "text", "text": " "},
+                {
+                    "type": "mention",
+                    "text": "@streamer",
+                    "mention": {"user_login": "Streamer", "user_id": "1"},
+                },
+                {"type": "text", "text": " "},
+                {"type": "cheermote", "text": "Cheer100", "cheermote": {"bits": 100}},
+                {"type": "text", "text": " привет"},
+            ],
+        },
+        "reply": {"parent_user_login": "OtherViewer"},
+        "badges": [],
+    }
+    msg = parse_chat_event(event, "streamer")
+    assert msg is not None
+    assert msg.emote_spans == [(5, 10), (21, 29)]
+    assert msg.mentions == ["streamer"]
+    assert msg.reply_to == "otherviewer"
+
+
+def test_parse_chat_event_thread_reply_fallback_and_no_reply() -> None:
+    event = {
+        "message_id": "m2",
+        "chatter_user_login": "viewer",
+        "message": {"text": "привет", "fragments": [{"type": "text", "text": "привет"}]},
+        "reply": {"thread_user_login": "ThreadUser"},
+    }
+    msg = parse_chat_event(event, "testchan")
+    assert msg is not None
+    assert msg.reply_to == "threaduser"
+    assert msg.mentions == []
+    assert msg.emote_spans == []
+
+
+def test_reply_and_mention_filters_with_streamer_exception() -> None:
+    cfg = make_cfg(
+        skip_replies_to_others=True,
+        skip_mentions_of_others=True,
+        allow_streamer_exception=True,
+    )
+
+    reply_other = evaluate_message(
+        make_msg(reply_to="other"), cfg, None, VOICES, {}, 100.0
+    )
+    assert not reply_other.accepted and reply_other.reason == "chat_filter"
+    assert reply_other.reason_text == "Ответ другому зрителю: @other"
+
+    for allowed in (
+        make_msg(reply_to="testchan"),
+        make_msg(reply_to="viewer"),
+        make_msg(mentions=["testchan"]),
+        make_msg(mentions=["other", "testchan"]),
+        make_msg(mentions=["viewer"]),
+    ):
+        decision = evaluate_message(allowed, cfg, None, VOICES, {}, 100.0)
+        assert decision.accepted, allowed
+
+    mention_other = evaluate_message(
+        make_msg(mentions=["other"]), cfg, None, VOICES, {}, 100.0
+    )
+    assert not mention_other.accepted and mention_other.reason == "chat_filter"
+    assert mention_other.reason_text == "Упоминание другого зрителя: @other"
+
+    cfg_no_exception = make_cfg(
+        skip_replies_to_others=True,
+        skip_mentions_of_others=True,
+        allow_streamer_exception=False,
+    )
+    assert not evaluate_message(
+        make_msg(reply_to="testchan"), cfg_no_exception, None, VOICES, {}, 100.0
+    ).accepted
+    assert not evaluate_message(
+        make_msg(mentions=["testchan"]), cfg_no_exception, None, VOICES, {}, 100.0
+    ).accepted
+
+
+def test_native_emotes_are_stripped_by_fragment_spans() -> None:
+    cfg = make_cfg(strip_emotes=True)
+    text = "!tts Kappa привет"
+    msg = make_msg(text=text, emote_spans=[span_of(text, "Kappa")])
+    decision = evaluate_message(msg, cfg, None, VOICES, {}, 100.0)
+    assert decision.accepted and decision.tts_text == "привет"
+
+    text = "!tts irina Kappa привет мир"
+    msg = make_msg(text=text, emote_spans=[span_of(text, "Kappa")])
+    decision = evaluate_message(msg, cfg, None, VOICES, {}, 100.0)
+    assert decision.accepted and decision.voice == "irina"
+    assert decision.tts_text == "привет мир"
+
+    # Выключенный фильтр оставляет смайл как обычный текст.
+    off = evaluate_message(
+        make_msg(text="!tts Kappa привет", emote_spans=[(5, 10)]),
+        make_cfg(strip_emotes=False),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert off.accepted and off.tts_text == "Kappa привет"
+
+
+def test_only_emotes_are_skipped_with_reason() -> None:
+    cfg = make_cfg(strip_emotes=True)
+    for text, token in (
+        ("!tts Kappa", "Kappa"),
+        ("!tts irina Kappa", "Kappa"),
+    ):
+        decision = evaluate_message(
+            make_msg(text=text, emote_spans=[span_of(text, token)]),
+            cfg,
+            None,
+            VOICES,
+            {},
+            100.0,
+        )
+        assert not decision.accepted and decision.reason == "chat_filter", text
+        assert decision.reason_text == "Только смайлы"
+
+    all_cfg = Config.model_validate(
+        {
+            "channel": "testchan",
+            "allow_roles": {"all": True},
+            "all_messages": {"enabled": True},
+            "chat_filters": {"strip_emotes": True},
+        }
+    )
+    plain = evaluate_message(
+        make_msg(text="Cheer100", emote_spans=[(0, 8)]),
+        all_cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not plain.accepted and plain.reason_text == "Только смайлы"
+
+
+def test_third_party_emotes_respect_case_and_toggle() -> None:
+    cfg = make_cfg(strip_emotes=True, third_party_emote_sets=True)
+    decision = evaluate_message(
+        make_msg(text="!tts pepeD привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"pepeD"},
+    )
+    assert decision.accepted and decision.tts_text == "привет"
+
+    lower = evaluate_message(
+        make_msg(text="!tts peped привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"pepeD"},
+    )
+    assert lower.accepted and lower.tts_text == "peped привет"
+
+    only = evaluate_message(
+        make_msg(text="!tts pepeD,"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"pepeD"},
+    )
+    assert not only.accepted and only.reason_text == "Только смайлы"
+
+    disabled = evaluate_message(
+        make_msg(text="!tts pepeD привет"),
+        make_cfg(strip_emotes=True, third_party_emote_sets=False),
+        None,
+        VOICES,
+        {},
+        100.0,
+        emote_codes={"pepeD"},
+    )
+    assert disabled.accepted and disabled.tts_text == "pepeD привет"
+
+
+def test_stop_words_are_removed_case_insensitively_and_skip_empty_text() -> None:
+    cfg = make_cfg(stop_words=["Привет", "привет", "эх"])
+    assert cfg.chat_filters.stop_words == ["привет", "эх"]
+
+    decision = evaluate_message(
+        make_msg(text="!tts Привет, как дела"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert decision.accepted and decision.tts_text == "как дела"
+
+    # Стоп-слова внутри другого токена не трогаем.
+    inside = evaluate_message(
+        make_msg(text="!tts приветик"), cfg, None, VOICES, {}, 100.0
+    )
+    assert inside.accepted and inside.tts_text == "приветик"
+
+    only = evaluate_message(
+        make_msg(text="!tts привет эх"), cfg, None, VOICES, {}, 100.0
+    )
+    assert not only.accepted and only.reason_text == "Только стоп-слова"
+
+    text = "!tts Kappa привет"
+    both = evaluate_message(
+        make_msg(text=text, emote_spans=[span_of(text, "Kappa")]),
+        make_cfg(strip_emotes=True, stop_words=["привет"]),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not both.accepted and both.reason_text == "Только смайлы и стоп-слова"
+
+
+def test_repeated_token_filter() -> None:
+    cfg = make_cfg(skip_repeated_token=True, repeat_token_limit=3)
+    for text in (
+        "!tts привет привет привет",
+        "!tts Привет, привет, привет!",
+        "!tts Kappa Kappa Kappa",
+    ):
+        decision = evaluate_message(make_msg(text=text), cfg, None, VOICES, {}, 100.0)
+        assert not decision.accepted and decision.reason == "chat_filter", text
+        assert decision.reason_text == "Повтор слова/смайла подряд (3 раза)"
+
+    two = evaluate_message(
+        make_msg(text="!tts привет привет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert two.accepted
+    different = evaluate_message(
+        make_msg(text="!tts привет пока привет"), cfg, None, VOICES, {}, 100.0
+    )
+    assert different.accepted
+
+
+def test_consecutive_repeat_filter_normalizes_series_and_window() -> None:
+    cfg = make_cfg(
+        skip_consecutive_repeats=True,
+        repeat_message_limit=2,
+        repeat_window_sec=30,
+    )
+    state = ChatFilterState()
+
+    first = evaluate_message(
+        make_msg(text="!tts привет"), cfg, None, VOICES, {}, 100.0, filter_state=state
+    )
+    assert first.accepted
+
+    second = evaluate_message(
+        make_msg(text="!tts привет привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        101.0,
+        filter_state=state,
+    )
+    assert not second.accepted
+    assert second.reason_text == "Повтор сообщения подряд (2-й раз)"
+
+    third = evaluate_message(
+        make_msg(text="!tts привет привет привет"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        102.0,
+        filter_state=state,
+    )
+    assert not third.accepted
+    assert third.reason_text == "Повтор сообщения подряд (3-й раз)"
+
+    other_text = evaluate_message(
+        make_msg(text="!tts пока"), cfg, None, VOICES, {}, 103.0, filter_state=state
+    )
+    assert other_text.accepted
+    other_twice = evaluate_message(
+        make_msg(text="!tts пока"), cfg, None, VOICES, {}, 104.0, filter_state=state
+    )
+    assert not other_twice.accepted
+
+    other_nick = evaluate_message(
+        make_msg(nick="viewer2", text="!tts пока"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        105.0,
+        filter_state=state,
+    )
+    assert other_nick.accepted
+
+    expired = evaluate_message(
+        make_msg(text="!tts пока"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        200.0,
+        filter_state=state,
+    )
+    assert expired.accepted
+
+    state.reset()
+    after_reset = evaluate_message(
+        make_msg(text="!tts пока"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        201.0,
+        filter_state=state,
+    )
+    assert after_reset.accepted
+
+
+def _pipeline_event(
+    text: str,
+    message_id: str,
+    nick: str = "viewer",
+    *,
+    fragments: list[dict] | None = None,
+    reply_to: str | None = None,
+) -> dict:
+    event: dict = {
+        "message_id": message_id,
+        "chatter_user_login": nick,
+        "chatter_user_name": nick,
+        "message": {"text": text, "fragments": fragments or []},
+        "badges": [],
+    }
+    if reply_to is not None:
+        event["reply"] = {"parent_user_login": reply_to}
+    return event
+
+
+def test_pipeline_records_filter_skip_before_cooldown_and_does_not_consume_it(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 100},
+            "fast_chat": {"enabled": False},
+            "chat_filters": {
+                "strip_emotes": True,
+                "skip_replies_to_others": True,
+                "allow_streamer_exception": True,
+            },
+        }
+    )
+
+    emote_event = _pipeline_event(
+        "!tts Kappa",
+        "flt-1",
+        fragments=[
+            {"type": "text", "text": "!tts "},
+            {"type": "emote", "text": "Kappa", "emote": {"id": "25"}},
+        ],
+    )
+    svc.handle_chat_event(emote_event)
+    assert svc.gen_queue.qsize() == 0
+    skipped = [job for job in svc.jobs_snapshot() if job["status"] == "skipped"]
+    assert [job["skip_reason"] for job in skipped] == ["Только смайлы"]
+    assert svc.stats["skipped"] == 1
+    assert svc.last_used == {}
+
+    svc.handle_chat_event(_pipeline_event("!tts привет", "flt-2"))
+    assert svc.gen_queue.qsize() == 1
+    accepted = svc.gen_queue.get_nowait()
+    assert accepted.text == "привет"
+
+    svc.handle_chat_event(
+        _pipeline_event("!tts снова", "flt-3", reply_to="other")
+    )
+    assert svc.gen_queue.qsize() == 0
+    skipped = [job for job in svc.jobs_snapshot() if job["status"] == "skipped"]
+    assert [job["skip_reason"] for job in skipped] == [
+        "Только смайлы",
+        "Ответ другому зрителю: @other",
+    ]
+    assert svc.stats["skipped"] == 2
+
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    filter_logs = [line for line in logs if "фильтр сообщений" in line]
+    assert len(filter_logs) == 1
+    assert "Только смайлы" in filter_logs[0]
+
+
+def test_pipeline_uses_loaded_third_party_emote_codes(service, monkeypatch) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "fast_chat": {"enabled": False},
+            "chat_filters": {
+                "strip_emotes": True,
+                "third_party_emote_sets": True,
+            },
+        }
+    )
+
+    class FakeCatalog:
+        def __init__(self) -> None:
+            self.refresh_calls = 0
+
+        def set_broadcaster_id(self, broadcaster_id: str) -> None:
+            pass
+
+        def ensure_refresh(self) -> None:
+            self.refresh_calls += 1
+
+        def codes(self) -> frozenset[str]:
+            return frozenset({"pepeD"})
+
+    fake = FakeCatalog()
+    monkeypatch.setattr(svc._pipeline, "emote_catalog", fake)
+
+    svc.handle_chat_event(_pipeline_event("!tts pepeD привет", "tp-1"))
+    assert svc.gen_queue.qsize() == 1
+    job = svc.gen_queue.get_nowait()
+    assert job.text == "привет"
+    assert fake.refresh_calls >= 1
+
+    svc.handle_chat_event(_pipeline_event("!tts pepeD", "tp-2"))
+    skipped = [j for j in svc.jobs_snapshot() if j["status"] == "skipped"]
+    assert skipped and skipped[-1]["skip_reason"] == "Только смайлы"
+
+
+def test_emote_catalog_parses_provider_payloads() -> None:
+    assert parse_7tv_emotes(
+        {"emote_set": {"emotes": [{"name": "pepeD"}, {"name": ""}, "bad"]}}
+    ) == {"pepeD"}
+    assert parse_7tv_emotes({}) == set()
+    assert parse_bttv_emotes(
+        {
+            "channelEmotes": [{"code": "LULW"}],
+            "sharedEmotes": [{"code": "KEKW"}, {"name": "catJAM"}],
+        }
+    ) == {"LULW", "KEKW", "catJAM"}
+    assert parse_ffz_emotes(
+        {"sets": {"1": {"emoticons": [{"name": "catJAM"}, {"name": ""}]}, "2": {}}}
+    ) == {"catJAM"}
+    assert parse_ffz_emotes({"sets": []}) == set()
+
+
+def _provider_transport(*, fail: set[str] | None = None) -> httpx.MockTransport:
+    failing = fail or set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "7tv.io" in url:
+            if "7tv" in failing:
+                return httpx.Response(500, text="down")
+            return httpx.Response(
+                200,
+                json={"emote_set": {"emotes": [{"name": "pepeD"}, {"name": "Kappa"}]}},
+            )
+        if "betterttv" in url:
+            if "bttv" in failing:
+                return httpx.Response(503, text="down")
+            return httpx.Response(
+                200,
+                json={
+                    "channelEmotes": [{"code": "LULW"}],
+                    "sharedEmotes": [{"code": "KEKW"}],
+                },
+            )
+        if "frankerfacez" in url:
+            if "ffz" in failing:
+                return httpx.Response(502, text="down")
+            return httpx.Response(
+                200, json={"sets": {"1": {"emoticons": [{"name": "catJAM"}]}}}
+            )
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def test_fetch_emote_codes_combines_providers_and_keeps_partial_success() -> None:
+    codes, succeeded, errors = fetch_emote_codes(
+        "12345", transport=_provider_transport()
+    )
+    assert codes == {"pepeD", "Kappa", "LULW", "KEKW", "catJAM"}
+    assert succeeded == 3 and errors == []
+
+    partial_codes, partial_ok, partial_errors = fetch_emote_codes(
+        "12345", transport=_provider_transport(fail={"bttv"})
+    )
+    assert partial_ok == 2
+    assert partial_errors == ["BTTV: HTTP 503"]
+    assert partial_codes == {"pepeD", "Kappa", "catJAM"}
+    assert "LULW" not in partial_codes
+
+
+def test_emote_catalog_fail_open_and_background_refresh() -> None:
+    catalog = EmoteCatalog(transport=_provider_transport(fail={"7tv", "bttv", "ffz"}))
+    catalog.set_broadcaster_id("123")
+    assert catalog.refresh_now() == frozenset()
+
+    working = EmoteCatalog(transport=_provider_transport())
+    working.set_broadcaster_id("123")
+    working.ensure_refresh()
+    deadline = time.time() + 3.0
+    while not working.codes() and time.time() < deadline:
+        time.sleep(0.01)
+    assert "pepeD" in working.codes()
+
+    working.set_broadcaster_id("456")
+    assert working.codes() == frozenset()
+
+
+def test_chat_filters_config_defaults_and_stop_words_normalization() -> None:
+    cfg = Config.model_validate(
+        {"chat_filters": {"stop_words": [" Привет ", "привет, эх", "Kappa"]}}
+    )
+    assert cfg.chat_filters.stop_words == ["привет", "эх", "kappa"]
+    assert cfg.chat_filters.skip_replies_to_others is False
+    assert cfg.chat_filters.allow_streamer_exception is True
+    assert cfg.chat_filters.strip_emotes is False
+    assert cfg.chat_filters.third_party_emote_sets is True
+    assert cfg.chat_filters.repeat_token_limit == 3
+    assert cfg.chat_filters.repeat_message_limit == 2
+    assert cfg.chat_filters.repeat_window_sec == 30

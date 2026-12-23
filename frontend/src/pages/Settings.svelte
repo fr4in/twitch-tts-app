@@ -18,6 +18,7 @@
     Check,
     LogOut,
     LoaderCircle,
+    Filter,
   } from '@lucide/svelte'
   import Toggle from '../components/Toggle.svelte'
   import CloudProviders from '../components/CloudProviders.svelte'
@@ -61,6 +62,19 @@
     audio: { output: 'device', device: null },
     audio_fx: { enabled: false, preset: 'level' },
     latency: { warn_enabled: true, warn_ms: 3000, show_after_each: false },
+    chat_filters: {
+      skip_replies_to_others: false,
+      skip_mentions_of_others: false,
+      allow_streamer_exception: true,
+      strip_emotes: false,
+      third_party_emote_sets: true,
+      stop_words: [],
+      skip_repeated_token: false,
+      repeat_token_limit: 3,
+      skip_consecutive_repeats: false,
+      repeat_message_limit: 2,
+      repeat_window_sec: 30,
+    },
     special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
     all_messages: { enabled: false },
     fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5, max_backlog_sec: 3 },
@@ -85,6 +99,31 @@
   const initialConfig = cloneConfig(app.config ?? FALLBACK)
   let draft = $state<Config>(initialConfig)
   let original = $state(JSON.stringify(initialConfig))
+  let stopWordsInput = $state((initialConfig.chat_filters?.stop_words ?? []).join('\n'))
+
+  function parseStopWords(value: string): string[] {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const part of value.split(/[\s,]+/)) {
+      const word = part.trim().toLowerCase()
+      if (word && !seen.has(word)) {
+        seen.add(word)
+        out.push(word)
+      }
+    }
+    return out
+  }
+
+  function setStopWordsInput(value: string): void {
+    stopWordsInput = value
+    draft.chat_filters.stop_words = parseStopWords(value)
+  }
+
+  function syncDraft(next: Config): void {
+    draft = cloneConfig(next)
+    original = JSON.stringify(draft)
+    stopWordsInput = (draft.chat_filters?.stop_words ?? []).join('\n')
+  }
 
   function resetCooldowns() {
     for (const level of LEVEL_ORDER) draft.cooldown[level] = 0
@@ -131,8 +170,7 @@
     if (!app.config) {
       void app.refreshConfig().then(() => {
         if (app.config) {
-          draft = cloneConfig(app.config)
-          original = JSON.stringify(draft)
+          syncDraft(app.config)
         }
       })
     }
@@ -140,6 +178,7 @@
 
   function reset(): void {
     draft = JSON.parse(original) as Config
+    stopWordsInput = (draft.chat_filters?.stop_words ?? []).join('\n')
     clearClientSecret = false
   }
 
@@ -194,8 +233,7 @@
         payload.twitch_client_secret_clear = true
       }
       const saved = await app.patchConfig(payload)
-      draft = cloneConfig(saved)
-      original = JSON.stringify(draft)
+      syncDraft(saved)
       clearClientSecret = false
       app.toast('Настройки сохранены', 'success')
       await Promise.all([app.refreshDevices(), app.refreshAuth(), app.refreshAutostart(), app.refreshStatus()])
@@ -529,6 +567,184 @@
           </div>
         {/if}
       </div>
+    </section>
+
+    <!-- Фильтры сообщений -->
+    <section class="card p-5">
+      <div class="mb-4 flex items-center gap-2.5">
+        <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-fuchsia-400/10 text-fuchsia-300">
+          <Filter size={17} />
+        </div>
+        <div>
+          <h2 class="text-sm font-semibold text-zinc-100">Фильтры сообщений</h2>
+          <p class="text-xs text-zinc-500">Какие сообщения не озвучивать: ответы и упоминания, смайлы, стоп-слова и спам повторами</p>
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Не озвучивать ответы (reply) другим зрителям</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Ответы определяются по данным Twitch, без разбора текста; reply на стримера и на самого себя проходят.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.skip_replies_to_others}
+            onchange={(value) => (draft.chat_filters.skip_replies_to_others = value)}
+          />
+        </div>
+        <div class="divider"></div>
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Не озвучивать @упоминания других зрителей</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Упоминания берутся из разметки Twitch. Упоминание @стримера имеет приоритет над остальными.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.skip_mentions_of_others}
+            onchange={(value) => (draft.chat_filters.skip_mentions_of_others = value)}
+          />
+        </div>
+        <div class="divider"></div>
+        <div class="flex items-center justify-between gap-4 {draft.chat_filters.skip_replies_to_others || draft.chat_filters.skip_mentions_of_others ? '' : 'opacity-50'}">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Исключение для стримера</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Если в сообщении упомянут @{draft.channel || 'стример'} или это ответ ему — сообщение озвучивается.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.allow_streamer_exception}
+            onchange={(value) => (draft.chat_filters.allow_streamer_exception = value)}
+            disabled={!draft.chat_filters.skip_replies_to_others && !draft.chat_filters.skip_mentions_of_others}
+          />
+        </div>
+      </div>
+
+      <div class="mt-3 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Не читать смайлы</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Смайлы Twitch и бит-смайлы вырезаются из текста по разметке сообщения — список не нужен.
+              Если кроме смайлов ничего не осталось, сообщение пропускается.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.strip_emotes}
+            onchange={(value) => (draft.chat_filters.strip_emotes = value)}
+          />
+        </div>
+        {#if draft.chat_filters.strip_emotes}
+          <div class="rounded-lg border border-white/[0.06] bg-white/[0.02] p-3">
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <p class="text-[13px] font-medium text-zinc-200">Учитывать смайлы 7TV / BTTV / FFZ</p>
+                <p class="mt-0.5 text-[11.5px] text-zinc-500">
+                  Коды автоматически загружаются из публичных наборов канала и кэшируются в памяти.
+                  Если сервис недоступен, работают только смайлы Twitch.
+                </p>
+              </div>
+              <Toggle
+                checked={draft.chat_filters.third_party_emote_sets}
+                onchange={(value) => (draft.chat_filters.third_party_emote_sets = value)}
+              />
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <label class="label mb-1.5 block" for="set-stop-words">Стоп-слова</label>
+        <textarea
+          id="set-stop-words"
+          rows="3"
+          class="input resize-y"
+          placeholder="привет&#10;эх"
+          value={stopWordsInput}
+          oninput={(event) => setStopWordsInput(event.currentTarget.value)}
+        ></textarea>
+        <p class="mt-1.5 text-[11.5px] leading-relaxed text-zinc-500">
+          Слова и коды смайлов, которые не нужно произносить: удаляются из текста целиком, без учёта регистра.
+          По одному в строке или через запятую; если после удаления текста не осталось — сообщение пропускается.
+        </p>
+      </div>
+
+      <div class="mt-3 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Пропускать повтор одного слова или смайла</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Например: «привет привет привет» или «Kappa Kappa Kappa». Работает для любых слов и кодов,
+              даже если смайл не распознан.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.skip_repeated_token}
+            onchange={(value) => (draft.chat_filters.skip_repeated_token = value)}
+          />
+        </div>
+        {#if draft.chat_filters.skip_repeated_token}
+          <div class="max-w-[220px]">
+            <label class="label mb-1.5 block" for="set-repeat-token-limit">Повторов подряд</label>
+            <input
+              id="set-repeat-token-limit"
+              type="number"
+              min="2"
+              max="50"
+              class="input"
+              bind:value={draft.chat_filters.repeat_token_limit}
+            />
+          </div>
+        {/if}
+        <div class="divider"></div>
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="text-[13px] font-medium text-zinc-200">Пропускать одинаковые сообщения подряд</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              Тот же зритель и тот же текст в пределах окна; «привет» → «привет привет» → «привет привет привет»
+              считаются одной серией. Другой текст сбрасывает серию.
+            </p>
+          </div>
+          <Toggle
+            checked={draft.chat_filters.skip_consecutive_repeats}
+            onchange={(value) => (draft.chat_filters.skip_consecutive_repeats = value)}
+          />
+        </div>
+        {#if draft.chat_filters.skip_consecutive_repeats}
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="label mb-1.5 block" for="set-repeat-message-limit">Повторов подряд</label>
+              <input
+                id="set-repeat-message-limit"
+                type="number"
+                min="2"
+                max="100"
+                class="input"
+                bind:value={draft.chat_filters.repeat_message_limit}
+              />
+            </div>
+            <div>
+              <label class="label mb-1.5 block" for="set-repeat-window">Окно, сек</label>
+              <input
+                id="set-repeat-window"
+                type="number"
+                min="1"
+                max="3600"
+                class="input"
+                bind:value={draft.chat_filters.repeat_window_sec}
+              />
+            </div>
+          </div>
+        {/if}
+      </div>
+      <p class="mt-2 text-[11px] leading-relaxed text-zinc-500">
+        Фильтры проверяются до кулдауна и очереди: пропущенное сообщение не тратит кулдаун.
+        Причины пропусков видны в истории «Очереди», без всплывающих уведомлений.
+        Изменения вступают после нажатия «Сохранить».
+      </p>
     </section>
 
     <!-- Аудио -->

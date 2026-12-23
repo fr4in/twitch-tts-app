@@ -18,6 +18,9 @@ class ChatMessage:
     is_vip: bool = False
     is_subscriber: bool = False
     is_first_msg: bool = False
+    mentions: list[str] = field(default_factory=list)
+    reply_to: Optional[str] = None
+    emote_spans: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass

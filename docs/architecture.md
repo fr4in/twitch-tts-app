@@ -15,6 +15,8 @@ flowchart LR
     Resolver --> Runner
     Runner -->|"handle_chat_event"| Pipeline["TtsPipeline: chat admission"]
     Pipeline --> Rules["rules.py: evaluate_message"]
+    Rules --> Filters["chat_filters.py + emote_catalog.py: reply/упоминания, смайлы, стоп-слова, повторы"]
+    Emotes["7TV / BTTV / FFZ public API"] -.->|"коды смайлов канала (кэш)"| Filters
     Rules --> GenQueue["gen_queue"]
     GenQueue --> GenWorker["generation worker: VoiceRegistry"]
     Registry["VoiceRegistry"] --> Local["Supertonic 3 / Piper (ONNX)"]
@@ -44,7 +46,9 @@ flowchart LR
 | `tts_app/providers_facade.py` | `ProviderFacade`: настройки облачных TTS, проверка, каталоги голосов, Fish-голоса, fallback |
 | `tts_app/pipeline.py` | `PipelineState` (jobs, RLock, overlay-аудио) и `TtsPipeline`: очереди, chat admission, fast-chat, воркеры синтеза и воспроизведения, fallback, тест голоса |
 | `tts_app/twitch_runner.py` | `TwitchRunner`: EventSub/IRC, ограниченная очередь чата, first-msg, состояния бота, Device Code Flow, keepalive, автозапуск, аварийная остановка |
-| `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob` |
+| `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob`; `ChatMessage` хранит mentions/reply и диапазоны смайлов из `message.fragments` |
+| `tts_app/chat_filters.py` | Чистые фильтры допуска: reply/упоминания, вырезание смайлов и стоп-слов, повторы токенов и одинаковых сообщений подряд (`ChatFilterState`) |
+| `tts_app/emote_catalog.py` | Фоновый кэш кодов сторонних смайлов канала из публичных API 7TV, BTTV и FFZ; ошибки сети не ломают фильтрацию смайлов Twitch |
 | `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `first-seen` |
 | `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
 | `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
@@ -61,7 +65,7 @@ flowchart LR
 
 - **Asyncio-loop:** FastAPI/uvicorn, SSE-подписки, EventSub, IRC, OAuth, фоновое продление токена, обновления.
 - **Потоки:** генерация (`tts-generation`) и воспроизведение (`tts-playback`), пул `asyncio.to_thread` для блокирующих вызовов API.
-- **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры, ограничение отставания воспроизведения, причины пропусков и overlay-аудио; `TTSService` связывает их и публикует события. Фоновый прогрев локальных голосов выполняется при старте приложения.
+- **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры, ограничение отставания воспроизведения, причины пропусков, `ChatFilterState`, `EmoteCatalog` и overlay-аудио; `TTSService` связывает их и публикует события. Фоновый прогрев локальных голосов выполняется при старте приложения.
 - **Общие данные:** `PipelineState._jobs_lock` (`threading.RLock`) защищает `jobs`, `_cancel_events` и `_timing_marks`; `stats` — общий словарь без отдельного lock; очереди `gen_queue`/`play_queue` потокобезопасны (`queue.Queue`), overlay-аудио защищено отдельным `_overlay_lock`; события идут через `EventBus` (SSE).
 - **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TwitchRunner._recompute_bot_state`.
 - **Остановка и аварийный режим:** `TTSService.shutdown()` останавливает бота, затем воркеры и только потом закрывает SQLite. `TtsPipeline` при частых ошибках синтеза вызывает узкий callback через `TTSService._request_emergency_stop` → `TwitchRunner.request_emergency_stop`, который планирует `TwitchRunner.emergency_stop` в event loop без удержания `_jobs_lock`.
@@ -112,6 +116,7 @@ SSE `/api/events` отдаёт события `status`, `jobs`, `log`, `auth`, `
 - CSP и защитные заголовки выставляются в `server.py`; панель не использует inline-скрипты.
 - Секреты шифруются DPAPI на Windows; в логах маскируются `MaskSecretsFilter` и `_scrub`.
 - Наружу ходят только: Twitch OAuth/Helix/EventSub/IRC, выбранные облачные TTS-провайдеры,
+  публичные API 7TV/BTTV/FFZ (коды смайлов канала при включённом фильтре смайлов, без авторизации),
   Hugging Face (скрипт моделей) и GitHub (обновления). Ссылка Device Code Flow
   проверяется на `https://` и домен Twitch, IRC-команды очищаются от CR/LF/NUL.
 - `update.json` проверяется по SHA-256, но это не подпись издателя: манифест и архив

@@ -16,6 +16,20 @@ export interface NickPrefixConfig {
   whitelist: boolean
 }
 
+export interface ChatFiltersConfig {
+  skip_replies_to_others: boolean
+  skip_mentions_of_others: boolean
+  allow_streamer_exception: boolean
+  strip_emotes: boolean
+  third_party_emote_sets: boolean
+  stop_words: string[]
+  skip_repeated_token: boolean
+  repeat_token_limit: number
+  skip_consecutive_repeats: boolean
+  repeat_message_limit: number
+  repeat_window_sec: number
+}
+
 export interface Config {
   version: number
   channel: string
@@ -36,6 +50,7 @@ export interface Config {
   audio: { output: 'device' | 'overlay'; device: string | null }
   audio_fx: { enabled: boolean; preset: 'level' | 'clean' | 'broadcast' }
   latency: { warn_enabled: boolean; warn_ms: number; show_after_each: boolean }
+  chat_filters: ChatFiltersConfig
   special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
   all_messages: { enabled: boolean }
   fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number; max_backlog_sec: number }

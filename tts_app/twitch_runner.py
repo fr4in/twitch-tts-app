@@ -49,6 +49,7 @@ class TwitchRunner:
         start_bot_callback: Callable[[], Awaitable[None]],
         stop_bot_callback: Callable[[], Awaitable[None]],
         irc_client_factory: Callable[..., Any] | None = None,
+        on_broadcaster_id: Callable[[str], None] | None = None,
     ) -> None:
         self.store = store
         self.token_store = token_store
@@ -65,6 +66,7 @@ class TwitchRunner:
         self._start_bot_callback = start_bot_callback
         self._stop_bot_callback = stop_bot_callback
         self._irc_client_factory = irc_client_factory or IrcFirstMsgClient
+        self._on_broadcaster_id = on_broadcaster_id
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._twitch_task: asyncio.Task | None = None
@@ -254,6 +256,7 @@ class TwitchRunner:
             cfg.channel,
             self._on_twitch_chat_event,
             on_state=self._on_twitch_state,
+            on_broadcaster_id=self._on_broadcaster_id,
         )
         self._twitch_client = client
         irc_task = asyncio.create_task(

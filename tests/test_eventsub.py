@@ -195,6 +195,28 @@ def test_revocation_stops_client_without_reconnect(monkeypatch: pytest.MonkeyPat
     asyncio.run(scenario())
 
 
+def test_subscribe_reports_broadcaster_id() -> None:
+    async def scenario() -> None:
+        client = EventSubClient(_TokenManager(), "cid", "testchan", lambda _event: None)
+        seen: list[str] = []
+        client.on_broadcaster_id = seen.append
+
+        async def fake_get_user(login: str, access_token: str) -> dict:
+            assert login == "testchan"
+            return {"id": "4242", "login": "testchan"}
+
+        async def fake_subscription(*args, **kwargs) -> dict:
+            return {"data": []}
+
+        client.api.get_user_by_login = fake_get_user  # type: ignore[method-assign]
+        client.api.create_eventsub_subscription = fake_subscription  # type: ignore[method-assign]
+        await client._subscribe("sess-1", {"access_token": "tok", "user_id": "7"})
+        assert seen == ["4242"]
+        assert client.broadcaster_user_id == "4242"
+
+    asyncio.run(scenario())
+
+
 def test_reconnect_loop_without_welcome_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         calls = 0

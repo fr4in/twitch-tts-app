@@ -133,3 +133,15 @@ def test_first_seen_tracker(tmp_path: Path) -> None:
     assert store.mark_chatter_seen("viewer", now=20.0) is False
     assert store.mark_chatter_seen("Another", now=30.0) is True
     store.close()
+
+
+def test_recent_chatters_order_and_limit(tmp_path: Path) -> None:
+    store = UserStore(tmp_path / "tts.db")
+    store.mark_chatter_seen("Viewer", now=10.0)
+    store.mark_chatter_seen("Other", now=30.0)
+    store.mark_chatter_seen("Viewer", now=40.0)
+    assert store.list_recent_chatters() == ["viewer", "other"]
+    assert store.list_recent_chatters(1) == ["viewer"]
+    assert store.list_recent_chatters(0) == ["viewer"]
+    assert store.list_recent_chatters(99999) == ["viewer", "other"]
+    store.close()

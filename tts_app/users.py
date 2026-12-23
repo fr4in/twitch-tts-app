@@ -93,6 +93,16 @@ class UserStore:
             rows = self._conn.execute("SELECT * FROM whitelist ORDER BY nick").fetchall()
         return [self._row_to_user(row) for row in rows]
 
+    def list_recent_chatters(self, limit: int = 300) -> list[str]:
+        """Ники из чата, сначала недавно активные (для подсказок при вводе)."""
+        safe_limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT nick FROM chatters ORDER BY last_seen DESC, nick ASC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        return [str(row["nick"]) for row in rows]
+
     def get_user(self, nick: str) -> Optional[UserEntry]:
         key = _clean_nick(nick)
         if not key:

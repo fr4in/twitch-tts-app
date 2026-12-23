@@ -11,6 +11,7 @@
     ChevronsUpDown,
   } from '@lucide/svelte'
   import Modal from '../components/Modal.svelte'
+  import NickInput from '../components/NickInput.svelte'
   import Toggle from '../components/Toggle.svelte'
   import { app } from '../lib/state.svelte'
   import { LEVEL_LABELS, LEVEL_ORDER, voiceLabel } from '../lib/format'
@@ -77,6 +78,10 @@
   )
 
   const voices = $derived(app.voices.filter((voice) => voice.available))
+  const nickSuggestions = $derived.by(() => {
+    const existing = new Set(app.users.map((user) => user.nick.toLowerCase()))
+    return app.chatters.filter((nick) => !existing.has(nick.toLowerCase()))
+  })
 
   const levelChips = $derived.by(() => {
     const counts = new Map<string, number>()
@@ -168,6 +173,7 @@
     editing = false
     form = { nick: '', level: 'whitelist', voice: null, speak_nick: false, no_command: false, blocked: false }
     modalOpen = true
+    void app.refreshChatters()
   }
 
   function openEdit(user: UserEntry): void {
@@ -386,7 +392,18 @@
     <form class="flex flex-col gap-4" onsubmit={(event) => { event.preventDefault(); void save() }}>
       <div>
         <label class="label mb-1.5 block" for="user-nick">Ник Twitch</label>
-        <input id="user-nick" class="input" bind:value={form.nick} disabled={editing} placeholder="например, viewer" />
+        <NickInput
+          id="user-nick"
+          bind:value={form.nick}
+          suggestions={nickSuggestions}
+          disabled={editing}
+          placeholder="например, viewer"
+        />
+        {#if !editing}
+          <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+            Начните вводить ник — подсказки из недавних сообщений чата. Tab дополнит, ↑/↓ — выбор.
+          </p>
+        {/if}
       </div>
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>

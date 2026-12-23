@@ -381,6 +381,11 @@ def create_app(service: TTSService | None = None) -> FastAPI:
 
     # ---------------------------------------------------------------- users
 
+    @app.get("/api/chatters")
+    async def api_chatters(limit: int = 300) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 1000))
+        return {"chatters": svc.users.list_recent_chatters(safe_limit)}
+
     @app.get("/api/users")
     async def api_users() -> dict[str, Any]:
         return {"users": [user.to_dict() for user in svc.users.list_users()]}

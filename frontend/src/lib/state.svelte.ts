@@ -37,6 +37,7 @@ class AppState {
   voices = $state<Voice[]>([])
   modelsStatus = $state<ModelsStatus | null>(null)
   users = $state<UserEntry[]>([])
+  chatters = $state<string[]>([])
   devices = $state<Device[]>([])
   autostart = $state<AutostartStatus | null>(null)
   auth = $state<AuthStatus | null>(null)
@@ -61,6 +62,7 @@ class AppState {
       this.refreshJobs(),
       this.refreshVoices(),
       this.refreshUsers(),
+      this.refreshChatters(),
       this.refreshDevices(),
       this.refreshAutostart(),
       this.refreshAuth(),
@@ -217,6 +219,15 @@ class AppState {
     try {
       const data = await api<{ users: UserEntry[] }>('/api/users')
       this.users = data.users
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshChatters(): Promise<void> {
+    try {
+      const data = await api<{ chatters: string[] }>('/api/chatters?limit=300')
+      this.chatters = Array.isArray(data.chatters) ? data.chatters : []
     } catch {
       /* ignore */
     }

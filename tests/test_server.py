@@ -84,6 +84,14 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
         unknown_voice = client.post("/api/users", json={"nick": "x", "voice": "nope"})
         assert unknown_voice.status_code == 400
 
+        svc.users.mark_chatter_seen("OldChatter", now=10.0)
+        svc.users.mark_chatter_seen("RecentChatter", now=20.0)
+        assert client.get("/api/chatters?limit=1").json()["chatters"] == ["recentchatter"]
+        assert client.get("/api/chatters").json()["chatters"] == [
+            "recentchatter",
+            "oldchatter",
+        ]
+
         devices = client.get("/api/audio/devices").json()
         assert devices["output"] == "overlay"
         assert isinstance(devices["devices"], list)

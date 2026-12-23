@@ -153,6 +153,9 @@
           <div class="flex flex-wrap items-center gap-2">
             <h3 class="text-[13.5px] font-semibold text-zinc-100">{provider.name}</h3>
             <span class="chip {statusChip(provider)}">{provider.status_text}</span>
+            {#if provider.experimental}
+              <span class="chip chip-amber">Экспериментально</span>
+            {/if}
             {#if provider.voices.length > 0 && provider.configured}
               <span class="chip chip-gray">
                 {provider.voices.length} {pluralize(provider.voices.length, 'голос', 'голоса', 'голосов')}
@@ -173,9 +176,29 @@
       </div>
 
       <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-        {#if provider.requires_key}
+        {#if provider.needs_base_url}
           <div class="sm:col-span-2">
-            <label class="label mb-1.5 block" for={`key-${provider.id}`}>API-ключ</label>
+            <label class="label mb-1.5 block" for={`base-url-${provider.id}`}>Адрес сервера</label>
+            <input
+              id={`base-url-${provider.id}`}
+              class="input mono"
+              value={provider.base_url}
+              placeholder="http://127.0.0.1:8001"
+              autocomplete="off"
+              spellcheck="false"
+              onchange={(event) => saveField(provider, 'base_url', event.currentTarget.value.trim())}
+            />
+            <p class="mt-1.5 text-[11px] text-zinc-500">
+              Локально — http://127.0.0.1 или http://localhost; внешний адрес — только https://. Путь /v1 указывать не обязательно.
+            </p>
+          </div>
+        {/if}
+
+        {#if provider.requires_key || provider.key_optional}
+          <div class="sm:col-span-2">
+            <label class="label mb-1.5 block" for={`key-${provider.id}`}>
+              {provider.requires_key ? 'API-ключ' : 'API-ключ (необязательно)'}
+            </label>
             <div class="flex flex-wrap gap-2">
               <input
                 id={`key-${provider.id}`}
@@ -183,7 +206,11 @@
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder={provider.has_key ? 'Ключ сохранён (скрыт) — введите новый, чтобы заменить' : 'Вставьте API-ключ'}
+                placeholder={provider.has_key
+                  ? 'Ключ сохранён (скрыт) — введите новый, чтобы заменить'
+                  : provider.key_optional
+                    ? 'Оставьте пустым, если сервер без ключа'
+                    : 'Вставьте API-ключ'}
                 value={keyDrafts[provider.id] || ''}
                 oninput={(event) => (keyDrafts = { ...keyDrafts, [provider.id]: event.currentTarget.value })}
                 onkeydown={(event) => {
@@ -239,6 +266,34 @@
                 {provider.models.find((model) => model.id === provider.model)?.note}
               </p>
             {/if}
+          </div>
+        {:else if provider.model_editable}
+          <div>
+            <label class="label mb-1.5 block" for={`model-text-${provider.id}`}>Модель</label>
+            <input
+              id={`model-text-${provider.id}`}
+              class="input mono"
+              value={provider.model}
+              placeholder="идентификатор модели на сервере"
+              autocomplete="off"
+              spellcheck="false"
+              onchange={(event) => saveField(provider, 'model', event.currentTarget.value.trim())}
+            />
+          </div>
+        {/if}
+
+        {#if provider.voice_editable}
+          <div>
+            <label class="label mb-1.5 block" for={`voice-${provider.id}`}>Голос</label>
+            <input
+              id={`voice-${provider.id}`}
+              class="input mono"
+              value={provider.voice}
+              placeholder="имя голоса на сервере"
+              autocomplete="off"
+              spellcheck="false"
+              onchange={(event) => saveField(provider, 'voice', event.currentTarget.value.trim())}
+            />
           </div>
         {/if}
 

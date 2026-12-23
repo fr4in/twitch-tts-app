@@ -31,6 +31,7 @@ def test_provider_snapshot_and_fallback_validation(service) -> None:
         "azure",
         "edge",
         "yandex",
+        "local_tts",
     ]
     assert snapshot["fallback"] == {"to_local": True, "voice": ""}
     assert any(voice["alias"] == "f1" for voice in snapshot["local_voices"])

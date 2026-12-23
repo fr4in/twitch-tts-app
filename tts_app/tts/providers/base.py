@@ -126,8 +126,13 @@ class CloudProvider:
     provider_id = ""
     display_name = ""
     requires_key = True
+    key_optional = False
     needs_region = False
     needs_folder = False
+    needs_base_url = False
+    model_editable = False
+    voice_editable = False
+    experimental = False
     supports_refresh = False
     language_editable = False
     default_model = ""
@@ -160,6 +165,8 @@ class CloudProvider:
             or old.region != new.region
             or old.language != new.language
             or old.folder_id != new.folder_id
+            or old.base_url != new.base_url
+            or old.voice != new.voice
             or old.enabled != new.enabled
         ):
             self._health = None
@@ -383,11 +390,18 @@ class CloudProvider:
             "status_text": "Готов" if problem is None else str(problem)[0].upper() + str(problem)[1:],
             "has_key": bool(self.api_key),
             "requires_key": self.requires_key,
+            "key_optional": self.key_optional,
             "needs_region": self.needs_region,
             "needs_folder": self.needs_folder,
+            "needs_base_url": self.needs_base_url,
+            "model_editable": self.model_editable,
+            "voice_editable": self.voice_editable,
+            "experimental": self.experimental,
             "model": self.model,
             "models": [copy.deepcopy(item) for item in self.models],
             "region": self.settings.region,
+            "base_url": self.settings.base_url,
+            "voice": self.settings.voice,
             "language": self.language,
             "language_editable": self.language_editable,
             "folder_id": self.settings.folder_id,

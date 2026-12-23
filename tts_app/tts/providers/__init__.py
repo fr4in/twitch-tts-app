@@ -12,6 +12,7 @@ from .edge import EdgeProvider
 from .elevenlabs import ElevenLabsProvider
 from .fish import FishProvider
 from .google import GoogleProvider
+from .local_tts import LocalTtsProvider
 from .openai import OpenAIProvider
 from .store import PROVIDER_IDS, CloudTtsSettings, CloudTtsStore, ProviderSettings
 from .yandex import YandexProvider
@@ -24,6 +25,7 @@ PROVIDER_CLASSES: dict[str, type[CloudProvider]] = {
     "azure": AzureProvider,
     "edge": EdgeProvider,
     "yandex": YandexProvider,
+    "local_tts": LocalTtsProvider,
 }
 
 
@@ -47,6 +49,7 @@ __all__ = [
     "ElevenLabsProvider",
     "FishProvider",
     "GoogleProvider",
+    "LocalTtsProvider",
     "OpenAIProvider",
     "PROVIDER_CLASSES",
     "PROVIDER_IDS",

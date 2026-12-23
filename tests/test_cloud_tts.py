@@ -23,13 +23,16 @@ from tts_app.tts.providers import (
     ElevenLabsProvider,
     FishProvider,
     GoogleProvider,
+    LocalTtsProvider,
     OpenAIProvider,
     ProviderError,
     ProviderSettings,
     VoiceUnavailableError,
     YandexProvider,
 )
+from tts_app.tts.providers.base import MAX_AUDIO_BYTES
 from tts_app.tts.providers.fish import DEFAULT_SETTINGS
+from tts_app.tts.providers.local_tts import normalize_base_url
 from tts_app.tts.registry import VoiceRegistry
 
 FISH_ID = "7f92f8afb8ec43bf81429cc1c9199cb1"
@@ -619,6 +622,290 @@ def test_edge_refresh_and_mp3_decode_path(tmp_path: Path, monkeypatch: pytest.Mo
     assert provider.check_health(force=True)["ok"] is True
 
 
+# --------------------------------------------------------------------------- Local TTS server
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://127.0.0.1:8001", "http://127.0.0.1:8001"),
+        ("http://localhost:8001/v1/", "http://localhost:8001"),
+        ("http://[::1]:8001/v1/audio/speech", "http://[::1]:8001"),
+        ("https://tts.example.com/base/v1", "https://tts.example.com/base"),
+        ("https://tts.example.com/", "https://tts.example.com"),
+        ("  http://127.0.0.1:8001/prefix/  ", "http://127.0.0.1:8001/prefix"),
+    ],
+)
+def test_local_tts_url_normalization(raw: str, expected: str) -> None:
+    assert normalize_base_url(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "ftp://localhost:8001",
+        "http://example.com:8001",
+        "http://192.168.1.5:8001",
+        "https://user:pass@example.com",
+        "https://example.com?x=1",
+        "https://example.com#x",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:8001/a b",
+        "https://",
+    ],
+)
+def test_local_tts_url_policy_rejects_unsafe_values(raw: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_base_url(raw)
+
+
+def test_local_tts_synthesize_request_and_health(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "demo-model"}]})
+        if request.url.path == "/v1/audio/speech":
+            return httpx.Response(200, content=make_wav(pcm))
+        return httpx.Response(404, json={"error": {"message": "not found sk-test-secret-123"}})
+
+    provider = LocalTtsProvider(tmp_path, make_transport(handler))
+    provider.configure(
+        ProviderSettings(
+            enabled=True,
+            base_url="http://127.0.0.1:8001/v1/",
+            model="demo-model",
+            voice="ru_voice",
+            api_key="sk-test-secret-123",
+        )
+    )
+    assert provider.is_configured() is True
+    desc = provider.describe()
+    assert desc["experimental"] is True
+    assert desc["needs_base_url"] is True
+    assert desc["key_optional"] is True
+    assert desc["base_url"] == "http://127.0.0.1:8001/v1/"
+    assert [voice.voice_id for voice in provider.catalog_voices()] == ["ru_voice"]
+
+    out = b"".join(provider.synthesize("Привет", "ru_voice", __import__("threading").Event()))
+    assert abs(pcm16_duration(out) - 0.2) < 0.01
+    request = seen[-1]
+    assert str(request.url) == "http://127.0.0.1:8001/v1/audio/speech"
+    assert request.headers["authorization"] == "Bearer sk-test-secret-123"
+    assert json.loads(request.content) == {
+        "model": "demo-model",
+        "input": "Привет",
+        "voice": "ru_voice",
+        "response_format": "wav",
+    }
+
+    health = provider.check_health(force=True)
+    assert health["ok"] is True
+    assert str(seen[-1].url) == "http://127.0.0.1:8001/v1/models"
+    assert seen[-1].headers["authorization"] == "Bearer sk-test-secret-123"
+    assert provider.stats["spoken"] == 1
+
+
+def test_local_tts_optional_key_and_errors(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: list[httpx.Request] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=make_wav(pcm))
+
+    no_key = LocalTtsProvider(tmp_path, make_transport(ok_handler))
+    no_key.configure(
+        ProviderSettings(enabled=True, base_url="http://localhost:8001", model="m", voice="v")
+    )
+    out = b"".join(no_key.synthesize("Привет", "v", __import__("threading").Event()))
+    assert out
+    assert "authorization" not in seen[-1].headers
+
+    bad_key = LocalTtsProvider(
+        tmp_path,
+        make_transport(
+            lambda request: httpx.Response(401, json={"error": {"message": "bad key sk-secret-123"}})
+        ),
+    )
+    bad_key.configure(
+        ProviderSettings(
+            enabled=True,
+            base_url="https://tts.example.com",
+            model="m",
+            voice="v",
+            api_key="sk-secret-123",
+        )
+    )
+    with pytest.raises(ProviderError) as excinfo:
+        list(bad_key.synthesize("Привет", "v", __import__("threading").Event()))
+    message = str(excinfo.value)
+    assert "401" in message and "sk-secret-123" not in message
+    assert bad_key.stats["failed"] == 1
+
+    broken = LocalTtsProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, content=b"not an audio file"))
+    )
+    broken.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m", voice="v")
+    )
+    with pytest.raises(ProviderError, match="аудио"):
+        list(broken.synthesize("Привет", "v", __import__("threading").Event()))
+    assert broken.stats["failed"] == 1
+
+
+def test_local_tts_decodes_mp3_response(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    samples = (np.sin(2 * np.pi * 440 * np.arange(int(OUTPUT_RATE * 0.2)) / OUTPUT_RATE) * 0.2).astype(
+        "float32"
+    )
+    buffer = io.BytesIO()
+    sf.write(buffer, samples, OUTPUT_RATE, format="MP3")
+    provider = LocalTtsProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, content=buffer.getvalue()))
+    )
+    provider.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m", voice="v")
+    )
+    out = b"".join(provider.synthesize("Привет", "v", __import__("threading").Event()))
+    assert abs(pcm16_duration(out) - 0.2) < 0.05
+
+
+def test_local_tts_does_not_follow_redirects(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1:8001/redirected"})
+        return httpx.Response(200, content=make_wav(make_pcm(0.2)))
+
+    provider = LocalTtsProvider(tmp_path, make_transport(handler))
+    provider.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m", voice="v")
+    )
+    with pytest.raises(ProviderError, match="302"):
+        list(provider.synthesize("Привет", "v", __import__("threading").Event()))
+    assert seen == ["http://127.0.0.1:8001/v1/audio/speech"]
+
+
+def test_local_tts_download_and_decoded_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def too_large_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-length": str(MAX_AUDIO_BYTES + 1)},
+            content=b"",
+        )
+
+    oversized = LocalTtsProvider(tmp_path, make_transport(too_large_handler))
+    oversized.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m", voice="v")
+    )
+    with pytest.raises(ProviderError, match="слишком большой"):
+        list(oversized.synthesize("Привет", "v", __import__("threading").Event()))
+
+    pcm = make_pcm(0.2)
+    provider = LocalTtsProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, content=make_wav(pcm)))
+    )
+    provider.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m", voice="v")
+    )
+    monkeypatch.setattr("tts_app.tts.providers.local_tts.MAX_DECODED_PCM_BYTES", 4000)
+    with pytest.raises(ProviderError, match="слишком большое"):
+        list(provider.synthesize("Привет", "v", __import__("threading").Event()))
+
+
+def test_local_tts_validation_and_config_problem(tmp_path: Path) -> None:
+    provider = LocalTtsProvider(tmp_path)
+    assert provider.is_configured() is False
+    assert provider.credentials_problem() == "не задан адрес сервера"
+
+    provider.configure(
+        ProviderSettings(
+            enabled=True,
+            base_url="http://example.com:8001",
+            model="m",
+            voice="v",
+        )
+    )
+    assert provider.is_configured() is False
+    assert "только https://" in (provider.credentials_problem() or "")
+    assert provider.describe()["status"] == "needs_setup"
+    with pytest.raises(ProviderError):
+        list(provider.synthesize("Привет", "v", __import__("threading").Event()))
+
+    with pytest.raises(ValueError):
+        provider.validate_patch({"base_url": "http://example.com:8001"})
+    with pytest.raises(ValueError):
+        provider.validate_patch({"base_url": "https://example.com", "voice": "x" * 201})
+    provider.validate_patch({"base_url": "https://example.com/v1", "model": "m", "voice": "v"})
+    provider.validate_patch({"base_url": ""})
+
+    missing = LocalTtsProvider(tmp_path)
+    missing.configure(ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="m"))
+    assert missing.credentials_problem() == "не задан голос"
+    missing.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", voice="v")
+    )
+    assert missing.credentials_problem() == "не задана модель"
+
+
+def test_registry_includes_local_tts_voice_when_configured(tmp_path: Path) -> None:
+    pcm = make_pcm(0.1)
+    registry = VoiceRegistry(
+        tmp_path / "models",
+        data_dir=tmp_path,
+        transport=make_transport(lambda request: httpx.Response(200, content=make_wav(pcm))),
+    )
+    assert "local_tts_ru_voice" not in registry.catalog()
+    settings = CloudTtsSettings.model_validate(
+        {
+            "providers": {
+                "local_tts": {
+                    "enabled": True,
+                    "base_url": "http://127.0.0.1:8001",
+                    "model": "demo",
+                    "voice": "ru_voice",
+                }
+            }
+        }
+    )
+    registry.configure_cloud(settings)
+    info = registry.resolve("local_tts_ru_voice")
+    assert info is not None
+    assert info.engine == "local_tts" and info.voice_id == "ru_voice"
+    assert registry.is_cloud_alias("local_tts_ru_voice") is True
+    out = registry.synthesize_pcm("local_tts_ru_voice", "Привет")
+    assert out and abs(pcm16_duration(out) - 0.1) < 0.01
+
+
+def test_cloud_store_persists_local_tts_fields(tmp_path: Path) -> None:
+    path = tmp_path / "cloud_tts.json"
+    store = CloudTtsStore(path)
+    store.update_provider(
+        "local_tts",
+        {
+            "enabled": True,
+            "base_url": "https://tts.example.com",
+            "model": "demo-model",
+            "voice": "ru_voice",
+            "api_key": "sk-test-secret-123",
+        },
+    )
+    raw = path.read_text(encoding="utf-8")
+    assert "sk-test-secret-123" not in raw
+    settings = CloudTtsStore(path).get().providers["local_tts"]
+    assert settings.base_url == "https://tts.example.com"
+    assert settings.model == "demo-model"
+    assert settings.voice == "ru_voice"
+    assert settings.api_key == "sk-test-secret-123"
+
+
 # --------------------------------------------------------------------------- Registry
 
 
@@ -867,7 +1154,16 @@ def test_server_provider_endpoints(tmp_path: Path) -> None:
     with TestClient(create_app(svc), headers={"X-TTS-Token": svc.api_token}) as client:
         snapshot = client.get("/api/tts/providers").json()
         ids = [item["id"] for item in snapshot["providers"]]
-        assert ids == ["fish", "elevenlabs", "openai", "google", "azure", "edge", "yandex"]
+        assert ids == [
+            "fish",
+            "elevenlabs",
+            "openai",
+            "google",
+            "azure",
+            "edge",
+            "yandex",
+            "local_tts",
+        ]
         fish = next(item for item in snapshot["providers"] if item["id"] == "fish")
         assert fish["configured"] is True and fish["has_key"] is True
         assert "sk-test-secret-123" not in json.dumps(snapshot, ensure_ascii=False)
@@ -893,6 +1189,28 @@ def test_server_provider_endpoints(tmp_path: Path) -> None:
         assert "ключ с пробелом" not in bad_key.text
         unknown = client.patch("/api/tts/providers/nope", json={"enabled": True})
         assert unknown.status_code == 404
+
+        local_tts = client.patch(
+            "/api/tts/providers/local_tts",
+            json={
+                "enabled": True,
+                "base_url": "http://127.0.0.1:8001/v1",
+                "model": "demo-model",
+                "voice": "ru_voice",
+            },
+        )
+        assert local_tts.status_code == 200, local_tts.text
+        local_body = local_tts.json()
+        assert local_body["experimental"] is True
+        assert local_body["configured"] is True
+        assert local_body["base_url"] == "http://127.0.0.1:8001/v1"
+        assert local_body["voice"] == "ru_voice"
+        assert any(item["alias"] == "local_tts_ru_voice" for item in local_body["voices"])
+        bad_local = client.patch(
+            "/api/tts/providers/local_tts", json={"base_url": "http://example.com:8001"}
+        )
+        assert bad_local.status_code == 422
+        assert "https://" in bad_local.json()["detail"]
 
         checked = client.post("/api/tts/providers/fish/check")
         assert checked.status_code == 200

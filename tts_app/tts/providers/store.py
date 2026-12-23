@@ -23,7 +23,7 @@ from ...secrets import decrypt_secret, encrypt_secret, is_encrypted
 
 log = logging.getLogger("tts_app")
 
-PROVIDER_IDS = ("fish", "elevenlabs", "openai", "google", "azure", "edge", "yandex")
+PROVIDER_IDS = ("fish", "elevenlabs", "openai", "google", "azure", "edge", "yandex", "local_tts")
 
 _REGION_RE = re.compile(r"^[a-z0-9-]{2,40}$")
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}$")
@@ -68,6 +68,8 @@ class ProviderSettings(BaseModel):
     region: str = ""
     language: str = ""
     folder_id: str = ""
+    base_url: str = ""
+    voice: str = ""
 
     @field_validator("api_key")
     @classmethod
@@ -102,6 +104,16 @@ class ProviderSettings(BaseModel):
         if text and not _FOLDER_RE.match(text):
             raise ValueError("folder_id — латиница, цифры, дефис и подчёркивание")
         return text
+
+    @field_validator("base_url")
+    @classmethod
+    def _clean_base_url(cls, value: str) -> str:
+        return str(value or "").strip()
+
+    @field_validator("voice")
+    @classmethod
+    def _clean_voice(cls, value: str) -> str:
+        return str(value or "").strip()
 
 
 class CloudTtsSettings(BaseModel):

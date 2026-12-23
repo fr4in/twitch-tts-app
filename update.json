@@ -1,8 +1,8 @@
 {
-  "version": "0.7.1",
-  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.7.1/TwitchTTS-v0.7.1-win64.zip",
-  "sha256": "8aab4a1fda36dc7a174cefc37a0c76165c9c494b6678f948e096d7b3d0570c39",
-  "size": 124180307,
-  "notes_ru": "• Облачные сбои, которые удалось переозвучить резервным локальным голосом, больше не считаются в лимите аварийной остановки бота\n• Fish Audio: раздельные таймауты заголовков, первого звука, паузы между чанками и общий потолок запроса 25 с; понятные сообщения об ошибках\n• В подсказках облачных сервисов и README указаны бесплатные лимиты Google Cloud TTS, ElevenLabs и Edge TTS",
-  "notes_en": "• Cloud TTS failures recovered by the local fallback voice no longer count toward the bot emergency-stop limit\n• Fish Audio: separate timeouts for headers, first audio chunk, inter-chunk pauses and a 25 s total request cap; clearer error messages\n• Provider hints and README now list free tiers for Google Cloud TTS, ElevenLabs and Edge TTS"
+  "version": "0.8.0",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.8.0/TwitchTTS-v0.8.0-win64.zip",
+  "sha256": "07b53d0fd410d8f761d02cf303f2577480e9eec2648fc32c38063f79d31c6ce7",
+  "size": 124187598,
+  "notes_ru": "• Новый экспериментальный провайдер «Локальный TTS-сервер»: отдельно запущенный OpenAI-совместимый сервер (POST /v1/audio/speech), WAV/MP3, опциональный ключ и health-check через GET /v1/models\n• Безопасность локального провайдера: http:// только для localhost/127.0.0.1, внешние адреса только https://, без редиректов; лимиты 20 МБ на ответ и 10 МБ на декодированный PCM; при недоступности сервера сработает резервный локальный голос\n• В настройках провайдера появились поля адреса сервера, модели, голоса и необязательного ключа; в документации — гайд docs/local-tts-server.md с кандидатами VoxCPM2 и ZONOS3-Mini",
+  "notes_en": "• New experimental Local TTS Server provider: a separately running OpenAI-compatible server (POST /v1/audio/speech) with WAV/MP3 decoding, optional API key and GET /v1/models health check\n• Local provider security: http:// only for localhost/127.0.0.1, external addresses https:// only, no redirects; 20 MB response cap and 10 MB decoded PCM cap; local fallback voice handles server outages\n• Provider settings add server address, model, voice and optional key fields; docs/local-tts-server.md covers setup, VoxCPM2 and ZONOS3-Mini candidates"
 }

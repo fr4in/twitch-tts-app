@@ -243,11 +243,18 @@ export interface ProviderInfo {
   status_text: string
   has_key: boolean
   requires_key: boolean
+  key_optional: boolean
   needs_region: boolean
   needs_folder: boolean
+  needs_base_url: boolean
+  model_editable: boolean
+  voice_editable: boolean
+  experimental: boolean
   model: string
   models: ProviderModel[]
   region: string
+  base_url: string
+  voice: string
   language: string
   language_editable: boolean
   folder_id: string

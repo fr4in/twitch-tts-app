@@ -94,6 +94,8 @@ class ProviderPatchBody(BaseModel):
     region: str | None = None
     language: str | None = None
     folder_id: str | None = None
+    base_url: str | None = None
+    voice: str | None = None
 
 
 class FallbackBody(BaseModel):

@@ -52,7 +52,7 @@ flowchart LR
 | `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `no_command`, запрет озвучки (`blocked`), `first-seen`, недавние чаттеры для подсказок ников |
 | `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
 | `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
-| `tts_app/tts/providers/` | Облачные TTS-провайдеры, `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
+| `tts_app/tts/providers/` | Облачные TTS-провайдеры и экспериментальный `local_tts` (OpenAI-совместимый `/v1/audio/speech`), `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
 | `tts_app/twitch/auth.py` | Device Code Flow, хранение/обновление/ротация токенов, классификация ошибок OAuth |
 | `tts_app/twitch/eventsub.py` | EventSub WebSocket: подписка `channel.chat.message`, keepalive, итеративный reconnect, дедупликация |
 | `tts_app/twitch/irc_first_msg.py` | Авторизованный IRC только для тегов `first-msg`/`id`, `FirstMsgResolver` |
@@ -60,6 +60,7 @@ flowchart LR
 | `overlay/index.html` | OBS Browser Source: SSE-события и воспроизведение WAV |
 | `frontend/` | Svelte 5 + TypeScript + Vite + Tailwind v4 |
 | `tools/` | `install_models.ps1`, `release.py`, `fish_benchmark.py` |
+| `docs/` | `architecture.md`, `local-tts-server.md` (контракт и ограничения локального TTS-сервера) |
 
 ## Модель выполнения
 
@@ -116,6 +117,7 @@ SSE `/api/events` отдаёт события `status`, `jobs`, `log`, `auth`, `
 - CSP и защитные заголовки выставляются в `server.py`; панель не использует inline-скрипты.
 - Секреты шифруются DPAPI на Windows; в логах маскируются `MaskSecretsFilter` и `_scrub`.
 - Наружу ходят только: Twitch OAuth/Helix/EventSub/IRC, выбранные облачные TTS-провайдеры,
+  локальный TTS-сервер из настроек `local_tts` (loopback `http://` или внешний `https://`, без редиректов),
   публичные API 7TV/BTTV/FFZ (коды смайлов канала при включённом фильтре смайлов, без авторизации),
   Hugging Face (скрипт моделей) и GitHub (обновления). Ссылка Device Code Flow
   проверяется на `https://` и домен Twitch, IRC-команды очищаются от CR/LF/NUL.

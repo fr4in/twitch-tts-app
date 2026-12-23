@@ -14,6 +14,7 @@
     CheckCircle2,
     Info,
     CircleAlert,
+    Menu,
   } from '@lucide/svelte'
   import Overview from './pages/Overview.svelte'
   import Voices from './pages/Voices.svelte'
@@ -67,6 +68,7 @@
     Boolean(queue && (queue.fast_chat_active || activeCount > 1)),
   )
   const queueBacklogMs = $derived(Math.max(0, queue?.backlog_ms ?? 0))
+  let sidebarOpen = $state(false)
 
   const toastClasses: Record<string, string> = {
     info: 'border-sky-400/25 text-sky-100',
@@ -75,8 +77,22 @@
   }
 </script>
 
+<svelte:window onkeydown={(event) => { if (event.key === 'Escape' && sidebarOpen) sidebarOpen = false }} />
+
 <div class="flex h-full min-h-0">
-  <aside class="sidebar">
+  {#if sidebarOpen}
+    <button
+      type="button"
+      class="sidebar-backdrop md:hidden"
+      aria-label="Закрыть меню"
+      onclick={() => (sidebarOpen = false)}
+    ></button>
+  {/if}
+  <aside
+    id="app-sidebar"
+    class="sidebar {sidebarOpen ? 'sidebar-open' : ''}"
+    aria-label="Боковая панель"
+  >
     <div class="flex items-center gap-3 px-5 pb-4 pt-5">
       <div class="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-[#a366ff] to-[#7b2fff] shadow-lg shadow-[#9146ff]/25">
         <AudioLines size={20} class="text-white" />
@@ -87,13 +103,17 @@
       </div>
     </div>
 
-    <nav class="flex-1 space-y-1 overflow-y-auto px-3 py-2">
+    <nav class="flex-1 space-y-1 overflow-y-auto px-3 py-2" aria-label="Основная навигация">
       {#each nav as item (item.id)}
         <button
           type="button"
           class="nav-item"
           class:active={app.page === item.id}
-          onclick={() => app.navigate(item.id)}
+          aria-current={app.page === item.id ? 'page' : undefined}
+          onclick={() => {
+            app.navigate(item.id)
+            sidebarOpen = false
+          }}
         >
           <item.icon size={17} />
           <span class="flex-1">{item.label}</span>
@@ -121,7 +141,17 @@
   </aside>
 
   <div class="flex min-w-0 flex-1 flex-col">
-    <header class="flex h-16 shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#0b0b0f]/80 px-6 backdrop-blur">
+    <header class="flex h-16 shrink-0 items-center gap-2 border-b border-white/[0.06] bg-[#0b0b0f]/80 px-3 backdrop-blur sm:gap-3 sm:px-6">
+      <button
+        type="button"
+        class="btn btn-ghost btn-icon md:hidden"
+        aria-label={sidebarOpen ? 'Закрыть меню' : 'Открыть меню'}
+        aria-controls="app-sidebar"
+        aria-expanded={sidebarOpen}
+        onclick={() => (sidebarOpen = !sidebarOpen)}
+      >
+        <Menu size={19} />
+      </button>
       <div class="min-w-0">
         <h1 class="truncate text-[17px] font-semibold tracking-tight text-zinc-100">{titles[app.page].title}</h1>
         {#if titles[app.page].subtitle}
@@ -184,7 +214,7 @@
       </div>
     </header>
 
-    <main class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+    <main class="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
       {#if app.page === 'overview'}
         <Overview />
       {:else if app.page === 'voices'}
@@ -208,7 +238,12 @@
   <UpdateModal />
 {/if}
 
-<div class="fixed bottom-5 right-5 z-50 flex w-[340px] max-w-[calc(100vw-2.5rem)] flex-col gap-2">
+<div
+  class="fixed bottom-5 right-5 z-50 flex w-[340px] max-w-[calc(100vw-2.5rem)] flex-col gap-2"
+  role="status"
+  aria-live="polite"
+  aria-atomic="false"
+>
   {#each app.toasts as toast (toast.id)}
     <div class="toast-item card flex items-start gap-2.5 border px-3.5 py-3 text-[13px] shadow-2xl {toastClasses[toast.kind]}">
       {#if toast.kind === 'success'}
@@ -219,7 +254,7 @@
         <Info size={16} class="mt-0.5 shrink-0" />
       {/if}
       <span class="min-w-0 flex-1 break-words text-zinc-100">{toast.message}</span>
-      <button type="button" class="btn btn-ghost btn-icon !p-1" onclick={() => app.dismissToast(toast.id)} aria-label="Закрыть">
+      <button type="button" class="btn btn-ghost btn-icon p-1" onclick={() => app.dismissToast(toast.id)} aria-label="Закрыть">
         <X size={13} />
       </button>
     </div>

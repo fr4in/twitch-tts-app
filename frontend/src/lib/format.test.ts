@@ -8,6 +8,7 @@ import {
   jobTone,
   latencyTone,
   queueWaitMs,
+  segmentsText,
   timingsBreakdown,
   voiceLabel,
 } from './format'
@@ -38,6 +39,20 @@ describe('format helpers', () => {
     expect(timingsBreakdown(null)).toBe('')
     expect(queueWaitMs(base)).toBe(30)
     expect(queueWaitMs(null)).toBe(0)
+  })
+
+  it('builds full text from segments and falls back to plain text', () => {
+    expect(
+      segmentsText(
+        [
+          { text: 'Kappa', spoken: false },
+          { text: 'привет', spoken: true },
+        ],
+        'привет',
+      ),
+    ).toBe('Kappa привет')
+    expect(segmentsText([], 'привет')).toBe('привет')
+    expect(segmentsText(null, 'привет')).toBe('привет')
   })
 
   it('maps states and tones', () => {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SkipForward, LoaderCircle, Clock3, CheckCircle2, CircleAlert, ListMusic } from '@lucide/svelte'
+  import MessageText from '../components/MessageText.svelte'
   import { app } from '../lib/state.svelte'
   import {
     LEVEL_LABELS,
@@ -9,6 +10,7 @@
     jobTone,
     latencyTone,
     queueWaitMs,
+    segmentsText,
     timingsBreakdown,
     voiceLabel,
   } from '../lib/format'
@@ -95,7 +97,9 @@
                 <span class="chip chip-{jobTone(job.status)}">{STATUS_LABELS[job.status] || job.status}</span>
                 <span class="text-[11px] text-zinc-500">{LEVEL_LABELS[job.level] || job.level}</span>
               </div>
-              <p class="mt-1 break-words text-[13.5px] leading-snug text-zinc-200">{job.text}</p>
+              <p class="mt-1 break-words text-[13.5px] leading-snug text-zinc-200">
+                <MessageText text={job.text} segments={job.text_segments} />
+              </p>
               {#if job.fallback_from && job.fallback_error}
                 <p class="mt-1 break-words text-[11.5px] text-amber-300/80">Облако не ответило: {job.fallback_error}</p>
               {/if}
@@ -133,7 +137,9 @@
                 <td class="px-4 py-2.5 font-medium text-zinc-200">{job.nick}</td>
                 <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice || '—'}</td>
                 <td class="max-w-md px-4 py-2.5">
-                  <p class="truncate text-zinc-300" title={job.text}>{job.text}</p>
+                  <p class="truncate text-zinc-300" title={segmentsText(job.text_segments, job.text)}>
+                    <MessageText text={job.text} segments={job.text_segments} />
+                  </p>
                   {#if job.error}
                     <p class="mt-0.5 truncate text-[11.5px] text-rose-300" title={job.error}>{job.error}</p>
                   {/if}

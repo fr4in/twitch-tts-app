@@ -1,4 +1,4 @@
-import type { Job, JobTimings } from './types'
+import type { Job, JobTextSegment, JobTimings } from './types'
 
 export const LEVEL_LABELS: Record<string, string> = {
   all: 'Без роли',
@@ -163,6 +163,14 @@ export function latencyTone(
   if (ms < threshold / 2) return 'green'
   if (ms < threshold) return 'amber'
   return 'red'
+}
+
+export function segmentsText(
+  segments: JobTextSegment[] | null | undefined,
+  fallback = '',
+): string {
+  if (!segments || segments.length === 0) return fallback
+  return segments.map((segment) => segment.text).join(' ')
 }
 
 export function queueWaitMs(timings: JobTimings | null | undefined): number {

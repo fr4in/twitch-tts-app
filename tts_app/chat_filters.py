@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .models import ChatMessage
@@ -25,65 +25,93 @@ _PUNCT = "\"'`.,!?;:()[]{}<>«»„“”‘’…—–-"
 _TOKEN_RE = re.compile(r"\S+", re.UNICODE)
 
 
-def mask_spans(text: str, spans: Iterable[tuple[int, int]]) -> str:
-    """Заменить диапазоны символов пробелами, сохранив длину строки."""
-    if not text:
-        return ""
-    chars = list(text)
-    length = len(chars)
-    for start, end in spans:
-        left = max(0, min(length, int(start)))
-        right = max(left, min(length, int(end)))
-        for index in range(left, right):
-            chars[index] = " "
-    return "".join(chars)
-
-
-def strip_native_emotes(
-    text: str, spans: Iterable[tuple[int, int]], text_start: int
-) -> tuple[str, bool]:
-    """Вырезать смайлы Twitch из фрагмента `text`, начинающегося со смещения `text_start`."""
-    if not text:
-        return "", False
-    relative: list[tuple[int, int]] = []
-    end = text_start + len(text)
-    for span_start, span_end in spans:
-        left = max(int(span_start), text_start)
-        right = min(int(span_end), end)
-        if right > left:
-            relative.append((left - text_start, right - text_start))
-    if not relative:
-        return " ".join(text.split()), False
-    masked = mask_spans(text, relative)
-    return " ".join(masked.split()), True
-
-
 def strip_token_punct(token: str) -> str:
     return token.strip(_PUNCT)
 
 
-def apply_word_filters(
+@dataclass
+class FilteredText:
+    """Результат текстовых фильтров: текст для синтеза и сегменты для UI/логов."""
+
+    text: str
+    segments: list[dict[str, Any]] = field(default_factory=list)
+    dropped: list[str] = field(default_factory=list)
+    emote_removed: bool = False
+    stop_removed: bool = False
+
+
+def filter_text(
     text: str,
     *,
+    text_start: int = 0,
+    emote_spans: Iterable[tuple[int, int]] = (),
+    strip_emotes: bool = False,
     emote_codes: Iterable[str] | None = None,
     stop_words: Iterable[str] | None = None,
-) -> tuple[str, bool, bool]:
-    """Удалить коды сторонних смайлов (с учётом регистра) и стоп-слова (без регистра)."""
-    emote_set = set(emote_codes or ())
+) -> FilteredText:
+    """Вырезать смайлы и стоп-слова, сохранив сегменты исходного текста.
+
+    `emote_spans` заданы в координатах исходного сообщения, `text_start` — смещение
+    переданного фрагмента (текста без команды и голоса). Коды сторонних смайлов
+    сравниваются с учётом регистра, стоп-слова — без учёта регистра.
+    """
+    emote_set = set(emote_codes or ()) if strip_emotes else set()
     stop_set = set(stop_words or ())
+    relative_spans: list[tuple[int, int]] = []
+    if strip_emotes:
+        end = text_start + len(text or "")
+        for span_start, span_end in emote_spans:
+            left = max(int(span_start), text_start)
+            right = min(int(span_end), end)
+            if right > left:
+                relative_spans.append((left - text_start, right - text_start))
+
     kept: list[str] = []
+    segments: list[dict[str, Any]] = []
+    dropped: list[str] = []
     emote_removed = False
     stop_removed = False
-    for raw in _TOKEN_RE.findall(text or ""):
+    for match in _TOKEN_RE.finditer(text or ""):
+        raw = match.group(0)
+        token_start, token_end = match.span()
         core = strip_token_punct(raw)
-        if core and emote_set and core in emote_set:
+        is_emote = False
+        if strip_emotes:
+            if any(left < token_end and token_start < right for left, right in relative_spans):
+                is_emote = True
+            elif core and core in emote_set:
+                is_emote = True
+        if is_emote:
             emote_removed = True
+            dropped.append(raw)
+            segments.append({"text": raw, "spoken": False})
             continue
         if core and stop_set and core.lower() in stop_set:
             stop_removed = True
+            dropped.append(raw)
+            segments.append({"text": raw, "spoken": False})
             continue
         kept.append(raw)
-    return " ".join(kept), emote_removed, stop_removed
+        segments.append({"text": raw, "spoken": True})
+    return FilteredText(
+        text=" ".join(kept),
+        segments=segments,
+        dropped=dropped,
+        emote_removed=emote_removed,
+        stop_removed=stop_removed,
+    )
+
+
+def format_dropped_tokens(tokens: Iterable[str], limit: int = 160) -> str:
+    counts: dict[str, int] = {}
+    for token in tokens:
+        if token:
+            counts[token] = counts.get(token, 0) + 1
+    parts = [f"{token} ×{count}" if count > 1 else token for token, count in counts.items()]
+    text = ", ".join(parts)
+    if len(text) > limit:
+        text = text[: max(1, limit - 1)].rstrip() + "…"
+    return text
 
 
 def repeated_token_run(text: str) -> tuple[str, int]:

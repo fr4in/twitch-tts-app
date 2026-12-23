@@ -318,6 +318,7 @@ class TtsPipeline:
         self._filter_skips = 0
         self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
+        self._filter_last_detail = ""
         self._chat_filter_state = ChatFilterState()
         self.emote_catalog = EmoteCatalog(log=log)
         self._last_voiced_at: float | None = None
@@ -395,6 +396,7 @@ class TtsPipeline:
         self._filter_skips = 0
         self._filter_last_log_at = 0.0
         self._filter_last_reason = ""
+        self._filter_last_detail = ""
         self._chat_filter_state.reset()
         self._last_voiced_at = None
         with self._synthesis_lock:
@@ -410,17 +412,20 @@ class TtsPipeline:
         if filters.strip_emotes and filters.third_party_emote_sets:
             self.emote_catalog.ensure_refresh()
 
-    def _log_filter_skip(self, reason: str, event_time: float) -> None:
+    def _log_filter_skip(self, reason: str, detail: str, event_time: float) -> None:
         self._filter_skips += 1
         self._filter_last_reason = reason
+        self._filter_last_detail = " ".join(detail.split())[:160]
         if (
             self._filter_last_log_at <= 0.0
             or event_time - self._filter_last_log_at >= FAST_CHAT_LOG_INTERVAL
         ):
+            suffix = f" — «{self._filter_last_detail}»" if self._filter_last_detail else ""
             self.log.info(
-                "[бот] фильтр сообщений: пропущено %d (последняя причина: %s)",
+                "[бот] фильтр сообщений: пропущено %d (последняя причина: %s%s)",
                 self._filter_skips,
                 self._filter_last_reason,
+                suffix,
             )
             self._filter_last_log_at = event_time
             self._filter_skips = 0
@@ -488,6 +493,7 @@ class TtsPipeline:
             "speak_text": speak_text,
             "status": "skipped",
             "skip_reason": reason,
+            "text_segments": list(decision.text_segments) if decision is not None else [],
             "error": None,
             "engine": None,
             "timings": None,
@@ -570,7 +576,7 @@ class TtsPipeline:
                 self._record_skipped_job(
                     msg, decision, event_time, reason, user_entry=user_entry
                 )
-                self._log_filter_skip(reason, event_time)
+                self._log_filter_skip(reason, msg.text, event_time)
                 self._publish_jobs()
                 self._publish_status()
                 return
@@ -690,6 +696,7 @@ class TtsPipeline:
             "voice": decision.voice,
             "text": decision.tts_text,
             "speak_text": decision.speak_text,
+            "text_segments": list(decision.text_segments),
             "status": "queued",
             "skip_reason": None,
             "error": None,

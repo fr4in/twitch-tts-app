@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclass
@@ -54,6 +54,7 @@ class Decision:
     speak_text: str = ""
     truncated: bool = False
     reason_text: str = ""
+    text_segments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

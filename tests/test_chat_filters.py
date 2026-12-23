@@ -140,12 +140,18 @@ def test_native_emotes_are_stripped_by_fragment_spans() -> None:
     msg = make_msg(text=text, emote_spans=[span_of(text, "Kappa")])
     decision = evaluate_message(msg, cfg, None, VOICES, {}, 100.0)
     assert decision.accepted and decision.tts_text == "привет"
+    assert decision.text_segments == [
+        {"text": "Kappa", "spoken": False},
+        {"text": "привет", "spoken": True},
+    ]
+    assert any("не озвучено — Kappa" in line for line in decision.log_lines)
 
     text = "!tts irina Kappa привет мир"
     msg = make_msg(text=text, emote_spans=[span_of(text, "Kappa")])
     decision = evaluate_message(msg, cfg, None, VOICES, {}, 100.0)
     assert decision.accepted and decision.voice == "irina"
     assert decision.tts_text == "привет мир"
+    assert [s["spoken"] for s in decision.text_segments] == [False, True, True]
 
     # Выключенный фильтр оставляет смайл как обычный текст.
     off = evaluate_message(
@@ -175,6 +181,8 @@ def test_only_emotes_are_skipped_with_reason() -> None:
         )
         assert not decision.accepted and decision.reason == "chat_filter", text
         assert decision.reason_text == "Только смайлы"
+        assert decision.tts_text == "Kappa"
+        assert decision.text_segments == [{"text": "Kappa", "spoken": False}]
 
     all_cfg = Config.model_validate(
         {
@@ -255,6 +263,12 @@ def test_stop_words_are_removed_case_insensitively_and_skip_empty_text() -> None
         100.0,
     )
     assert decision.accepted and decision.tts_text == "как дела"
+    assert decision.text_segments == [
+        {"text": "Привет,", "spoken": False},
+        {"text": "как", "spoken": True},
+        {"text": "дела", "spoken": True},
+    ]
+    assert any("не озвучено — Привет," in line for line in decision.log_lines)
 
     # Стоп-слова внутри другого токена не трогаем.
     inside = evaluate_message(
@@ -451,6 +465,64 @@ def test_pipeline_records_filter_skip_before_cooldown_and_does_not_consume_it(se
     filter_logs = [line for line in logs if "фильтр сообщений" in line]
     assert len(filter_logs) == 1
     assert "Только смайлы" in filter_logs[0]
+
+
+def test_pipeline_stores_text_segments_and_logs_dropped_words(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "fast_chat": {"enabled": False},
+            "chat_filters": {"strip_emotes": True, "stop_words": ["эх"]},
+        }
+    )
+
+    svc.handle_chat_event(
+        _pipeline_event(
+            "!tts Kappa эх привет",
+            "seg-1",
+            fragments=[
+                {"type": "text", "text": "!tts "},
+                {"type": "emote", "text": "Kappa", "emote": {"id": "25"}},
+                {"type": "text", "text": " эх привет"},
+            ],
+        )
+    )
+    assert svc.gen_queue.qsize() == 1
+    job = svc.gen_queue.get_nowait()
+    assert job.text == "привет"
+    snapshot = svc.jobs_snapshot()[0]
+    assert snapshot["text"] == "привет"
+    assert snapshot["text_segments"] == [
+        {"text": "Kappa", "spoken": False},
+        {"text": "эх", "spoken": False},
+        {"text": "привет", "spoken": True},
+    ]
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    assert any("не озвучено — Kappa, эх" in line for line in logs)
+
+    svc.handle_chat_event(
+        _pipeline_event(
+            "!tts Kappa",
+            "seg-2",
+            fragments=[
+                {"type": "text", "text": "!tts "},
+                {"type": "emote", "text": "Kappa", "emote": {"id": "25"}},
+            ],
+        )
+    )
+    skipped = [j for j in svc.jobs_snapshot() if j["id"] == "seg-2"]
+    assert len(skipped) == 1
+    assert skipped[0]["status"] == "skipped"
+    assert skipped[0]["skip_reason"] == "Только смайлы"
+    assert skipped[0]["text"] == "Kappa"
+    assert skipped[0]["text_segments"] == [{"text": "Kappa", "spoken": False}]
+    logs = [item["message"] for item in svc.ring_log.snapshot(500)]
+    assert any(
+        "фильтр сообщений" in line and "Только смайлы" in line and "!tts Kappa" in line
+        for line in logs
+    )
 
 
 def test_pipeline_uses_loaded_third_party_emote_codes(service, monkeypatch) -> None:

@@ -12,6 +12,7 @@
     Clock3,
   } from '@lucide/svelte'
   import { app } from '../lib/state.svelte'
+  import MessageText from '../components/MessageText.svelte'
   import {
     STATUS_LABELS,
     formatClock,
@@ -180,7 +181,9 @@
                   {/if}
                 {/if}
               </div>
-              <p class="mt-1.5 break-words text-[15px] leading-snug text-zinc-200">{current.text}</p>
+              <p class="mt-1.5 break-words text-[15px] leading-snug text-zinc-200">
+                <MessageText text={current.text} segments={current.text_segments} />
+              </p>
               {#if current.timings}
                 <p class="mt-1 text-[11px] text-zinc-500">{timingsBreakdown(current.timings)}</p>
               {/if}
@@ -276,7 +279,8 @@
               <span class="chip chip-{jobTone(job.status)} w-[92px] justify-center">{STATUS_LABELS[job.status] || job.status}</span>
               <div class="min-w-0 flex-1">
                 <p class="truncate text-[13px] text-zinc-200">
-                  <span class="font-medium text-zinc-100">{job.nick}:</span> {job.text}
+                  <span class="font-medium text-zinc-100">{job.nick}:</span>{' '}
+                  <MessageText text={job.text} segments={job.text_segments} />
                 </p>
                 <p class="truncate text-[11px] text-zinc-500">
                   {voiceLabel(voices, job.voice)}

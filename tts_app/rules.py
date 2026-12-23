@@ -7,18 +7,19 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterable
+from typing import Any
 
 from .chat_filters import (
     FILTER_REASON_EMOTES_AND_STOP_WORDS,
     FILTER_REASON_ONLY_EMOTES,
     FILTER_REASON_ONLY_STOP_WORDS,
     ChatFilterState,
-    apply_word_filters,
     direction_filter_reason,
+    filter_text,
+    format_dropped_tokens,
     normalize_message_text,
     plural_ru,
     repeated_token_run,
-    strip_native_emotes,
 )
 from .config import Config
 from .models import ChatMessage, Decision, UserEntry
@@ -226,28 +227,31 @@ def evaluate_message(
             log_lines=log_lines + ["[бот] нет доступных голосов TTS"],
         )
 
-    emote_removed = False
-    stop_removed = False
-    if filters.strip_emotes and msg.emote_spans:
-        tts_text, native_removed = strip_native_emotes(
-            tts_text, msg.emote_spans, tts_start
-        )
-        emote_removed = emote_removed or native_removed
+    original_body = tts_text
     third_party_codes: Iterable[str] = (
         emote_codes or ()
         if filters.strip_emotes and filters.third_party_emote_sets
         else ()
     )
     stop_words: Iterable[str] = filters.stop_words or ()
-    if (
-        filters.strip_emotes
-        and filters.third_party_emote_sets
-        and third_party_codes
-    ) or stop_words:
-        tts_text, third_removed, stop_removed = apply_word_filters(
-            tts_text, emote_codes=third_party_codes, stop_words=stop_words
+    tts_segments: list[dict[str, Any]] = []
+    dropped_tokens: list[str] = []
+    emote_removed = False
+    stop_removed = False
+    if filters.strip_emotes or stop_words:
+        filtered = filter_text(
+            original_body,
+            text_start=tts_start,
+            emote_spans=msg.emote_spans,
+            strip_emotes=filters.strip_emotes,
+            emote_codes=third_party_codes,
+            stop_words=stop_words,
         )
-        emote_removed = emote_removed or third_removed
+        tts_text = filtered.text
+        tts_segments = filtered.segments
+        dropped_tokens = filtered.dropped
+        emote_removed = filtered.emote_removed
+        stop_removed = filtered.stop_removed
 
     if not tts_text:
         if emote_removed and stop_removed:
@@ -263,6 +267,8 @@ def evaluate_message(
             reason="chat_filter",
             reason_text=reason,
             level=level,
+            tts_text=original_body,
+            text_segments=tts_segments,
         )
 
     if filters.skip_repeated_token:
@@ -274,6 +280,8 @@ def evaluate_message(
                 reason="chat_filter",
                 reason_text=f"Повтор слова/смайла подряд ({run} {times})",
                 level=level,
+                tts_text=tts_text,
+                text_segments=tts_segments if dropped_tokens else [],
             )
 
     if filters.skip_consecutive_repeats and filter_state is not None:
@@ -287,6 +295,8 @@ def evaluate_message(
                 reason="chat_filter",
                 reason_text=f"Повтор сообщения подряд ({count}-й раз)",
                 level=level,
+                tts_text=tts_text,
+                text_segments=tts_segments if dropped_tokens else [],
             )
 
     cooldown = int(cfg.cooldown.get(level, 15))
@@ -313,6 +323,10 @@ def evaluate_message(
         speak_text = f"{nick} пишет: {tts_text}"
 
     log_lines.append(f"[бот] {nick} [{level}]: {voice_alias} — {tts_text}")
+    if dropped_tokens:
+        log_lines.append(
+            f"[бот] {nick}: не озвучено — {format_dropped_tokens(dropped_tokens)}"
+        )
 
     return Decision(
         accepted=True,
@@ -324,4 +338,5 @@ def evaluate_message(
         tts_text=tts_text,
         speak_text=speak_text,
         truncated=truncated,
+        text_segments=tts_segments if dropped_tokens else [],
     )

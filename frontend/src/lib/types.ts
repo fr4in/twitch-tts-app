@@ -91,6 +91,11 @@ export interface JobTimings {
   first_sound_ms?: number
 }
 
+export interface JobTextSegment {
+  text: string
+  spoken: boolean
+}
+
 export interface Job {
   id: string
   message_id: string
@@ -100,6 +105,7 @@ export interface Job {
   voice: string
   text: string
   speak_text?: string
+  text_segments?: JobTextSegment[] | null
   status: 'queued' | 'synthesizing' | 'ready' | 'playing' | 'done' | 'skipped' | 'error'
   error: string | null
   skip_reason?: string | null

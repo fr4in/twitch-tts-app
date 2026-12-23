@@ -119,7 +119,13 @@ export interface Status {
     flow_message: string
   }
   audio: { output: string; device: string | null }
-  queue: { generation: number; playback: number }
+  queue: {
+    generation: number
+    playback: number
+    active: number
+    backlog_ms: number
+    fast_chat_active: boolean
+  }
   active_jobs: Job[]
   current_job: Job | null
   stats: { accepted: number; spoken: number; skipped: number; errors: number; started_at: number }

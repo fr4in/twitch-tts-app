@@ -8,6 +8,7 @@
     formatTime,
     jobTone,
     latencyTone,
+    queueWaitMs,
     timingsBreakdown,
     voiceLabel,
   } from '../lib/format'
@@ -18,6 +19,12 @@
     app.jobs.filter((job) => !activeStatuses.includes(job.status)).slice().reverse(),
   )
   const voices = $derived(app.voices)
+  const warnMs = $derived(app.config?.latency.warn_ms ?? 3000)
+  const queueInfo = $derived(app.status?.queue ?? null)
+  const queueBacklogMs = $derived(Math.max(0, queueInfo?.backlog_ms ?? 0))
+  const queuePressure = $derived(
+    Boolean(queueInfo && (queueInfo.fast_chat_active || active.length > 1)),
+  )
 
   function statusIcon(status: string) {
     if (status === 'done') return CheckCircle2
@@ -27,8 +34,8 @@
     return ListMusic
   }
 
-  function latencyColorClass(totalMs: number | null | undefined): string {
-    const tone = latencyTone(totalMs)
+  function latencyColorClass(synthMs: number | null | undefined): string {
+    const tone = latencyTone(synthMs, warnMs)
     if (tone === 'green') return 'text-emerald-300'
     if (tone === 'amber') return 'text-amber-300'
     if (tone === 'red') return 'text-rose-300'
@@ -37,6 +44,14 @@
 </script>
 
 <div class="mx-auto flex max-w-6xl flex-col gap-5">
+  {#if queuePressure}
+    <div class="rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3 text-[12px] leading-relaxed text-amber-100/90">
+      <span class="font-medium">
+        Чат идёт быстрее озвучки{queueBacklogMs > 0 ? ` — ожидание ~${formatMs(queueBacklogMs)}` : ''}.
+      </span>
+      Лишние сообщения пропускаются, остальные могут озвучиваться с задержкой.
+    </div>
+  {/if}
   <section class="card p-4">
     <div class="mb-3 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2">
@@ -66,11 +81,16 @@
                 {/if}
                 {#if job.timings}
                   <span
-                    class="chip chip-{latencyTone(job.timings.total_ms)} tabular-nums"
-                    title={`Всего до старта: ${formatMs(job.timings.total_ms)} · ${timingsBreakdown(job.timings)}`}
+                    class="chip chip-{latencyTone(job.timings.synth_ms, warnMs)} tabular-nums"
+                    title={`Синтез ${formatMs(job.timings.synth_ms)} · ${timingsBreakdown(job.timings)}`}
                   >
-                    <Clock3 size={11} /> {formatMs(job.timings.total_ms)}
+                    <Clock3 size={11} /> синтез {formatMs(job.timings.synth_ms)}
                   </span>
+                  {#if queueWaitMs(job.timings) >= 100}
+                    <span class="text-[11px] tabular-nums text-zinc-500" title={timingsBreakdown(job.timings)}>
+                      ожидание {formatMs(queueWaitMs(job.timings))}
+                    </span>
+                  {/if}
                 {/if}
                 <span class="chip chip-{jobTone(job.status)}">{STATUS_LABELS[job.status] || job.status}</span>
                 <span class="text-[11px] text-zinc-500">{LEVEL_LABELS[job.level] || job.level}</span>
@@ -130,13 +150,15 @@
                   {/if}
                   {#if job.timings}
                     <p
-                      class="mt-1 flex items-center gap-1 text-[11px] tabular-nums {latencyColorClass(job.timings.total_ms)}"
-                      title={`Всего до старта: ${formatMs(job.timings.total_ms)} · ${timingsBreakdown(job.timings)}`}
+                      class="mt-1 flex flex-wrap items-center gap-1 text-[11px] tabular-nums"
+                      title={`Синтез ${formatMs(job.timings.synth_ms)} · всего ${formatMs(job.timings.total_ms)} · ${timingsBreakdown(job.timings)}`}
                     >
-                      <Clock3 size={11} />
-                      {formatMs(job.timings.total_ms)}
-                      {#if job.timings.first_sound_ms !== undefined && job.timings.first_sound_ms !== null}
-                        · звук {formatMs(job.timings.first_sound_ms)}
+                      <span class="inline-flex items-center gap-1 {latencyColorClass(job.timings.synth_ms)}">
+                        <Clock3 size={11} />
+                        синтез {formatMs(job.timings.synth_ms)}
+                      </span>
+                      {#if queueWaitMs(job.timings) >= 100}
+                        <span class="text-zinc-500">· ожидание {formatMs(queueWaitMs(job.timings))}</span>
                       {/if}
                     </p>
                   {/if}

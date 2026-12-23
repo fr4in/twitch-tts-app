@@ -19,6 +19,7 @@
     formatTime,
     jobTone,
     latencyTone,
+    queueWaitMs,
     timingsBreakdown,
     voiceLabel,
   } from '../lib/format'
@@ -40,6 +41,7 @@
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
   const command = $derived(app.config?.command || '!tts')
+  const warnMs = $derived(app.config?.latency.warn_ms ?? 3000)
 
   let nowMs = $state(Date.now())
   $effect(() => {
@@ -166,11 +168,16 @@
                 <span class="chip chip-gray">{current.level}</span>
                 {#if current.timings}
                   <span
-                    class="chip chip-{latencyTone(current.timings.total_ms)} tabular-nums"
-                    title={`Всего до старта: ${formatMs(current.timings.total_ms)} · ${timingsBreakdown(current.timings)}`}
+                    class="chip chip-{latencyTone(current.timings.synth_ms, warnMs)} tabular-nums"
+                    title={`Синтез ${formatMs(current.timings.synth_ms)} · всего ${formatMs(current.timings.total_ms)} · ${timingsBreakdown(current.timings)}`}
                   >
-                    <Clock3 size={11} /> {formatMs(current.timings.total_ms)}
+                    <Clock3 size={11} /> синтез {formatMs(current.timings.synth_ms)}
                   </span>
+                  {#if queueWaitMs(current.timings) >= 100}
+                    <span class="text-[11px] tabular-nums text-zinc-500">
+                      ожидание {formatMs(queueWaitMs(current.timings))}
+                    </span>
+                  {/if}
                 {/if}
               </div>
               <p class="mt-1.5 break-words text-[15px] leading-snug text-zinc-200">{current.text}</p>
@@ -274,7 +281,12 @@
                 <p class="truncate text-[11px] text-zinc-500">
                   {voiceLabel(voices, job.voice)}
                   {#if job.timings}
-                    <span title={timingsBreakdown(job.timings)}> · ⏱ {formatMs(job.timings.total_ms)}</span>
+                    <span title={timingsBreakdown(job.timings)}>
+                      · синтез {formatMs(job.timings.synth_ms)}
+                      {#if queueWaitMs(job.timings) >= 100}
+                        · ожидание {formatMs(queueWaitMs(job.timings))}
+                      {/if}
+                    </span>
                   {/if}
                 </p>
               </div>

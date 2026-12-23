@@ -645,29 +645,29 @@
       {/if}
     </section>
 
-    <!-- Задержка озвучки -->
+    <!-- Задержка синтеза -->
     <section class="card p-5">
       <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/10 text-amber-300">
           <Timer size={17} />
         </div>
         <div>
-          <h2 class="text-sm font-semibold text-zinc-100">Задержка озвучки</h2>
-          <p class="text-xs text-zinc-500">Уведомления о медленных репликах; разбивка по этапам — в «Очереди» и логах</p>
+          <h2 class="text-sm font-semibold text-zinc-100">Задержка синтеза</h2>
+          <p class="text-xs text-zinc-500">Уведомления о медленном синтезе; очередь и плеер отображаются отдельно в «Очереди»</p>
         </div>
       </div>
       <div class="flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <p class="text-[13px] font-medium text-zinc-200">Предупреждать, если озвучка задержалась</p>
+            <p class="text-[13px] font-medium text-zinc-200">Предупреждать, если синтез идёт долго</p>
             <p class="mt-0.5 text-[11.5px] text-zinc-500">
-              Всплывающее уведомление, если от сообщения до старта воспроизведения прошло больше порога
+              Всплывающее уведомление, если синтез фразы занял больше порога — без учёта очереди и ожидания плеера
             </p>
           </div>
           <Toggle checked={draft.latency.warn_enabled} onchange={(value) => (draft.latency.warn_enabled = value)} />
         </div>
         <div>
-          <label class="label mb-1.5 block" for="set-latency-warn-ms">Порог предупреждения, мс</label>
+          <label class="label mb-1.5 block" for="set-latency-warn-ms">Порог синтеза, мс</label>
           <input
             id="set-latency-warn-ms"
             type="number"
@@ -691,8 +691,9 @@
         </div>
       </div>
       <p class="mt-2 text-[11.5px] leading-relaxed text-zinc-500">
-        В «Очереди» у каждой озвучки есть значок времени с цветом (зелёный &lt; 1.5 с, жёлтый 1.5–3 с, красный &gt; 3 с);
-        при наведении — разбивка по этапам. В логах строка <span class="mono text-zinc-400">[задержка]</span> пишется всегда.
+        Цвет времени в «Очереди» показывает скорость синтеза относительно порога; ожидание очереди отображается отдельно серым.
+        Индикатор «Быстрый чат» в шапке и плашка в «Очереди» появляются, когда чат идёт быстрее озвучки — без всплывающих уведомлений.
+        В логах строка <span class="mono text-zinc-400">[задержка]</span> пишется всегда, предупреждение — только при медленном синтезе.
         Изменения вступают после нажатия «Сохранить».
       </p>
     </section>

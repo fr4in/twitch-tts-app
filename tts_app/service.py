@@ -619,6 +619,7 @@ class TTSService:
         jobs = self._state.jobs_snapshot()
         active = [job for job in jobs if job["status"] in ACTIVE_STATUSES]
         current = next((job for job in active if job["status"] == "playing"), None)
+        queue_info = self._pipeline.queue_status()
         return {
             "version": __version__,
             "running": self._bot_running(),
@@ -635,6 +636,9 @@ class TTSService:
             "queue": {
                 "generation": self.gen_queue.qsize(),
                 "playback": self.play_queue.qsize(),
+                "active": int(queue_info["active"]),
+                "backlog_ms": int(queue_info["backlog_ms"]),
+                "fast_chat_active": bool(queue_info["fast_chat_active"]),
             },
             "active_jobs": active,
             "current_job": current,

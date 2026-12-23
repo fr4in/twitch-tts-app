@@ -308,6 +308,72 @@ def test_manual_and_custom_skip_reasons_are_saved(service) -> None:
     ]
 
 
+def _latency_payload(*, synth_ms: int, total_ms: int) -> dict:
+    return {
+        "queue_ms": 50,
+        "synth_ms": synth_ms,
+        "fx_ms": 1,
+        "play_wait_ms": max(0, total_ms - synth_ms - 51),
+        "total_ms": total_ms,
+    }
+
+
+def test_queue_status_exposes_backlog_and_fast_chat(service) -> None:
+    svc = service
+    svc.store.update(
+        {
+            "allow_roles": {"all": True},
+            "cooldown": {"all": 0},
+            "fast_chat": {
+                "enabled": True,
+                "threshold": 2,
+                "window_sec": 10,
+                "pause_sec": 0,
+                "max_queue": 30,
+                "max_backlog_sec": 0,
+            },
+            "max_queue": 30,
+        }
+    )
+    now = time.time()
+    for index in range(3):
+        svc.handle_chat_event(
+            _event(f"!tts msg{index}", f"q-{index}", f"user{index}"),
+            received_at=now,
+        )
+
+    queue = svc.get_status()["queue"]
+    assert queue["active"] == 3
+    assert queue["generation"] == 3
+    assert queue["backlog_ms"] > 0
+    assert queue["fast_chat_active"] is True
+
+
+def test_latency_warning_only_for_slow_synthesis(service) -> None:
+    svc = service
+    pipeline = svc._pipeline
+    events: list[tuple[str, dict]] = []
+    pipeline._publish = lambda event_type, data: events.append((event_type, data))
+    entry = {"id": "lat-1", "nick": "viewer", "voice": "f1"}
+
+    before = len(svc.ring_log.snapshot(500))
+    pipeline._announce_latency(entry, "piper", _latency_payload(synth_ms=100, total_ms=5000))
+    messages = [item["message"] for item in svc.ring_log.snapshot(500)][before:]
+    assert any("[задержка]" in line for line in messages)
+    assert not any("медленный синтез" in line for line in messages)
+    assert events[-1][0] == "latency"
+    assert events[-1][1]["slow_synth"] is False
+
+    before = len(svc.ring_log.snapshot(500))
+    pipeline._announce_latency(
+        entry, "fish/s3-pro-free", _latency_payload(synth_ms=4200, total_ms=4215)
+    )
+    messages = [item["message"] for item in svc.ring_log.snapshot(500)][before:]
+    assert any("медленный синтез" in line for line in messages)
+    assert events[-1][0] == "latency"
+    assert events[-1][1]["slow_synth"] is True
+
+
 def test_registry_warmup_local_voices(tmp_path, monkeypatch) -> None:
     registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path / "data")
     calls: list[str] = []

@@ -154,11 +154,20 @@ export function formatMs(ms: number | null | undefined): string {
   return `${(value / 1000).toFixed(2).replace('.', ',')} с`
 }
 
-export function latencyTone(totalMs: number | null | undefined): 'green' | 'amber' | 'red' | 'gray' {
-  if (totalMs === null || totalMs === undefined) return 'gray'
-  if (totalMs < 1500) return 'green'
-  if (totalMs < 3000) return 'amber'
+export function latencyTone(
+  ms: number | null | undefined,
+  warnMs = 3000,
+): 'green' | 'amber' | 'red' | 'gray' {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return 'gray'
+  const threshold = warnMs > 0 ? warnMs : 3000
+  if (ms < threshold / 2) return 'green'
+  if (ms < threshold) return 'amber'
   return 'red'
+}
+
+export function queueWaitMs(timings: JobTimings | null | undefined): number {
+  if (!timings) return 0
+  return Math.max(0, (timings.queue_ms ?? 0) + (timings.play_wait_ms ?? 0))
 }
 
 export function timingsBreakdown(timings: JobTimings | null | undefined): string {

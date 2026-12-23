@@ -307,6 +307,7 @@ class TtsPipeline:
         self._worker_threads: list[threading.Thread] = []
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
+        self._chat_lock = threading.Lock()
         self._fast_chat_times: deque[float] = deque()
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
@@ -378,7 +379,8 @@ class TtsPipeline:
     # ------------------------------------------------------------------ chat pipeline
 
     def reset_chat_guards(self) -> None:
-        self._fast_chat_times.clear()
+        with self._chat_lock:
+            self._fast_chat_times.clear()
         self._fast_chat_skips = 0
         self._fast_chat_last_log_at = 0.0
         self._permission_skips = 0
@@ -466,6 +468,25 @@ class TtsPipeline:
             self._publish_jobs()
         return changed
 
+    def queue_status(self, now: float | None = None) -> dict[str, Any]:
+        """Состояние очереди для пассивного индикатора (без всплывающих тостов)."""
+        now = time.time() if now is None else float(now)
+        fast_cfg = self.store.get().fast_chat
+        fast_active = False
+        if fast_cfg.enabled:
+            cutoff = now - float(fast_cfg.window_sec)
+            with self._chat_lock:
+                times = list(self._fast_chat_times)
+            fast_active = (
+                sum(1 for stamp in times if stamp >= cutoff) > fast_cfg.threshold
+            )
+        backlog_ms = int(round(self.state.estimated_backlog_ms(now)))
+        return {
+            "active": self.state.active_count(),
+            "backlog_ms": max(0, backlog_ms),
+            "fast_chat_active": fast_active,
+        }
+
     def handle_chat_event(
         self,
         event: dict[str, Any],
@@ -519,11 +540,12 @@ class TtsPipeline:
         fast_mode = False
         fast_cfg = cfg.fast_chat
         if fast_cfg.enabled:
-            self._fast_chat_times.append(event_time)
-            cutoff = event_time - float(fast_cfg.window_sec)
-            while self._fast_chat_times and self._fast_chat_times[0] < cutoff:
-                self._fast_chat_times.popleft()
-            fast_mode = len(self._fast_chat_times) > fast_cfg.threshold
+            with self._chat_lock:
+                self._fast_chat_times.append(event_time)
+                cutoff = event_time - float(fast_cfg.window_sec)
+                while self._fast_chat_times and self._fast_chat_times[0] < cutoff:
+                    self._fast_chat_times.popleft()
+                fast_mode = len(self._fast_chat_times) > fast_cfg.threshold
             if fast_mode:
                 effective_limit = fast_cfg.max_queue
                 pause = float(fast_cfg.pause_sec)
@@ -541,6 +563,7 @@ class TtsPipeline:
                         user_entry=user_entry,
                     )
                     self._publish_jobs()
+                    self._publish_status()
                     return
             max_backlog_sec = float(fast_cfg.max_backlog_sec or 0.0)
             if max_backlog_sec > 0:
@@ -555,9 +578,11 @@ class TtsPipeline:
                         user_entry=user_entry,
                     )
                     self._publish_jobs()
+                    self._publish_status()
                     return
         elif self._fast_chat_times:
-            self._fast_chat_times.clear()
+            with self._chat_lock:
+                self._fast_chat_times.clear()
 
         pending = self.state.active_count()
         if pending >= effective_limit:
@@ -584,8 +609,8 @@ class TtsPipeline:
                     f"Очередь переполнена ({effective_limit})",
                     user_entry=user_entry,
                 )
-                self._publish_status()
             self._publish_jobs()
+            self._publish_status()
             return
 
         now = event_time
@@ -670,9 +695,11 @@ class TtsPipeline:
             f"плеер {timings.get('play_wait_ms', 0)} мс · "
             f"всего {timings.get('total_ms', 0)} мс"
         )
-        warn_ms = self.store.get().latency.warn_ms
-        if timings.get("total_ms", 0) >= warn_ms:
-            self.log.warning("%s (порог %d мс)", line, warn_ms)
+        warn_cfg = self.store.get().latency
+        synth_ms = float(timings.get("synth_ms", 0) or 0)
+        slow_synth = bool(warn_cfg.warn_enabled and synth_ms >= warn_cfg.warn_ms)
+        if slow_synth:
+            self.log.warning("%s (медленный синтез, порог %d мс)", line, warn_cfg.warn_ms)
         else:
             self.log.info("%s", line)
         self._publish(
@@ -684,6 +711,7 @@ class TtsPipeline:
                 "engine": engine,
                 "engine_label": label,
                 "timings": dict(timings),
+                "slow_synth": slow_synth,
             },
         )
 

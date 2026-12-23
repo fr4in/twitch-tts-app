@@ -1,5 +1,5 @@
 import { api, fetchVoiceTest } from './api'
-import { formatMs, timingsBreakdown } from './format'
+import { formatMs, queueWaitMs, timingsBreakdown } from './format'
 import type {
   AuthStatus,
   AutostartStatus,
@@ -138,19 +138,30 @@ class AppState {
           engine?: string
           engine_label?: string
           timings?: JobTimings
+          slow_synth?: boolean
         }
         const cfg = this.config?.latency
         const timings = data?.timings
         if (!cfg || !timings) return
-        const total = timings.total_ms ?? 0
-        const slow = cfg.warn_enabled && total >= cfg.warn_ms
-        if (!slow && !cfg.show_after_each) return
+        const synthMs = timings.synth_ms ?? 0
+        const slowSynth = Boolean(
+          cfg.warn_enabled &&
+            (typeof data.slow_synth === 'boolean' ? data.slow_synth : synthMs >= cfg.warn_ms),
+        )
+        if (!slowSynth && !cfg.show_after_each) return
         const who =
           (data.nick ? `${data.nick} → ` : '') + (data.engine_label || data.engine || '—')
-        this.toast(
-          `Задержка ${formatMs(total)} · ${who}: ${timingsBreakdown(timings)}`,
-          slow ? 'error' : 'info',
-        )
+        if (slowSynth) {
+          this.toast(
+            `Медленный синтез ${formatMs(synthMs)} · ${who}: ${timingsBreakdown(timings)}`,
+            'error',
+          )
+        } else {
+          this.toast(
+            `Синтез ${formatMs(synthMs)} · ожидание ${formatMs(queueWaitMs(timings))} · ${who}: ${timingsBreakdown(timings)}`,
+            'info',
+          )
+        }
       } catch {
         /* некорректное событие — игнорируем */
       }

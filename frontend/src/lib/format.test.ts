@@ -7,6 +7,7 @@ import {
   formatMs,
   jobTone,
   latencyTone,
+  queueWaitMs,
   timingsBreakdown,
   voiceLabel,
 } from './format'
@@ -35,6 +36,8 @@ describe('format helpers', () => {
     expect(timingsBreakdown(base)).toBe('синтез 250 мс · обработка 5 мс · очередь 10 мс · плеер 20 мс')
     expect(timingsBreakdown({ ...base, first_sound_ms: 320 })).toContain('первый звук 320 мс')
     expect(timingsBreakdown(null)).toBe('')
+    expect(queueWaitMs(base)).toBe(30)
+    expect(queueWaitMs(null)).toBe(0)
   })
 
   it('maps states and tones', () => {
@@ -50,6 +53,9 @@ describe('format helpers', () => {
     expect(latencyTone(1499)).toBe('green')
     expect(latencyTone(1500)).toBe('amber')
     expect(latencyTone(3000)).toBe('red')
+    expect(latencyTone(1000, 4000)).toBe('green')
+    expect(latencyTone(2500, 4000)).toBe('amber')
+    expect(latencyTone(4000, 4000)).toBe('red')
     expect(latencyTone(null)).toBe('gray')
   })
 

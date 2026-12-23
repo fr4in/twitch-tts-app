@@ -23,7 +23,7 @@
   import SettingsPage from './pages/Settings.svelte'
   import UpdateModal from './components/UpdateModal.svelte'
   import { app, type PageId } from './lib/state.svelte'
-  import { botStateTone, connectionStateLabel, formatHotkey } from './lib/format'
+  import { botStateTone, connectionStateLabel, formatHotkey, formatMs } from './lib/format'
 
   onMount(() => {
     void app.init()
@@ -58,6 +58,11 @@
   const hotkeys = $derived(app.status?.hotkeys ?? app.config?.hotkeys ?? null)
   const skipHotkey = $derived(hotkeys?.enabled ? formatHotkey(hotkeys.skip) : '')
   const stopHotkey = $derived(hotkeys?.enabled ? formatHotkey(hotkeys.stop) : '')
+  const queue = $derived(app.status?.queue ?? null)
+  const queuePressure = $derived(
+    Boolean(queue && (queue.fast_chat_active || activeCount > 1)),
+  )
+  const queueBacklogMs = $derived(Math.max(0, queue?.backlog_ms ?? 0))
 
   const toastClasses: Record<string, string> = {
     info: 'border-sky-400/25 text-sky-100',
@@ -120,6 +125,19 @@
         {/if}
       </div>
       <div class="ml-auto flex items-center gap-2">
+        {#if queuePressure}
+          <div class="hidden sm:block">
+            <button
+              type="button"
+              class="chip chip-amber items-center gap-1 tabular-nums"
+              onclick={() => app.navigate('queue')}
+              title="Чат идёт быстрее озвучки: лишние сообщения могут пропускаться, остальные — озвучиваться с задержкой"
+            >
+              <ListMusic size={12} />
+              Быстрый чат{#if queueBacklogMs > 0} · ~{formatMs(queueBacklogMs)}{/if}
+            </button>
+          </div>
+        {/if}
         <button
           type="button"
           class="btn btn-outline btn-sm"

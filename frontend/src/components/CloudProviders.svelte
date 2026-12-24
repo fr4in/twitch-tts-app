@@ -21,6 +21,7 @@
   let busy = $state<Record<string, string>>({})
   let cacheBusy = $state(false)
   let limitOpen = $state<Record<string, boolean>>({})
+  let limitDrafts = $state<Record<string, string>>({})
 
   onMount(() => {
     if (app.providers.length === 0) void app.refreshProviders()
@@ -97,11 +98,22 @@
     }
   }
 
-  function toggleLimit(providerId: string): void {
-    limitOpen = { ...limitOpen, [providerId]: !limitOpen[providerId] }
+  function openLimit(provider: ProviderInfo): void {
+    limitDrafts = { ...limitDrafts, [provider.id]: String(provider.monthly_char_limit) }
+    limitOpen = { ...limitOpen, [provider.id]: true }
   }
 
-  async function saveLimit(provider: ProviderInfo, raw: string): Promise<void> {
+  function closeLimit(providerId: string): void {
+    const nextOpen = { ...limitOpen }
+    delete nextOpen[providerId]
+    limitOpen = nextOpen
+    const nextDrafts = { ...limitDrafts }
+    delete nextDrafts[providerId]
+    limitDrafts = nextDrafts
+  }
+
+  async function saveLimit(provider: ProviderInfo): Promise<void> {
+    const raw = limitDrafts[provider.id] ?? String(provider.monthly_char_limit)
     const value = Number.parseInt(raw, 10)
     if (!Number.isFinite(value) || value < 0) {
       app.toast('Лимит символов — целое число не меньше 0', 'error')
@@ -110,12 +122,50 @@
     setBusy(provider.id, 'monthly_char_limit')
     try {
       await app.updateProvider(provider.id, { monthly_char_limit: value })
+      closeLimit(provider.id)
     } catch (error) {
       app.toast(errorText(error), 'error')
       await app.refreshProviders()
     } finally {
       setBusy(provider.id, null)
     }
+  }
+
+  function formatNumber(value: number | null | undefined): string {
+    return Number(value ?? 0).toLocaleString('ru-RU')
+  }
+
+  function percentValue(value: number | null | undefined): number {
+    const number = Number(value ?? 0)
+    return Math.round(Number.isFinite(number) ? number : 0)
+  }
+
+  function formatPercent(value: number | null | undefined): string {
+    return `${percentValue(value)}%`
+  }
+
+  function monthName(month: string | null | undefined): string {
+    if (!month) return 'текущий месяц'
+    const match = /^(\d{4})-(\d{2})$/.exec(month)
+    if (!match) return month
+    const monthNumber = Number(match[2])
+    if (monthNumber < 1 || monthNumber > 12) return month
+    const date = new Date(Number(match[1]), monthNumber - 1, 1)
+    return date.toLocaleString('ru-RU', { month: 'long' })
+  }
+
+  function progressTone(percent: number | null | undefined, overLimit: boolean): string {
+    const value = percentValue(percent)
+    if (overLimit || value >= 100) return 'bg-rose-400/75'
+    if (value >= 80) return 'bg-amber-400'
+    return 'bg-[#9146ff]'
+  }
+
+  function usageTextTone(percent: number | null | undefined, overLimit: boolean): string {
+    const value = percentValue(percent)
+    if (overLimit || value >= 100) return 'text-rose-300'
+    if (value >= 80) return 'text-amber-300'
+    return 'text-zinc-400'
   }
 
   async function toggleCache(value: boolean): Promise<void> {
@@ -187,7 +237,9 @@
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <h3 class="text-[13.5px] font-semibold text-zinc-100">{provider.name}</h3>
-            <span class="chip {statusChip(provider)}">{provider.status_text}</span>
+            {#if !provider.health?.ok}
+              <span class="chip {statusChip(provider)}">{provider.status_text}</span>
+            {/if}
             {#if provider.experimental}
               <span class="chip chip-amber">Экспериментально</span>
             {/if}
@@ -382,78 +434,81 @@
 
       {#if provider.character_billed}
         <div class="mt-3">
-          {#if provider.monthly_char_limit > 0 && provider.usage}
-            <div class="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
-              <div class="flex flex-wrap items-baseline justify-between gap-2 text-[11.5px] text-zinc-400">
-                <span>
-                  Лимит символов за {provider.usage.month}:
-                  <span class="mono text-zinc-200">{provider.usage.chars}</span>
-                  из <span class="mono text-zinc-200">{provider.usage.limit}</span>
-                  ({provider.usage.percent ?? 0}%)
-                </span>
-                {#if provider.usage.warned_100}
-                  <span class="text-amber-300">100% достигнуто</span>
-                {:else if provider.usage.warned_80}
-                  <span class="text-amber-300">80% пройдено</span>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0 text-[11.5px] text-zinc-400">
+              {#if provider.monthly_char_limit > 0}
+                {#if provider.usage}
+                  <span title={provider.usage.month}>
+                    За {monthName(provider.usage.month)}:
+                    <span class="mono text-zinc-200">{formatNumber(provider.usage.chars)} / {formatNumber(provider.usage.limit)}</span>
+                    <span
+                      class={usageTextTone(provider.usage.percent, provider.usage.over_limit)}
+                    > · {formatPercent(provider.usage.percent)}</span>
+                  </span>
+                {:else}
+                  <span>Лимит: <span class="mono text-zinc-200">{formatNumber(provider.monthly_char_limit)}</span></span>
                 {/if}
-              </div>
-              <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                <div
-                  class="h-full rounded-full {provider.usage.over_limit ? 'bg-amber-400' : 'bg-[#9146ff]'}"
-                  style={`width: ${Math.min(100, provider.usage.percent ?? 0)}%`}
-                ></div>
-              </div>
-            </div>
-          {/if}
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              disabled={isBusy(provider.id)}
-              aria-expanded={Boolean(limitOpen[provider.id])}
-              onclick={() => toggleLimit(provider.id)}
-            >
-              {#if limitOpen[provider.id]}
-                Скрыть лимит
-              {:else if provider.monthly_char_limit > 0}
-                Изменить лимит символов
               {:else}
-                Задать лимит символов
+                <span class="text-zinc-500">Лимит не задан</span>
               {/if}
-            </button>
-            {#if provider.monthly_char_limit === 0}
-              <span class="text-[11px] text-zinc-500">Лимит не задан</span>
+            </div>
+            {#if !limitOpen[provider.id]}
+              <button
+                type="button"
+                class="text-[11.5px] font-medium text-[#c4a7ff] transition-colors hover:text-white disabled:opacity-50"
+                disabled={isBusy(provider.id)}
+                onclick={() => openLimit(provider)}
+              >
+                {provider.monthly_char_limit > 0 ? 'Изменить' : 'Задать лимит'}
+              </button>
             {/if}
           </div>
+          {#if provider.monthly_char_limit > 0 && provider.usage}
+            <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.06]">
+              <div
+                class="h-full rounded-full {progressTone(provider.usage.percent, provider.usage.over_limit)}"
+                style={`width: ${Math.min(100, Math.max(0, provider.usage.percent ?? 0))}%`}
+              ></div>
+            </div>
+          {/if}
           {#if limitOpen[provider.id]}
-            <div class="mt-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,220px)_1fr] sm:items-end">
-                <div>
-                  <label class="label mb-1.5 block" for={`limit-${provider.id}`}>Лимит символов в месяц</label>
-                  <input
-                    id={`limit-${provider.id}`}
-                    class="input mono"
-                    type="number"
-                    min="0"
-                    step="1000"
-                    value={provider.monthly_char_limit}
-                    placeholder="0 — без лимита"
-                    disabled={isBusy(provider.id)}
-                    onchange={(event) => saveLimit(provider, event.currentTarget.value)}
-                  />
-                </div>
-                <div class="min-w-0 text-[11.5px] text-zinc-400">
-                  {#if provider.usage}
-                    За {provider.usage.month} израсходовано
-                    <span class="mono text-zinc-200">{provider.usage.chars}</span> символов.
-                  {:else}
-                    Счётчик символов за текущий месяц.
-                  {/if}
-                </div>
-              </div>
-              <p class="mt-1.5 text-[10.5px] text-zinc-500">
-                0 — без лимита. На 80% — предупреждение в лог, на 100% — переход на бесплатный голос, если включён автопереход.
-              </p>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                id={`limit-${provider.id}`}
+                class="input mono h-8 w-32"
+                type="number"
+                min="0"
+                step="1000"
+                aria-label="Лимит символов в месяц"
+                value={limitDrafts[provider.id] ?? String(provider.monthly_char_limit)}
+                placeholder="0 — без лимита"
+                disabled={isBusy(provider.id)}
+                oninput={(event) => (limitDrafts = { ...limitDrafts, [provider.id]: event.currentTarget.value })}
+                onkeydown={(event) => {
+                  if (event.key === 'Enter') void saveLimit(provider)
+                  if (event.key === 'Escape') closeLimit(provider.id)
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={isBusy(provider.id)}
+                onclick={() => saveLimit(provider)}
+              >
+                {#if isBusy(provider.id, 'monthly_char_limit')}
+                  <LoaderCircle size={13} class="animate-spin" />
+                {/if}
+                Сохранить
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={isBusy(provider.id)}
+                onclick={() => closeLimit(provider.id)}
+              >
+                Отмена
+              </button>
+              <span class="text-[10.5px] text-zinc-500">0 — без лимита</span>
             </div>
           {/if}
         </div>
@@ -497,23 +552,25 @@
       </div>
 
       {#if provider.health}
-        <div
-          class="mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-[12px] leading-relaxed {provider.health.ok
-            ? 'border-emerald-400/20 bg-emerald-400/[0.06] text-emerald-200'
-            : 'border-rose-400/25 bg-rose-400/[0.06] text-rose-200'}"
-        >
-          {#if provider.health.ok}
-            <Check size={14} class="mt-0.5 shrink-0" />
-          {:else}
-            <CircleAlert size={14} class="mt-0.5 shrink-0" />
-          {/if}
-          <span class="min-w-0 flex-1 break-words">
-            {provider.health.message}
+        {#if provider.health.ok}
+          <p class="mt-3 flex items-center gap-1.5 text-[11.5px] text-zinc-500">
+            <Check size={13} class="shrink-0 text-emerald-400/70" />
+            <span class="min-w-0 flex-1 truncate" title={provider.health.message}>{provider.health.message}</span>
             {#if provider.checked_at}
-              <span class="text-[11px] opacity-60"> · {formatTime(provider.checked_at)}</span>
+              <span class="shrink-0 tabular-nums text-zinc-600">{formatTime(provider.checked_at)}</span>
             {/if}
-          </span>
-        </div>
+          </p>
+        {:else}
+          <div class="mt-3 flex items-start gap-2 rounded-xl border border-rose-400/25 bg-rose-400/[0.06] px-3 py-2 text-[12px] leading-relaxed text-rose-200">
+            <CircleAlert size={14} class="mt-0.5 shrink-0" />
+            <span class="min-w-0 flex-1 break-words">
+              {provider.health.message}
+              {#if provider.checked_at}
+                <span class="text-[11px] opacity-60"> · {formatTime(provider.checked_at)}</span>
+              {/if}
+            </span>
+          </div>
+        {/if}
       {/if}
 
       {#if provider.failures.length > 0}
@@ -525,53 +582,55 @@
   {/each}
 
   {#if app.providers.length > 0}
-    <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-      <div class="flex items-start justify-between gap-4">
-        <div class="min-w-0">
-          <p class="text-[13px] font-medium text-zinc-200">Кэш повторяющихся коротких фраз</p>
-          <p class="mt-0.5 text-[11.5px] text-zinc-500">
-            В памяти до {app.cache.max_entries} фраз / ~{Math.round(app.cache.max_bytes / (1024 * 1024))} МБ.
-            Работает только для платных character-billed провайдеров; хранит сырой звук до обработки и сбрасывается
-            при перезапуске и смене настроек.
-          </p>
+    <section class="flex flex-col gap-2">
+      <div class="px-0.5">
+        <h2 class="text-[13px] font-semibold text-zinc-200">Расходы и резерв</h2>
+        <p class="mt-0.5 text-[11px] text-zinc-500">Кэш коротких фраз и голос на случай сбоя облака или лимита</p>
+      </div>
+      <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] px-4">
+        <div class="flex items-start justify-between gap-4 py-3.5">
+          <div class="min-w-0">
+            <p class="text-[13px] font-medium text-zinc-200">Кэш коротких фраз</p>
+            <p class="mt-0.5 text-[11.5px] text-zinc-500">
+              В памяти, до 128 фраз (~20 МБ). Экономит лимиты платных облаков.
+            </p>
+          </div>
+          <div class="flex shrink-0 items-center gap-2 pt-0.5">
+            {#if cacheBusy}
+              <LoaderCircle size={14} class="animate-spin text-zinc-400" />
+            {/if}
+            <Toggle checked={app.cache.enabled} disabled={cacheBusy} onchange={(value) => toggleCache(value)} />
+          </div>
         </div>
-        <div class="flex shrink-0 items-center gap-2 pt-0.5">
-          {#if cacheBusy}
-            <LoaderCircle size={14} class="animate-spin text-zinc-400" />
-          {/if}
-          <Toggle checked={app.cache.enabled} disabled={cacheBusy} onchange={(value) => toggleCache(value)} />
+        <div class="h-px bg-white/[0.06]"></div>
+        <div class="py-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] font-medium text-zinc-200">Резервный бесплатный голос</p>
+              <p class="mt-0.5 text-[11.5px] text-zinc-500">
+                Сработает при сбое облака или лимите. Тест в панели идёт напрямую.
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <select
+                id="set-fallback-voice"
+                class="select w-72 max-w-xs"
+                aria-label="Резервный бесплатный голос"
+                value={app.fallback.voice}
+                disabled={!app.fallback.to_local}
+                onchange={(event) => updateFallbackVoice(event.currentTarget.value)}
+              >
+                <option value="">Автоматически (локальный или Edge)</option>
+                {#each app.freeVoices as voice (voice.alias)}
+                  <option value={voice.alias}>{voice.label}</option>
+                {/each}
+              </select>
+              <Toggle checked={app.fallback.to_local} onchange={(value) => updateFallbackToggle(value)} />
+            </div>
+          </div>
         </div>
       </div>
-    </div>
-    <div class="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-      <div class="flex items-start justify-between gap-4">
-        <div class="min-w-0">
-          <p class="text-[13px] font-medium text-zinc-200">При сбое облака или лимите символов говорить бесплатным голосом</p>
-          <p class="mt-0.5 text-[11.5px] text-zinc-500">
-            Если облачный сервис не ответил или исчерпан лимит символов, реплика из чата прозвучит резервным бесплатным голосом
-            (локальным или Edge). Кнопка «Прослушать» в панели резерв не использует и показывает реальную ошибку.
-          </p>
-        </div>
-        <div class="shrink-0 pt-0.5">
-          <Toggle checked={app.fallback.to_local} onchange={(value) => updateFallbackToggle(value)} />
-        </div>
-      </div>
-      <div class="mt-3 max-w-xs">
-        <label class="label mb-1.5 block" for="set-fallback-voice">Резервный бесплатный голос</label>
-        <select
-          id="set-fallback-voice"
-          class="select"
-          value={app.fallback.voice}
-          disabled={!app.fallback.to_local}
-          onchange={(event) => updateFallbackVoice(event.currentTarget.value)}
-        >
-          <option value="">Как голос по умолчанию (если бесплатный)</option>
-          {#each app.freeVoices as voice (voice.alias)}
-            <option value={voice.alias}>{voice.label}</option>
-          {/each}
-        </select>
-      </div>
-    </div>
+    </section>
   {/if}
 
   {#if app.providers.length === 0}

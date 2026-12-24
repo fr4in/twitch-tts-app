@@ -96,11 +96,16 @@ class ProviderPatchBody(BaseModel):
     folder_id: str | None = None
     base_url: str | None = None
     voice: str | None = None
+    monthly_char_limit: int | None = None
 
 
 class FallbackBody(BaseModel):
     to_local: bool | None = None
     voice: str | None = None
+
+
+class CacheBody(BaseModel):
+    enabled: bool | None = None
 
 
 class FishVoiceBody(BaseModel):
@@ -339,6 +344,14 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         patch = body.model_dump(exclude_unset=True)
         try:
             return svc.update_fallback(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/tts/cache")
+    async def api_tts_cache_patch(body: CacheBody) -> dict[str, Any]:
+        patch = body.model_dump(exclude_unset=True)
+        try:
+            return await asyncio.to_thread(svc.update_cache, patch)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

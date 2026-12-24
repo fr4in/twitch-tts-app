@@ -40,6 +40,7 @@ class YandexProvider(CloudProvider):
     provider_id = "yandex"
     display_name = "Yandex SpeechKit"
     requires_key = True
+    character_billed = True
     needs_folder = True
     supports_refresh = False
     default_model = ""

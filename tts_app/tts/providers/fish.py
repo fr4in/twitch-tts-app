@@ -71,6 +71,7 @@ class FishProvider(CloudProvider):
     provider_id = "fish"
     display_name = "Fish Audio"
     requires_key = True
+    character_billed = True
     supports_refresh = True
     default_model = DEFAULT_MODEL
     models = FISH_MODELS
@@ -202,6 +203,17 @@ class FishProvider(CloudProvider):
             if entry["id"] == wanted:
                 return entry
         return None
+
+    def cache_params(self, voice_id: str) -> dict[str, Any]:
+        entry = self._find_entry_by_id(voice_id)
+        if entry is None:
+            return {}
+        settings = dict(entry.get("settings") or DEFAULT_SETTINGS)
+        return {
+            "speed": float(settings.get("speed", 1.0)),
+            "volume": float(settings.get("volume", 0.0)),
+            "latency": str(settings.get("latency", "normal")),
+        }
 
     @staticmethod
     def _public_auto(profile: Any) -> dict[str, Any] | None:

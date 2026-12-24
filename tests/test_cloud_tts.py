@@ -256,6 +256,21 @@ def test_fish_synthesize_request_and_pcm(tmp_path: Path) -> None:
     assert seen["body"]["latency"] == "balanced"
 
 
+def test_fish_cache_params_track_voice_settings(tmp_path: Path) -> None:
+    provider = FishProvider(tmp_path)
+    provider.configure(enabled())
+    entry = provider.add_voice("Вася", FISH_ID)
+    assert provider.cache_params(FISH_ID) == {
+        "speed": 1.0,
+        "volume": 0.0,
+        "latency": "normal",
+    }
+    provider.update_voice(entry["alias"], {"speed": 1.25, "volume": -2.5})
+    params = provider.cache_params(FISH_ID)
+    assert params["speed"] == 1.25
+    assert params["volume"] == -2.5
+
+
 @pytest.mark.parametrize(
     ("status", "payload", "expected"),
     [

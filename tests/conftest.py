@@ -44,7 +44,8 @@ def service(tmp_path: Path) -> TTSService:
         bus=EventBus(),
     )
     yield svc
-    try:
-        svc.users.close()
-    except Exception:
-        pass
+    for closer in (svc.usage_store.close, svc.users.close):
+        try:
+            closer()
+        except Exception:
+            pass

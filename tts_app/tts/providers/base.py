@@ -133,6 +133,7 @@ class CloudProvider:
     model_editable = False
     voice_editable = False
     experimental = False
+    character_billed = False
     supports_refresh = False
     language_editable = False
     default_model = ""
@@ -394,6 +395,10 @@ class CloudProvider:
                 return voice
         return None
 
+    def cache_params(self, voice_id: str) -> dict[str, Any]:
+        """Параметры запроса, влияющие на звук и входящие в ключ кэша."""
+        return {}
+
     def refresh_voices(self) -> dict[str, Any]:
         raise ValueError("У этого сервиса встроенный список голосов — обновление не нужно")
 
@@ -448,11 +453,13 @@ class CloudProvider:
             "model_editable": self.model_editable,
             "voice_editable": self.voice_editable,
             "experimental": self.experimental,
+            "character_billed": bool(self.character_billed),
             "model": self.model,
             "models": [copy.deepcopy(item) for item in self.models],
             "region": self.settings.region,
             "base_url": self.settings.base_url,
             "voice": self.settings.voice,
+            "monthly_char_limit": int(self.settings.monthly_char_limit or 0),
             "language": self.language,
             "language_editable": self.language_editable,
             "folder_id": self.settings.folder_id,

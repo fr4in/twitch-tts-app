@@ -65,6 +65,7 @@ class GoogleProvider(CloudProvider):
     provider_id = "google"
     display_name = "Google Cloud TTS"
     requires_key = True
+    character_billed = True
     supports_refresh = True
     language_editable = True
     default_language = DEFAULT_LANGUAGE

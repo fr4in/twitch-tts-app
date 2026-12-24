@@ -70,6 +70,22 @@ class ProviderSettings(BaseModel):
     folder_id: str = ""
     base_url: str = ""
     voice: str = ""
+    monthly_char_limit: int = 0
+
+    @field_validator("monthly_char_limit")
+    @classmethod
+    def _clean_monthly_char_limit(cls, value: Any) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, bool):
+            raise ValueError("лимит символов должен быть целым числом")
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("лимит символов должен быть целым числом") from None
+        if number < 0:
+            raise ValueError("лимит символов не может быть отрицательным")
+        return number
 
     @field_validator("api_key")
     @classmethod
@@ -122,6 +138,7 @@ class CloudTtsSettings(BaseModel):
     version: int = 1
     fallback_to_local: bool = True
     fallback_voice: str = ""
+    audio_cache_enabled: bool = False
     providers: dict[str, ProviderSettings] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -174,9 +191,13 @@ class CloudTtsStore:
         if not isinstance(fallback_to_local, bool):
             fallback_to_local = True
         fallback_voice = raw.get("fallback_voice")
+        audio_cache_enabled = raw.get("audio_cache_enabled")
+        if not isinstance(audio_cache_enabled, bool):
+            audio_cache_enabled = False
         return CloudTtsSettings(
             fallback_to_local=fallback_to_local,
             fallback_voice=str(fallback_voice or "").strip().lower(),
+            audio_cache_enabled=audio_cache_enabled,
             providers=providers,
         )
 
@@ -269,4 +290,11 @@ class CloudTtsStore:
             for key in ("fallback_to_local", "fallback_voice"):
                 if key in (patch or {}) and patch[key] is not None:
                     data[key] = patch[key]
+            return self._save(CloudTtsSettings.model_validate(data))
+
+    def update_cache(self, patch: dict[str, Any]) -> CloudTtsSettings:
+        with self._lock:
+            data = self._settings.model_dump(mode="json")
+            if "enabled" in (patch or {}) and patch["enabled"] is not None:
+                data["audio_cache_enabled"] = bool(patch["enabled"])
             return self._save(CloudTtsSettings.model_validate(data))

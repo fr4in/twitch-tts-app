@@ -71,6 +71,7 @@ class AzureProvider(CloudProvider):
     provider_id = "azure"
     display_name = "Azure Speech"
     requires_key = True
+    character_billed = True
     needs_region = True
     supports_refresh = True
     language_editable = True

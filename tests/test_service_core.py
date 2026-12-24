@@ -62,8 +62,17 @@ def test_shutdown_stops_bot_workers_then_closes_users(service, monkeypatch) -> N
     monkeypatch.setattr(svc, "stop_bot", fake_stop_bot)
     monkeypatch.setattr(svc, "_stop_workers", lambda: calls.append("workers"))
     monkeypatch.setattr(svc.registry, "close", lambda: calls.append("providers"))
+    monkeypatch.setattr(svc.usage_store, "close", lambda: calls.append("usage"))
     monkeypatch.setattr(svc.users, "close", lambda: calls.append("users"))
 
     asyncio.run(svc.shutdown())
 
-    assert calls == ["keepalive", "oauth", "stop_bot", "workers", "providers", "users"]
+    assert calls == [
+        "keepalive",
+        "oauth",
+        "stop_bot",
+        "workers",
+        "providers",
+        "usage",
+        "users",
+    ]

@@ -16,11 +16,13 @@ from .models import ChatMessage, Decision, TtsJob
 from .rules import effective_level, evaluate_message
 from .text_norm import normalize_for_tts
 from .tts.audio import play_pcm
+from .tts.audio_cache import AudioCache
 from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
 from .tts.providers import CloudTtsStore, VoiceUnavailableError
 from .tts.registry import VoiceRegistry
 from .twitch.chat import parse_chat_event
+from .usage import CharUsageStore
 from .users import UserStore
 
 ACTIVE_STATUSES = ("queued", "synthesizing", "ready", "playing")
@@ -313,11 +315,15 @@ class TtsPipeline:
         publish_status: Callable[[], None],
         publish_jobs: Callable[[], None],
         on_emergency_stop: Callable[[str], None],
+        usage_store: CharUsageStore | None = None,
+        audio_cache: AudioCache | None = None,
     ) -> None:
         self.store = store
         self.registry = registry
         self.cloud_store = cloud_store
         self.users = users
+        self.usage_store = usage_store
+        self.audio_cache = audio_cache
         self.log = log
         self.stats = stats
         self._publish = publish
@@ -845,14 +851,111 @@ class TtsPipeline:
         self._publish_status()
 
     def _fallback_voice_for(self, voice: str) -> str | None:
-        """Локальный голос для резерва, если отказал облачный синтез."""
+        """Локальный или Edge-голос для резерва, если отказал облачный синтез."""
         settings = self.cloud_store.get()
         if not settings.fallback_to_local:
             return None
         if not self.registry.is_cloud_alias(voice):
             return None
         preferred = settings.fallback_voice or self.store.get().default_voice
-        return self.registry.choose_fallback_voice(preferred)
+        return self._resolve_free_fallback(preferred)
+
+    def _resolve_free_fallback(self, preferred: str) -> str | None:
+        """Выбрать бесплатный голос (локальный или Edge) для резерва."""
+        info = self.registry.resolve(preferred)
+        if info is not None and info.engine in ("supertonic", "piper", "edge"):
+            return info.alias
+        local = self.registry.choose_fallback_voice(self.store.get().default_voice)
+        if local:
+            return local
+        edge = self.registry.providers.get("edge")
+        if edge is not None and edge.is_configured():
+            entries = edge.catalog_entries()
+            if entries:
+                return entries[0][0]
+        return None
+
+    def _cloud_provider_for(self, voice: str):
+        info = self.registry.resolve(voice)
+        if info is None or info.engine not in self.registry.providers:
+            return None, None
+        return info, self.registry.providers[info.engine]
+
+    def _cache_key_for(self, voice: str, text: str) -> str | None:
+        if self.audio_cache is None:
+            return None
+        settings = self.cloud_store.get()
+        if not settings.audio_cache_enabled:
+            if self.audio_cache.entries:
+                self.audio_cache.clear()
+            return None
+        info, provider = self._cloud_provider_for(voice)
+        if info is None or provider is None or not getattr(provider, "character_billed", False):
+            return None
+        params = provider.cache_params(info.voice_id)
+        return self.audio_cache.build_key(
+            provider_id=info.engine,
+            model=provider.model,
+            voice_id=info.voice_id,
+            text=text,
+            params=params,
+        )
+
+    def _cache_lookup(self, voice: str, text: str) -> tuple[bytes | None, str | None]:
+        key = self._cache_key_for(voice, text)
+        if key is None or self.audio_cache is None:
+            return None, None
+        return self.audio_cache.get(key), key
+
+    def _log_usage_warnings(self, provider_id: str, provider_name: str, result: dict[str, Any]) -> None:
+        limit = int(result.get("limit") or 0)
+        chars = int(result.get("chars") or 0)
+        if result.get("new_warn_80") and limit > 0:
+            self.log.warning(
+                "[лимит] %s: израсходовано %d из %d символов (%s%%) — порог 80%%",
+                provider_name,
+                chars,
+                limit,
+                result.get("percent"),
+            )
+        if result.get("new_warn_100") and limit > 0:
+            self.log.warning(
+                "[лимит] %s: израсходовано %d из %d символов — лимит %d%% исчерпан",
+                provider_name,
+                chars,
+                limit,
+                100,
+            )
+
+    def _preflight_limit_fallback(self, voice: str) -> str | None:
+        if self.usage_store is None:
+            return None
+        info, provider = self._cloud_provider_for(voice)
+        if info is None or provider is None or not getattr(provider, "character_billed", False):
+            return None
+        limit = int(getattr(provider.settings, "monthly_char_limit", 0) or 0)
+        check = self.usage_store.preflight(info.engine, limit)
+        self._log_usage_warnings(info.engine, provider.display_name, check)
+        if not check.get("over_limit"):
+            return None
+        settings = self.cloud_store.get()
+        if not settings.fallback_to_local:
+            return None
+        preferred = settings.fallback_voice or self.store.get().default_voice
+        return self._resolve_free_fallback(preferred)
+
+    def _record_char_usage(self, voice: str, text: str) -> None:
+        if self.usage_store is None:
+            return
+        info, provider = self._cloud_provider_for(voice)
+        if info is None or provider is None or not getattr(provider, "character_billed", False):
+            return
+        chars = len(str(text or ""))
+        if chars <= 0:
+            return
+        limit = int(getattr(provider.settings, "monthly_char_limit", 0) or 0)
+        result = self.usage_store.add_chars(info.engine, chars, limit)
+        self._log_usage_warnings(info.engine, provider.display_name, result)
 
     def _record_synthesis_error(self, message: str) -> None:
         """Учесть фразу, которая осталась неозвученной (запасной голос не спас)."""
@@ -909,60 +1012,100 @@ class TtsPipeline:
             gen_started = time.time()
             synth_started = time.perf_counter()
             fallback_fields: dict[str, Any] = {}
-            try:
-                pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
-            except Exception as exc:  # noqa: BLE001
-                unavailable = isinstance(exc, VoiceUnavailableError)
-                fallback_voice = self._fallback_voice_for(job.voice)
-                if fallback_voice is None and unavailable:
-                    # Голос удалён/недоступен у провайдера: переозвучиваем локальным
-                    # голосом даже если общий резерв облака выключен.
-                    settings = self.cloud_store.get()
-                    preferred = settings.fallback_voice or self.store.get().default_voice
-                    fallback_voice = self.registry.choose_fallback_voice(preferred)
-                if fallback_voice is None:
-                    if not unavailable:
-                        self._record_synthesis_error(str(exc))
-                    self.stats["errors"] += 1
-                    self.log.error("[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc)
-                    self._update_job(job.id, status="error", error=str(exc))
-                    if unavailable:
-                        self._publish("providers", {})
-                    self._publish_status()
-                    continue
-                if unavailable:
-                    self.log.warning(
-                        "[озвучка] %s: голос %s недоступен (%s) — переозвучиваю голосом %s",
-                        job.nick,
-                        job.voice,
-                        exc,
-                        fallback_voice,
-                    )
-                    self._publish("providers", {})
+            cached_pcm, cache_key = self._cache_lookup(job.voice, job.text)
+            if cached_pcm is not None:
+                pcm = cached_pcm
+            else:
+                limit_fallback = self._preflight_limit_fallback(job.voice)
+                if limit_fallback is not None:
+                    try:
+                        pcm = self.registry.synthesize_pcm(
+                            limit_fallback, job.text, job.cancel_event
+                        )
+                    except Exception as exc2:  # noqa: BLE001
+                        self._record_synthesis_error(str(exc2))
+                        self.stats["errors"] += 1
+                        self.log.error(
+                            "[озвучка] ошибка резервного синтеза по лимиту (%s, %s): %s",
+                            job.nick,
+                            limit_fallback,
+                            exc2,
+                        )
+                        self._update_job(job.id, status="error", error=str(exc2))
+                        self._publish_status()
+                        continue
+                    fallback_fields = {
+                        "fallback_from": job.voice,
+                        "fallback_voice": limit_fallback,
+                        "fallback_reason": "limit",
+                    }
                 else:
-                    self.log.warning(
-                        "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
-                        job.nick,
-                        job.voice,
-                        exc,
-                        fallback_voice,
-                    )
-                try:
-                    pcm = self.registry.synthesize_pcm(fallback_voice, job.text, job.cancel_event)
-                except Exception as exc2:  # noqa: BLE001
-                    self._record_synthesis_error(str(exc2))
-                    self.stats["errors"] += 1
-                    self.log.error(
-                        "[озвучка] ошибка резервного синтеза (%s, %s): %s", job.nick, fallback_voice, exc2
-                    )
-                    self._update_job(job.id, status="error", error=str(exc2))
-                    self._publish_status()
-                    continue
-                fallback_fields = {
-                    "fallback_from": job.voice,
-                    "fallback_voice": fallback_voice,
-                    "fallback_error": str(exc)[:300],
-                }
+                    try:
+                        pcm = self.registry.synthesize_pcm(job.voice, job.text, job.cancel_event)
+                    except Exception as exc:  # noqa: BLE001
+                        unavailable = isinstance(exc, VoiceUnavailableError)
+                        fallback_voice = self._fallback_voice_for(job.voice)
+                        if fallback_voice is None and unavailable:
+                            # Голос удалён/недоступен у провайдера: переозвучиваем локальным
+                            # голосом даже если общий резерв облака выключен.
+                            settings = self.cloud_store.get()
+                            preferred = settings.fallback_voice or self.store.get().default_voice
+                            fallback_voice = self._resolve_free_fallback(preferred)
+                        if fallback_voice is None:
+                            if not unavailable:
+                                self._record_synthesis_error(str(exc))
+                            self.stats["errors"] += 1
+                            self.log.error(
+                                "[озвучка] ошибка синтеза (%s, %s): %s", job.nick, job.voice, exc
+                            )
+                            self._update_job(job.id, status="error", error=str(exc))
+                            if unavailable:
+                                self._publish("providers", {})
+                            self._publish_status()
+                            continue
+                        if unavailable:
+                            self.log.warning(
+                                "[озвучка] %s: голос %s недоступен (%s) — переозвучиваю голосом %s",
+                                job.nick,
+                                job.voice,
+                                exc,
+                                fallback_voice,
+                            )
+                            self._publish("providers", {})
+                        else:
+                            self.log.warning(
+                                "[озвучка] %s: облачный голос %s не сработал (%s) — говорю локальным %s",
+                                job.nick,
+                                job.voice,
+                                exc,
+                                fallback_voice,
+                            )
+                        try:
+                            pcm = self.registry.synthesize_pcm(
+                                fallback_voice, job.text, job.cancel_event
+                            )
+                        except Exception as exc2:  # noqa: BLE001
+                            self._record_synthesis_error(str(exc2))
+                            self.stats["errors"] += 1
+                            self.log.error(
+                                "[озвучка] ошибка резервного синтеза (%s, %s): %s",
+                                job.nick,
+                                fallback_voice,
+                                exc2,
+                            )
+                            self._update_job(job.id, status="error", error=str(exc2))
+                            self._publish_status()
+                            continue
+                        fallback_fields = {
+                            "fallback_from": job.voice,
+                            "fallback_voice": fallback_voice,
+                            "fallback_error": str(exc)[:300],
+                            "fallback_reason": "error",
+                        }
+                    else:
+                        self._record_char_usage(job.voice, job.text)
+                        if cache_key is not None and self.audio_cache is not None:
+                            self.audio_cache.put(cache_key, pcm)
             synth_ms = (time.perf_counter() - synth_started) * 1000.0
             if job.cancel_event.is_set() or not pcm:
                 reason = (

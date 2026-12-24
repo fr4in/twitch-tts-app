@@ -17,12 +17,14 @@ from .pipeline import ACTIVE_STATUSES, SKIP_REASON_MANUAL, TtsPipeline
 from .providers_facade import ProviderFacade
 from .secrets import load_or_create_api_token
 from .tts.audio import list_output_devices
+from .tts.audio_cache import AudioCache
 from .tts.providers import CloudTtsStore
 from .tts.registry import VoiceRegistry
 from .twitch.auth import TokenStore
 from .twitch.irc_first_msg import IrcFirstMsgClient
 from .twitch_runner import TwitchRunner
 from .updater import UpdateError, UpdateManager
+from .usage import CharUsageStore
 from .users import UserStore
 
 # Реэкспорт констант сохранён для совместимости существующих импортов.
@@ -86,7 +88,9 @@ class TTSService:
         self.ring_log = RingLogHandler(maxlen=500, on_record=self._on_log_record)
         self.log = make_logger(self.ring_log, logs_dir if logs_dir is not None else paths.LOGS_DIR)
         self.store = ConfigStore(config_path or paths.CONFIG_FILE)
-        self.users = UserStore(db_path or paths.DB_FILE)
+        db_file = db_path or paths.DB_FILE
+        self.users = UserStore(db_file)
+        self.usage_store = CharUsageStore(db_file)
         self.users.migrate_legacy(legacy_users_path or paths.LEGACY_USERS_FILE)
         if data_dir is not None:
             resolved_data_dir = Path(data_dir)
@@ -104,11 +108,14 @@ class TTSService:
             provider_settings=self.cloud_store.get(),
         )
         self._apply_supertonic_speeds(self.store.get())
+        self.audio_cache = AudioCache()
         self._providers = ProviderFacade(
             registry=self.registry,
             cloud_store=self.cloud_store,
             log=self.log,
             publish_status=self.publish_status,
+            usage_store=self.usage_store,
+            audio_cache=self.audio_cache,
         )
         self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
 
@@ -148,6 +155,8 @@ class TTSService:
             publish_status=self.publish_status,
             publish_jobs=self.publish_jobs,
             on_emergency_stop=self._request_emergency_stop,
+            usage_store=self.usage_store,
+            audio_cache=self.audio_cache,
         )
 
         self._config_listeners: list[Callable[[Config, Config], None]] = []
@@ -311,6 +320,10 @@ class TTSService:
                 self.registry.close()
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("[озвучка] не удалось закрыть HTTP-клиенты провайдеров: %s", exc)
+            try:
+                self.usage_store.close()
+            except Exception:
+                pass
             try:
                 self.users.close()
             except Exception:
@@ -509,6 +522,9 @@ class TTSService:
 
     def update_fallback(self, patch: dict[str, Any]) -> dict[str, Any]:
         return self._providers.update_fallback(patch)
+
+    def update_cache(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return self._providers.update_cache(patch)
 
     def add_fish_voice(self, name: str, voice_id: str) -> dict[str, Any]:
         return self._providers.add_fish_voice(name, voice_id)

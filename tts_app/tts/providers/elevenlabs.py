@@ -49,6 +49,7 @@ class ElevenLabsProvider(CloudProvider):
     provider_id = "elevenlabs"
     display_name = "ElevenLabs"
     requires_key = True
+    character_billed = True
     supports_refresh = True
     default_model = DEFAULT_MODEL
     models = MODELS

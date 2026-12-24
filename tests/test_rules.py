@@ -493,3 +493,32 @@ def test_blocked_user_is_not_voiced_even_if_roles_allow() -> None:
         make_msg(text="!tts привет"), cfg_command_only, allowed, VOICES, {}, 100.0
     ).accepted
 
+
+def test_speak_text_is_normalized_while_display_text_is_kept() -> None:
+    cfg = Config.model_validate({"allow_roles": {"all": True}})
+    decision = evaluate_message(
+        make_msg(text="!tts Привет 👋 1 500 ₽, спс"),
+        cfg,
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert decision.accepted
+    assert decision.tts_text == "Привет 👋 1 500 ₽, спс"
+    assert decision.speak_text == "Привет 👋 1500 рублей, спасибо"
+    assert decision.text_segments == []
+    assert any("Привет 👋 1 500 ₽, спс" in line for line in decision.log_lines)
+
+    prefixed = evaluate_message(
+        make_msg(text="!tts 1 500 ₽"),
+        cfg,
+        UserEntry("viewer", speak_nick=True),
+        VOICES,
+        {},
+        100.0,
+    )
+    assert prefixed.accepted
+    assert prefixed.tts_text == "1 500 ₽"
+    assert prefixed.speak_text == "viewer пишет: 1500 рублей"
+

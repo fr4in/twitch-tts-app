@@ -26,6 +26,49 @@ _PUNCT = "\"'`.,!?;:()[]{}<>«»„“”‘’…—–-"
 _TOKEN_RE = re.compile(r"\S+", re.UNICODE)
 MAX_COLLAPSE_PASSES = 32
 
+_EMOJI_KEYCAP_RE = re.compile(r"[0-9#*]\ufe0f?\u20e3")
+_EMOJI_RANGES = (
+    (0x1F600, 0x1F64F),
+    (0x1F300, 0x1F5FF),
+    (0x1F680, 0x1F6FF),
+    (0x1F700, 0x1F77F),
+    (0x1F780, 0x1F7FF),
+    (0x1F800, 0x1F8FF),
+    (0x1F900, 0x1F9FF),
+    (0x1FA00, 0x1FA6F),
+    (0x1FA70, 0x1FAFF),
+    (0x2300, 0x23FF),
+    (0x2600, 0x26FF),
+    (0x2700, 0x27BF),
+    (0x2B00, 0x2BFF),
+    (0x1F000, 0x1F0FF),
+    (0x1F1E6, 0x1F1FF),
+    (0xE0020, 0xE007F),
+)
+
+
+def _is_emoji_char(char: str) -> bool:
+    code = ord(char)
+    if code in (0xFE0F, 0x20E3, 0x200D):
+        return True
+    return any(start <= code <= end for start, end in _EMOJI_RANGES)
+
+
+def strip_unicode_emojis(text: str) -> str:
+    """Удалить Unicode-эмодзи и их модификаторы, не трогая обычный текст."""
+    if not text:
+        return ""
+    without_keycaps = _EMOJI_KEYCAP_RE.sub("", text)
+    return "".join(char for char in without_keycaps if not _is_emoji_char(char))
+
+
+def _removed_emoji_fragment(raw: str) -> str:
+    without = strip_unicode_emojis(raw).strip()
+    if without and without in raw:
+        return raw.replace(without, "", 1)
+    fragment = "".join(char for char in raw if _is_emoji_char(char))
+    return fragment or raw
+
 
 def strip_token_punct(token: str) -> str:
     return token.strip(_PUNCT)
@@ -125,7 +168,18 @@ def filter_text(
             dropped.append(raw)
             segments.append({"text": raw, "spoken": False})
             continue
-        kept.append(raw)
+        spoken_raw = raw
+        if strip_emotes:
+            without_emoji = strip_unicode_emojis(raw)
+            if without_emoji != raw:
+                emote_removed = True
+                if not strip_token_punct(without_emoji.strip()):
+                    dropped.append(raw)
+                    segments.append({"text": raw, "spoken": False})
+                    continue
+                dropped.append(_removed_emoji_fragment(raw))
+                spoken_raw = without_emoji.strip()
+        kept.append(spoken_raw)
         segments.append({"text": raw, "spoken": True})
     return FilteredText(
         text=" ".join(kept),

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 from tts_app.config import Config
 from tts_app.models import TtsJob
@@ -309,3 +310,22 @@ def test_provider_check_and_fish_update_publish_status() -> None:
     assert published == [True, True]
     assert registry.refreshed == 1
     assert registry.provider.updated == [("fish_vasya", {"speed": 1.1})]
+
+
+def test_voice_test_normalizes_text_before_synthesis(service, monkeypatch) -> None:
+    seen: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        service.registry,
+        "resolve",
+        lambda voice: SimpleNamespace(alias="f1", engine="supertonic"),
+    )
+
+    def fake_synth(alias: str, text: str, stop_event=None) -> bytes:
+        seen.append((alias, text))
+        return b"\x00\x00" * 2400
+
+    monkeypatch.setattr(service.registry, "synthesize_pcm", fake_synth)
+    wav = service._pipeline.synthesize_test("f1", "Цена 1 500 ₽ 😀")
+    assert wav[:4] == b"RIFF"
+    assert seen == [("f1", "Цена 1500 рублей 😀")]

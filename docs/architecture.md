@@ -47,6 +47,7 @@ flowchart LR
 | `tts_app/pipeline.py` | `PipelineState` (jobs, RLock, overlay-аудио) и `TtsPipeline`: очереди, chat admission, fast-chat, воркеры синтеза и воспроизведения, fallback, тест голоса |
 | `tts_app/twitch_runner.py` | `TwitchRunner`: EventSub/IRC, ограниченная очередь чата, first-msg, состояния бота, Device Code Flow, keepalive, автозапуск, аварийная остановка |
 | `tts_app/rules.py`, `models.py` | Роли, кулдауны, лимиты, выбор голоса, разбор команды `!tts`, `TtsJob`; `ChatMessage` хранит mentions/reply и диапазоны смайлов из `message.fragments` |
+| `tts_app/text_norm.py` | Чистая нормализация текста перед TTS: разряды чисел, даты, проценты, валюты, единицы, небольшой словарь сленга; эмодзи не удаляет |
 | `tts_app/chat_filters.py` | Чистые фильтры допуска: reply/упоминания, вырезание смайлов и стоп-слов с сегментами `spoken` для зачёркивания в UI, повторы слов/смайлов и фраз подряд, одинаковые сообщения подряд (`ChatFilterState`) |
 | `tts_app/emote_catalog.py` | Фоновый кэш кодов сторонних смайлов канала из публичных API 7TV, BTTV и FFZ; ошибки сети не ломают фильтрацию смайлов Twitch |
 | `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `no_command`, запрет озвучки (`blocked`), `first-seen`, недавние чаттеры для подсказок ников |

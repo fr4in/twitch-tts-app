@@ -4,7 +4,7 @@ import time
 
 import httpx
 
-from tts_app.chat_filters import ChatFilterState, normalize_message_text
+from tts_app.chat_filters import ChatFilterState, normalize_message_text, strip_unicode_emojis
 from tts_app.config import Config
 from tts_app.emote_catalog import (
     EmoteCatalog,
@@ -1036,3 +1036,93 @@ def test_chat_filters_config_defaults_and_stop_words_normalization() -> None:
     assert cfg.chat_filters.repeat_token_limit == 3
     assert cfg.chat_filters.repeat_message_limit == 2
     assert cfg.chat_filters.repeat_window_sec == 30
+
+
+def test_unicode_emojis_are_stripped_only_with_strip_emotes() -> None:
+    assert strip_unicode_emojis("привет 👋😀🔥") == "привет "
+    assert strip_unicode_emojis("x🇷🇺y") == "xy"
+    assert strip_unicode_emojis("👨‍👩‍👧") == ""
+    assert strip_unicode_emojis("1️⃣ ок") == " ок"
+    assert strip_unicode_emojis("обычный текст № 5 + 2") == "обычный текст № 5 + 2"
+
+    enabled = evaluate_message(
+        make_msg(text="!tts Привет 😀 чат"),
+        make_cfg(strip_emotes=True),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert enabled.accepted
+    assert enabled.tts_text == "Привет чат"
+    assert enabled.speak_text == "Привет чат"
+    assert enabled.text_segments == [
+        {"text": "Привет", "spoken": True},
+        {"text": "😀", "spoken": False},
+        {"text": "чат", "spoken": True},
+    ]
+    assert any("😀" in line and "не озвучено" in line for line in enabled.log_lines)
+
+    disabled = evaluate_message(
+        make_msg(text="!tts Привет 😀 чат"),
+        make_cfg(strip_emotes=False),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert disabled.accepted
+    assert disabled.tts_text == "Привет 😀 чат"
+    assert disabled.speak_text == "Привет 😀 чат"
+
+
+def test_unicode_emoji_only_message_is_skipped_when_strip_emotes() -> None:
+    decision = evaluate_message(
+        make_msg(text="!tts 😀🔥"),
+        make_cfg(strip_emotes=True),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert not decision.accepted
+    assert decision.reason == "chat_filter"
+    assert decision.reason_text == "Только смайлы"
+    assert decision.tts_text == "😀🔥"
+    assert decision.text_segments == [{"text": "😀🔥", "spoken": False}]
+
+
+def test_attached_unicode_emoji_is_not_spoken_but_stays_in_segments() -> None:
+    decision = evaluate_message(
+        make_msg(text="!tts привет😀!"),
+        make_cfg(strip_emotes=True),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert decision.accepted
+    assert decision.tts_text == "привет!"
+    assert decision.speak_text == "привет!"
+    assert decision.text_segments == [{"text": "привет😀!", "spoken": True}]
+    assert any("😀" in line and "не озвучено" in line for line in decision.log_lines)
+
+
+def test_unicode_emoji_filter_combines_with_text_normalization() -> None:
+    decision = evaluate_message(
+        make_msg(text="!tts 1 500 ₽ 😀"),
+        make_cfg(strip_emotes=True),
+        None,
+        VOICES,
+        {},
+        100.0,
+    )
+    assert decision.accepted
+    assert decision.tts_text == "1 500 ₽"
+    assert decision.speak_text == "1500 рублей"
+    assert decision.text_segments == [
+        {"text": "1", "spoken": True},
+        {"text": "500", "spoken": True},
+        {"text": "₽", "spoken": True},
+        {"text": "😀", "spoken": False},
+    ]

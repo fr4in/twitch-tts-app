@@ -1,8 +1,8 @@
 {
-  "version": "0.8.0",
-  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.8.0/TwitchTTS-v0.8.0-win64.zip",
-  "sha256": "07b53d0fd410d8f761d02cf303f2577480e9eec2648fc32c38063f79d31c6ce7",
-  "size": 124187598,
-  "notes_ru": "• Новый экспериментальный провайдер «Локальный TTS-сервер»: отдельно запущенный OpenAI-совместимый сервер (POST /v1/audio/speech), WAV/MP3, опциональный ключ и health-check через GET /v1/models\n• Безопасность локального провайдера: http:// только для localhost/127.0.0.1, внешние адреса только https://, без редиректов; лимиты 20 МБ на ответ и 10 МБ на декодированный PCM; при недоступности сервера сработает резервный локальный голос\n• В настройках провайдера появились поля адреса сервера, модели, голоса и необязательного ключа; в документации — гайд docs/local-tts-server.md с кандидатами VoxCPM2 и ZONOS3-Mini",
-  "notes_en": "• New experimental Local TTS Server provider: a separately running OpenAI-compatible server (POST /v1/audio/speech) with WAV/MP3 decoding, optional API key and GET /v1/models health check\n• Local provider security: http:// only for localhost/127.0.0.1, external addresses https:// only, no redirects; 20 MB response cap and 10 MB decoded PCM cap; local fallback voice handles server outages\n• Provider settings add server address, model, voice and optional key fields; docs/local-tts-server.md covers setup, VoxCPM2 and ZONOS3-Mini candidates"
+  "version": "0.9.0",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.9.0/TwitchTTS-v0.9.0-win64.zip",
+  "sha256": "1d86dd22f67c3223d11e88291eaf0769f2262ff17ff04c816ba5d580068de835",
+  "size": 124195730,
+  "notes_ru": "• Нормализация текста перед TTS: склейка разрядов чисел (1 500 → 1500), даты по падежам (до 31 декабря → до тридцать первого декабря), проценты, валюты и единицы (25% → 25 процентов, 1500 ₽ → 1500 рублей, 16 ГБ → 16 гигабайт), FPS → эф-пи-эс, небольшой словарь сленга (спс, GG WP); исходный текст в «Очереди» и «Логах» не меняется\n• «Проверить голос» использует ту же нормализацию текста\n• Переключатель «Не читать смайлы» теперь вырезает и Unicode-эмодзи (при выключенном эмодзи остаются); эмодзи-сообщения пропускаются как «Только смайлы»",
+  "notes_en": "• Text normalization before TTS: thousands grouping (1 500 → 1500), case-aware dates (до 31 декабря → до тридцать первого декабря), percentages, currencies and units (25% → 25 процентов, 1500 ₽ → 1500 рублей, 16 ГБ → 16 гигабайт), FPS → эф-пи-эс, a small slang dictionary (спс, GG WP); original text stays in Queue and Logs\n• Voice test uses the same text normalization\n• The “Don't read emotes” toggle now strips Unicode emoji too (off leaves them intact); emoji-only messages are skipped as “Только смайлы”"
 }

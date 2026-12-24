@@ -24,6 +24,7 @@ from .chat_filters import (
 )
 from .config import Config
 from .models import ChatMessage, Decision, UserEntry
+from .text_norm import normalize_for_tts
 from .voice_aliases import normalize_voice_alias
 
 
@@ -343,9 +344,10 @@ def evaluate_message(
         truncated = True
         log_lines.append(f"[бот] {nick}: текст обрезан до {max_chars} символов")
 
-    speak_text = tts_text
+    speak_body = normalize_for_tts(tts_text)
+    speak_text = speak_body
     if should_add_nick_prefix(msg, cfg, user_entry):
-        speak_text = f"{nick} пишет: {tts_text}"
+        speak_text = f"{nick} пишет: {speak_body}"
 
     log_lines.append(f"[бот] {nick} [{level}]: {voice_alias} — {tts_text}")
     if dropped_tokens:

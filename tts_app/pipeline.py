@@ -14,6 +14,7 @@ from .config import ConfigStore
 from .emote_catalog import EmoteCatalog
 from .models import ChatMessage, Decision, TtsJob
 from .rules import effective_level, evaluate_message
+from .text_norm import normalize_for_tts
 from .tts.audio import play_pcm
 from .tts.audio_fx import process_pcm
 from .tts.audio_utils import OUTPUT_RATE, pcm16_to_wav
@@ -1138,11 +1139,14 @@ class TtsPipeline:
         info = self.registry.resolve(voice)
         if info is None:
             raise ValueError(f"голос недоступен: {voice}")
-        text = str(text or "").strip()
-        if not text:
+        raw_text = str(text or "").strip()
+        if not raw_text:
             raise ValueError("Пустой текст")
-        if len(text) > 300:
-            text = text[:300]
+        if len(raw_text) > 300:
+            raw_text = raw_text[:300]
+        text = normalize_for_tts(raw_text)
+        if not text:
+            raise ValueError("Пустой текст после нормализации")
         synth_started = time.perf_counter()
         pcm = self.registry.synthesize_pcm(info.alias, text)
         synth_ms = (time.perf_counter() - synth_started) * 1000.0
@@ -1151,7 +1155,7 @@ class TtsPipeline:
         fx_ms = (time.perf_counter() - fx_started) * 1000.0
         total_ms = synth_ms + fx_ms
         label = self._engine_label(info.engine)
-        snippet = text if len(text) <= 60 else text[:58] + "…"
+        snippet = raw_text if len(raw_text) <= 60 else raw_text[:58] + "…"
         suffix = " · без обработки" if bypass_processing else ""
         self.log.info(
             "[тест] %s «%s» → %s: синтез %d мс · обработка %d мс · всего %d мс%s",

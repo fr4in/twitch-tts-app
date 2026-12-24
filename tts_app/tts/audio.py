@@ -92,9 +92,10 @@ def play_pcm(
     sd = _sounddevice()
     if sd is None:
         raise RuntimeError("sounddevice недоступен")
-    device_index = resolve_output_device(device_name)
-    if device_name and device_index is None and on_error is not None:
-        on_error(f"устройство «{device_name}» не найдено, играю на устройстве по умолчанию")
+    requested_device = str(device_name or "").strip()
+    device_index = resolve_output_device(requested_device)
+    if requested_device and device_index is None and on_error is not None:
+        on_error(f"устройство «{requested_device}» не найдено, играю на устройстве по умолчанию")
     samples = np.frombuffer(pcm, dtype="<i2")
     if len(samples) == 0:
         return True
@@ -104,27 +105,28 @@ def play_pcm(
         dtype="int16",
         device=device_index,
     )
-    stream.start()
-    if on_started is not None:
-        try:
-            on_started()
-        except Exception:
-            pass
     interrupted = False
+    started_stream = False
     try:
+        stream.start()
+        started_stream = True
+        if on_started is not None:
+            try:
+                on_started()
+            except Exception:
+                pass
         for start in range(0, len(samples), CHUNK_FRAMES):
             if stop_event.is_set():
                 interrupted = True
                 break
             stream.write(samples[start:start + CHUNK_FRAMES])
-    except Exception:
-        raise
     finally:
         try:
-            if interrupted:
-                stream.abort()
-            else:
-                stream.stop()
+            if started_stream:
+                if interrupted:
+                    stream.abort()
+                else:
+                    stream.stop()
         except Exception:
             pass
         try:

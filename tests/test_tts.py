@@ -63,3 +63,74 @@ def test_synthesize_unknown_voice_raises() -> None:
     registry = VoiceRegistry()
     with pytest.raises(ValueError):
         registry.synthesize_pcm("no_such_voice", "привет")
+
+
+def test_play_pcm_closes_stream_when_start_fails(monkeypatch) -> None:
+    from tts_app.tts import audio
+
+    closed: list[bool] = []
+
+    class FakeStream:
+        def start(self) -> None:
+            raise RuntimeError("start failed")
+
+        def stop(self) -> None:
+            pass
+
+        def abort(self) -> None:
+            pass
+
+        def close(self) -> None:
+            closed.append(True)
+
+    class FakeSd:
+        @staticmethod
+        def OutputStream(**kwargs):
+            return FakeStream()
+
+    monkeypatch.setattr(audio, "_sounddevice", lambda: FakeSd)
+    monkeypatch.setattr(audio, "resolve_output_device", lambda name: None)
+    with pytest.raises(RuntimeError, match="start failed"):
+        audio.play_pcm(b"\x00\x00" * 64, OUTPUT_RATE, threading.Event())
+    assert closed == [True]
+
+
+def test_play_pcm_ignores_whitespace_device_name(monkeypatch) -> None:
+    from tts_app.tts import audio
+
+    events: list[str] = []
+
+    class FakeStream:
+        def start(self) -> None:
+            events.append("start")
+
+        def write(self, data) -> None:
+            events.append("write")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+        def abort(self) -> None:
+            events.append("abort")
+
+        def close(self) -> None:
+            events.append("close")
+
+    class FakeSd:
+        @staticmethod
+        def OutputStream(**kwargs):
+            return FakeStream()
+
+    monkeypatch.setattr(audio, "_sounddevice", lambda: FakeSd)
+    monkeypatch.setattr(audio, "resolve_output_device", lambda name: None)
+    errors: list[str] = []
+    result = audio.play_pcm(
+        b"\x00\x00" * 64,
+        OUTPUT_RATE,
+        threading.Event(),
+        device_name="   ",
+        on_error=errors.append,
+    )
+    assert result is True
+    assert errors == []
+    assert events[0] == "start" and events[-1] == "close"

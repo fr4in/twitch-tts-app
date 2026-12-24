@@ -85,14 +85,21 @@ class PiperEngine:
             return had_loaded
 
     def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
+        chunks: list[bytes] = []
         with self._lock:
-            from piper_tts import SynthesisConfig
-
             voice = self._get_voice(voice_id)
+            try:
+                from piper_tts import SynthesisConfig
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"piper-tts недоступен: {exc}") from exc
             synth = SynthesisConfig(noise_scale=0.5, noise_w_scale=0.333)
             for chunk in voice.synthesize(text, synth):
                 if stop_event.is_set():
                     return
                 audio = np.frombuffer(chunk.audio_int16_bytes, dtype="<i2").astype(np.float32) / 32768.0
                 if len(audio):
-                    yield float_to_pcm16_mono(audio, int(chunk.sample_rate), OUTPUT_RATE)
+                    chunks.append(float_to_pcm16_mono(audio, int(chunk.sample_rate), OUTPUT_RATE))
+        for pcm in chunks:
+            if stop_event.is_set():
+                return
+            yield pcm

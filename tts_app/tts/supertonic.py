@@ -105,12 +105,13 @@ class SupertonicEngine:
             audio = np.asarray(wav).squeeze().astype(np.float32)
             dur_value = float(duration[0]) if hasattr(duration, "__len__") else float(duration)
             end = min(len(audio), max(0, int(dur_value * rate)))
-            if end > 0:
-                audio = audio[:end]
+            audio = audio[:end]
             peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
             if peak > 1e-6:
                 audio = (audio / peak) * 0.9
-            yield float_to_pcm16_mono(audio, rate, OUTPUT_RATE)
+            pcm = float_to_pcm16_mono(audio, rate, OUTPUT_RATE)
+            if pcm:
+                yield pcm
 
     def warmup(self) -> None:
         """Заранее загрузить модель и прогреть первый синтез (в фоне при старте бота)."""
@@ -118,7 +119,6 @@ class SupertonicEngine:
             self._ensure_loaded()
             if self._warmed:
                 return
-            self._warmed = True
             voices = self.available_voices()
             if not voices:
                 return
@@ -126,7 +126,8 @@ class SupertonicEngine:
                 for _ in self._synthesize_impl("Привет", voices[0], threading.Event()):
                     pass
             except Exception:  # noqa: BLE001
-                pass
+                return
+            self._warmed = True
 
     def unload(self) -> bool:
         """Освободить ONNX-модель и кэш стилей; при следующем синтезе загрузятся заново."""
@@ -140,6 +141,12 @@ class SupertonicEngine:
             return had_model or had_resources
 
     def synthesize(self, text: str, voice_id: str, stop_event: threading.Event) -> Iterator[bytes]:
+        chunks: list[bytes] = []
         with self._lock:
             self.warmup()
-            yield from self._synthesize_impl(text, voice_id, stop_event)
+            for chunk in self._synthesize_impl(text, voice_id, stop_event):
+                chunks.append(chunk)
+        for chunk in chunks:
+            if stop_event.is_set():
+                return
+            yield chunk

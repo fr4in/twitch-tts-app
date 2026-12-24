@@ -259,15 +259,19 @@ class VoiceRegistry:
                 self._last_local_use = time.monotonic()
         return warmed
 
-    def unload_local_voices(self) -> list[str]:
-        """Выгрузить локальные модели и кэши голосов из памяти."""
-        with self._lifecycle_lock:
-            self._last_local_use = None
+    def _unload_local_engines_locked(self) -> list[str]:
         unloaded: list[str] = []
         if self.supertonic.unload():
             unloaded.append("supertonic")
         if self.piper.unload():
             unloaded.append("piper")
+        return unloaded
+
+    def unload_local_voices(self) -> list[str]:
+        """Выгрузить локальные модели и кэши голосов из памяти."""
+        with self._lifecycle_lock:
+            self._last_local_use = None
+            unloaded = self._unload_local_engines_locked()
         if unloaded:
             gc.collect()
         return unloaded
@@ -282,7 +286,11 @@ class VoiceRegistry:
                 return []
             if self._last_local_use is None or now - self._last_local_use < idle_sec:
                 return []
-        return self.unload_local_voices()
+            self._last_local_use = None
+            unloaded = self._unload_local_engines_locked()
+        if unloaded:
+            gc.collect()
+        return unloaded
 
     def resolve(self, alias: str | None) -> VoiceInfo | None:
         canonical = normalize_voice_alias(alias)

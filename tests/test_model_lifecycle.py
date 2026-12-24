@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
 import time
+import types
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 from tts_app.pipeline import LOCAL_MODEL_IDLE_UNLOAD_SEC
+from tts_app.tts.audio_utils import OUTPUT_RATE
 from tts_app.tts.piper import PiperEngine
 from tts_app.tts.registry import VoiceRegistry
 from tts_app.tts.supertonic import SupertonicEngine
@@ -216,3 +223,181 @@ def test_pipeline_idle_unload_logs_and_throttles(service, monkeypatch) -> None:
     assert calls == [LOCAL_MODEL_IDLE_UNLOAD_SEC]
     logs = [item["message"] for item in service.ring_log.snapshot(100)]
     assert any("выгружены после простоя: supertonic" in line for line in logs)
+
+
+def _make_supertonic_engine(tmp_path: Path, monkeypatch, infer):
+    model_dir = tmp_path / "supertonic-3"
+    (model_dir / "onnx").mkdir(parents=True)
+    (model_dir / "onnx" / "tts.json").write_text("{}", encoding="utf-8")
+    styles_dir = model_dir / "voice_styles"
+    styles_dir.mkdir()
+    (styles_dir / "F1.json").write_text("{}", encoding="utf-8")
+    import tts_app.tts.supertonic_helper as helper
+
+    monkeypatch.setattr(
+        helper, "load_voice_style", lambda paths: "style:" + Path(paths[0]).stem
+    )
+    monkeypatch.setattr(helper, "chunk_text", lambda text, max_len=300: [text])
+    engine = SupertonicEngine(model_dir)
+
+    class FakeModel:
+        sample_rate = OUTPUT_RATE
+
+        def _infer(self, *args, **kwargs):
+            return infer()
+
+    engine._model = FakeModel()
+    engine._sample_rate = OUTPUT_RATE
+    return engine
+
+
+def test_supertonic_warmup_retries_after_failure(tmp_path: Path, monkeypatch) -> None:
+    attempts = {"count": 0}
+
+    def infer():
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient")
+        return np.full(OUTPUT_RATE // 10, 0.1, dtype=np.float32), [0.1]
+
+    engine = _make_supertonic_engine(tmp_path, monkeypatch, infer)
+    engine.warmup()
+    assert engine._warmed is False
+    engine.warmup()
+    assert engine._warmed is True
+    assert attempts["count"] == 2
+
+
+def test_supertonic_zero_duration_does_not_emit_full_buffer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    duration = {"value": 0.0}
+
+    def infer():
+        return np.full(OUTPUT_RATE // 10, 0.5, dtype=np.float32), [duration["value"]]
+
+    engine = _make_supertonic_engine(tmp_path, monkeypatch, infer)
+    assert list(engine._synthesize_impl("Привет", "F1", threading.Event())) == []
+    duration["value"] = 0.05
+    out = b"".join(engine._synthesize_impl("Привет", "F1", threading.Event()))
+    assert len(out) == int(0.05 * OUTPUT_RATE) * 2
+
+
+def test_supertonic_synthesize_releases_lock_before_yield(
+    tmp_path: Path, monkeypatch
+) -> None:
+    engine = _make_supertonic_engine(
+        tmp_path,
+        monkeypatch,
+        lambda: (np.full(OUTPUT_RATE // 10, 0.2, dtype=np.float32), [0.1]),
+    )
+    engine._warmed = True
+    gen = engine.synthesize("Привет", "F1", threading.Event())
+    first = next(gen)
+    assert first
+    errors: list[BaseException] = []
+
+    def close_generator() -> None:
+        try:
+            gen.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=close_generator)
+    thread.start()
+    thread.join(2.0)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_registry_idle_unload_holds_lifecycle_lock_during_engine_unload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path / "data")
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_supertonic_unload() -> bool:
+        started.set()
+        assert release.wait(2.0)
+        return True
+
+    monkeypatch.setattr(registry.supertonic, "unload", fake_supertonic_unload)
+    monkeypatch.setattr(registry.piper, "unload", lambda: False)
+    registry._last_local_use = time.monotonic() - 700.0
+    results: list[list[str]] = []
+    worker = threading.Thread(
+        target=lambda: results.append(registry.unload_local_voices_if_idle(600))
+    )
+    worker.start()
+    assert started.wait(2.0)
+    lock_free = registry._lifecycle_lock.acquire(blocking=False)
+    if lock_free:
+        registry._lifecycle_lock.release()
+    release.set()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert lock_free is False
+    assert results == [["supertonic"]]
+
+
+def test_piper_missing_package_raises_runtime_error(tmp_path: Path, monkeypatch) -> None:
+    model_dir = tmp_path / "piper"
+    model_dir.mkdir()
+    onnx = model_dir / "ru_RU-test-medium.onnx"
+    onnx.write_bytes(b"")
+    onnx.with_name(onnx.name + ".json").write_text("{}", encoding="utf-8")
+    engine = PiperEngine(model_dir)
+    assert engine.available_voices() == ["test"]
+    monkeypatch.setitem(sys.modules, "piper_tts", None)
+    with pytest.raises(RuntimeError, match="piper-tts недоступен"):
+        list(engine.synthesize("Привет", "test", threading.Event()))
+
+
+def test_piper_synthesize_releases_lock_before_yield(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class FakeSynthesisConfig:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    class FakeChunk:
+        audio_int16_bytes = np.zeros(2400, dtype="<i2").tobytes()
+        sample_rate = OUTPUT_RATE
+
+    class FakeVoice:
+        @classmethod
+        def load(cls, path, config_path=None):
+            return cls()
+
+        def synthesize(self, text, config):
+            yield FakeChunk()
+            yield FakeChunk()
+
+    fake_module = types.ModuleType("piper_tts")
+    fake_module.PiperVoice = FakeVoice
+    fake_module.SynthesisConfig = FakeSynthesisConfig
+    monkeypatch.setitem(sys.modules, "piper_tts", fake_module)
+
+    model_dir = tmp_path / "piper"
+    model_dir.mkdir()
+    onnx = model_dir / "ru_RU-test-medium.onnx"
+    onnx.write_bytes(b"")
+    onnx.with_name(onnx.name + ".json").write_text("{}", encoding="utf-8")
+    engine = PiperEngine(model_dir)
+    gen = engine.synthesize("Привет", "test", threading.Event())
+    first = next(gen)
+    assert first
+    errors: list[BaseException] = []
+
+    def close_generator() -> None:
+        try:
+            gen.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=close_generator)
+    thread.start()
+    thread.join(2.0)
+    assert not thread.is_alive()
+    assert errors == []

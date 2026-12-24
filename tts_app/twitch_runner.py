@@ -19,7 +19,7 @@ from .twitch.auth import (
     normalize_scope_groups,
     requested_scopes,
 )
-from .twitch.eventsub import EventSubClient, HelixError, TwitchApi
+from .twitch.eventsub import EventSubClient, HelixError, TwitchApi, build_custom_reward_payload
 from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
 
 MAX_CHAT_QUEUE = 1000
@@ -28,6 +28,22 @@ MAX_CHAT_QUEUE = 1000
 # пока приложение запущено (в том числе в трее).
 REFRESH_KEEPALIVE_INTERVAL = 6 * 3600.0
 REFRESH_KEEPALIVE_AGE = 12 * 3600.0
+
+
+def _public_custom_reward(item: dict[str, Any], is_manageable: bool) -> dict[str, Any]:
+    return {
+        "id": str(item.get("id") or ""),
+        "title": str(item.get("title") or ""),
+        "cost": int(item.get("cost") or 0),
+        "prompt": str(item.get("prompt") or ""),
+        "is_user_input_required": bool(item.get("is_user_input_required")),
+        "is_enabled": bool(item.get("is_enabled", True)),
+        "is_paused": bool(item.get("is_paused", False)),
+        "should_redemptions_skip_request_queue": bool(
+            item.get("should_redemptions_skip_request_queue", False)
+        ),
+        "is_manageable": bool(is_manageable),
+    }
 
 
 class TwitchRunner:
@@ -75,6 +91,7 @@ class TwitchRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._twitch_task: asyncio.Task | None = None
         self._twitch_client: EventSubClient | None = None
+        self._manageable_reward_ids: set[str] | None = None
         self._oauth_flow: DeviceCodeFlow | None = None
         self._token_keepalive_task: asyncio.Task | None = None
         self._auth_lock: asyncio.Lock | None = None
@@ -591,18 +608,12 @@ class TwitchRunner:
         self._publish_auth()
 
     async def list_custom_rewards(self) -> list[dict[str, Any]]:
-        """Получить кастомные награды канала через Helix (нужен channel:read:redemptions)."""
+        """Получить кастомные награды канала через Helix и отметить управляемые."""
         cfg = self.store.get()
         if not cfg.channel:
             raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
-        info = self.token_store.info(cfg.twitch_client_id)
-        if not info["authorized"]:
-            raise ValueError("Нет авторизации Twitch — войдите с Twitch в панели.")
-        groups = info.get("scope_groups") or {}
-        if not (groups.get("channel_points") or {}).get("granted"):
-            raise ValueError(
-                "Нет доступа к наградам Channel Points — разрешите доступ в настройках."
-            )
+        scopes = self._require_channel_points_access("read")
+        has_manage = "channel:manage:redemptions" in scopes
         manager = TokenManager(
             self.token_store,
             cfg.twitch_client_id,
@@ -613,30 +624,246 @@ class TwitchRunner:
         api = TwitchApi(cfg.twitch_client_id)
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
+
+        async def fetch_lists(token: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+            general = await api.list_custom_rewards(broadcaster_id, token)
+            try:
+                manageable = await api.list_custom_rewards(
+                    broadcaster_id, token, only_manageable_rewards=True
+                )
+            except HelixError as exc:
+                if exc.status_code == 403 and not has_manage:
+                    manageable = []
+                else:
+                    raise
+            return general, manageable
+
         try:
-            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
-            raw_rewards = await api.list_custom_rewards(broadcaster_id, access_token)
+            general, manageable = await fetch_lists(access_token)
         except HelixError as exc:
             if exc.status_code != 401:
                 raise
             tokens = await manager.force_refresh()
             access_token = str(tokens.get("access_token") or "")
-            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
-            raw_rewards = await api.list_custom_rewards(broadcaster_id, access_token)
-        rewards: list[dict[str, Any]] = []
-        for item in raw_rewards:
-            rewards.append(
-                {
-                    "id": str(item.get("id") or ""),
-                    "title": str(item.get("title") or ""),
-                    "cost": int(item.get("cost") or 0),
-                    "prompt": str(item.get("prompt") or ""),
-                    "is_user_input_required": bool(item.get("is_user_input_required")),
-                    "is_enabled": bool(item.get("is_enabled", True)),
-                    "is_paused": bool(item.get("is_paused", False)),
-                }
+            general, manageable = await fetch_lists(access_token)
+        manageable_ids = {
+            str(item.get("id") or "") for item in manageable if item.get("id")
+        }
+        self._manageable_reward_ids = set(manageable_ids)
+        return [
+            _public_custom_reward(item, str(item.get("id") or "") in manageable_ids)
+            for item in general
+        ]
+
+    async def create_custom_reward(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Создать награду от Client-Id приложения с обязательным вводом текста."""
+        self._require_channel_points_access("manage")
+        normalized = build_custom_reward_payload(
+            title=payload.get("title", ""),
+            cost=payload.get("cost"),
+            prompt=payload.get("prompt", ""),
+            background_color=payload.get("background_color", "#9146ff"),
+            global_cooldown_seconds=payload.get("global_cooldown_seconds", 0),
+        )
+        cfg = self.store.get()
+        if not cfg.channel:
+            raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
+        manager = TokenManager(
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
+            transport=self._auth_transport,
+            lock=self._auth_serial_lock(),
+        )
+        api = TwitchApi(cfg.twitch_client_id)
+        tokens = await manager.ensure_valid()
+        access_token = str(tokens.get("access_token") or "")
+
+        async def create(token: str) -> dict[str, Any]:
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+            return await api.create_custom_reward(broadcaster_id, token, normalized)
+
+        try:
+            created = await create(access_token)
+        except HelixError as exc:
+            if exc.status_code != 401:
+                raise
+            tokens = await manager.force_refresh()
+            access_token = str(tokens.get("access_token") or "")
+            created = await create(access_token)
+        reward_id = str(created.get("id") or "")
+        if not reward_id:
+            raise HelixError(502, "Twitch не вернул данные созданной награды")
+        if self._manageable_reward_ids is not None:
+            self._manageable_reward_ids.add(reward_id)
+        reward = _public_custom_reward(created, True)
+        reward["is_user_input_required"] = True
+        reward["should_redemptions_skip_request_queue"] = False
+        return reward
+
+    async def delete_custom_reward(self, reward_id: str) -> None:
+        """Удалить награду, созданную нашим Client-Id."""
+        self._require_channel_points_access("manage")
+        target = str(reward_id or "").strip()
+        if not target:
+            raise ValueError("Не указан ID награды.")
+        cfg = self.store.get()
+        if not cfg.channel:
+            raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
+        manager = TokenManager(
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
+            transport=self._auth_transport,
+            lock=self._auth_serial_lock(),
+        )
+        api = TwitchApi(cfg.twitch_client_id)
+        tokens = await manager.ensure_valid()
+        access_token = str(tokens.get("access_token") or "")
+
+        async def delete(token: str) -> None:
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+            await api.delete_custom_reward(broadcaster_id, target, token)
+
+        try:
+            await delete(access_token)
+        except HelixError as exc:
+            if exc.status_code != 401:
+                raise
+            tokens = await manager.force_refresh()
+            access_token = str(tokens.get("access_token") or "")
+            await delete(access_token)
+        if self._manageable_reward_ids is not None:
+            self._manageable_reward_ids.discard(target)
+
+    async def update_redemption_status(
+        self,
+        redemption_id: str,
+        reward_id: str,
+        status: str,
+    ) -> bool:
+        """Обновить статус заявки (FULFILLED/CANCELED), если это разрешено и безопасно."""
+        if status not in ("FULFILLED", "CANCELED"):
+            return False
+        target_redemption = str(redemption_id or "").strip()
+        target_reward = str(reward_id or "").strip()
+        if not target_redemption or not target_reward:
+            return False
+        cfg = self.store.get()
+        if not cfg.channel_points.enabled or cfg.channel_points.reward_id != target_reward:
+            return False
+        scopes = self._token_scopes(cfg)
+        if "channel:manage:redemptions" not in scopes:
+            return False
+        if self._manageable_reward_ids is None:
+            try:
+                await self.list_custom_rewards()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    "[баллы] не удалось проверить управляемость награды %s: %s",
+                    target_reward,
+                    exc,
+                )
+                return False
+        if target_reward not in (self._manageable_reward_ids or set()):
+            return False
+        try:
+            manager = TokenManager(
+                self.token_store,
+                cfg.twitch_client_id,
+                cfg.twitch_client_secret,
+                transport=self._auth_transport,
+                lock=self._auth_serial_lock(),
             )
-        return rewards
+            api = TwitchApi(cfg.twitch_client_id)
+            tokens = await manager.ensure_valid()
+            access_token = str(tokens.get("access_token") or "")
+
+            async def patch(token: str) -> None:
+                broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+                await api.update_redemption_status(
+                    broadcaster_id, target_reward, target_redemption, status, token
+                )
+
+            try:
+                await patch(access_token)
+            except HelixError as exc:
+                if exc.status_code != 401:
+                    raise
+                tokens = await manager.force_refresh()
+                access_token = str(tokens.get("access_token") or "")
+                await patch(access_token)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "[баллы] не удалось обновить статус заявки %s (%s): %s",
+                target_redemption,
+                status,
+                exc,
+            )
+            return False
+        self.log.info("[баллы] заявка %s отмечена %s", target_redemption, status)
+        return True
+
+    def schedule_redemption_status(
+        self,
+        redemption_id: str,
+        reward_id: str,
+        status: str,
+    ) -> None:
+        """Запланировать PATCH статуса заявки в event loop, не блокируя воркеры TTS."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self.update_redemption_status(redemption_id, reward_id, status),
+                loop,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[баллы] не удалось запланировать обновление статуса заявки: %s", exc)
+            return
+
+        def _done(done_future: Any) -> None:
+            try:
+                error = done_future.exception()
+            except Exception:  # noqa: BLE001
+                return
+            if error is not None:
+                self.log.warning("[баллы] ошибка обновления статуса заявки: %s", error)
+
+        future.add_done_callback(_done)
+
+    def _token_scopes(self, cfg: Config | None = None) -> set[str]:
+        cfg = cfg or self.store.get()
+        info = self.token_store.info(cfg.twitch_client_id)
+        if not info.get("authorized"):
+            return set()
+        return {str(scope) for scope in (info.get("scopes") or [])}
+
+    def invalidate_reward_cache(self) -> None:
+        self._manageable_reward_ids = None
+
+    def require_manage_redemptions(self) -> None:
+        self._require_channel_points_access("manage")
+
+    def _require_channel_points_access(self, level: str) -> set[str]:
+        cfg = self.store.get()
+        info = self.token_store.info(cfg.twitch_client_id)
+        if not info.get("authorized"):
+            raise ValueError("Нет авторизации Twitch — войдите с Twitch в панели.")
+        scopes = {str(scope) for scope in (info.get("scopes") or [])}
+        if level == "manage":
+            if "channel:manage:redemptions" not in scopes:
+                raise ValueError(
+                    "Нужно право channel:manage:redemptions — разрешите управление наградами."
+                )
+            return scopes
+        if not ({"channel:read:redemptions", "channel:manage:redemptions"} & scopes):
+            raise ValueError(
+                "Нет доступа к чтению наград — разрешите доступ в настройках."
+            )
+        return scopes
 
     async def _resolve_broadcaster_id(
         self,

@@ -375,6 +375,16 @@ export interface ChannelPointReward {
   is_user_input_required: boolean
   is_enabled: boolean
   is_paused: boolean
+  should_redemptions_skip_request_queue: boolean
+  is_manageable: boolean
+}
+
+export interface ChannelPointRewardCreate {
+  title: string
+  cost: number
+  prompt: string
+  background_color: string
+  global_cooldown_seconds: number
 }
 
 export interface AutostartStatus {

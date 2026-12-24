@@ -158,6 +158,7 @@ class TTSService:
             on_emergency_stop=self._request_emergency_stop,
             usage_store=self.usage_store,
             audio_cache=self.audio_cache,
+            on_redemption_status=self._on_redemption_status,
         )
 
         self._config_listeners: list[Callable[[Config, Config], None]] = []
@@ -426,6 +427,50 @@ class TTSService:
     async def channel_point_rewards(self) -> list[dict[str, Any]]:
         return await self._twitch.list_custom_rewards()
 
+    async def create_channel_point_reward(self, payload: dict[str, Any]) -> dict[str, Any]:
+        reward = await self._twitch.create_custom_reward(payload)
+        await self.apply_config(
+            {
+                "channel_points": {
+                    "reward_id": reward["id"],
+                    "reward_title": reward["title"],
+                }
+            }
+        )
+        rewards = await self._twitch.list_custom_rewards()
+        return {"reward": reward, "rewards": rewards}
+
+    async def delete_channel_point_reward(self, reward_id: str) -> dict[str, Any]:
+        target = str(reward_id or "").strip()
+        if not target:
+            raise ValueError("Не указан ID награды.")
+        self._twitch.require_manage_redemptions()
+        rewards = await self._twitch.list_custom_rewards()
+        reward = next((item for item in rewards if item.get("id") == target), None)
+        if reward is None:
+            raise ValueError("Награда не найдена — обновите список наград.")
+        if not reward.get("is_manageable"):
+            raise ValueError(
+                "Эту награду создали вручную в Twitch — удалить её из приложения нельзя."
+            )
+        await self._twitch.delete_custom_reward(target)
+        reset = self.store.get().channel_points.reward_id == target
+        if reset:
+            await self.apply_config(
+                {
+                    "channel_points": {
+                        "enabled": False,
+                        "reward_id": "",
+                        "reward_title": "",
+                    }
+                }
+            )
+        remaining = await self._twitch.list_custom_rewards()
+        return {"ok": True, "rewards": remaining, "selected_reset": reset}
+
+    def _on_redemption_status(self, redemption_id: str, reward_id: str, status: str) -> None:
+        self._twitch.schedule_redemption_status(redemption_id, reward_id, status)
+
     # ------------------------------------------------------------------ config
 
     @staticmethod
@@ -484,6 +529,7 @@ class TTSService:
         if auth_changed:
             # Активный вход был привязан к старому Client ID/Secret — сбрасываем.
             await self._cancel_oauth()
+            self._twitch.invalidate_reward_cache()
             async with self._auth_serial_lock():
                 self.publish_auth()
         channel_points_changed = old.channel_points != new.channel_points

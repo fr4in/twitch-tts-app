@@ -24,7 +24,7 @@ from .service import TTSService
 from .tts.audio import resolve_output_device
 from .tts.providers.base import ProviderError
 from .twitch.auth import AuthError, NetworkError, is_safe_verification_uri
-from .twitch.eventsub import HelixError
+from .twitch.eventsub import HelixError, build_custom_reward_payload
 from .users import VALID_LEVELS
 
 log = logging.getLogger("tts_app")
@@ -61,6 +61,51 @@ def _safe_errors(exc: ValidationError) -> list[dict[str, Any]]:
     ]
 
 
+def _reward_action_error(exc: HelixError) -> tuple[int, str]:
+    """Понятный текст ошибки Helix для создания/удаления награды."""
+    text = str(exc).lower()
+    code = int(exc.status_code or 0)
+    if code == 401:
+        if any(token in text for token in ("scope", "permission", "manage:redemptions")):
+            return (
+                403,
+                "Не хватает права channel:manage:redemptions — разрешите управление наградами.",
+            )
+        return 401, "Токен Twitch недействителен — войдите с Twitch заново."
+    if code == 403:
+        if any(token in text for token in ("scope", "permission", "manage:redemptions")):
+            return (
+                403,
+                "Не хватает права channel:manage:redemptions — разрешите управление наградами.",
+            )
+        if any(token in text for token in ("maximum", "limit", "too many", " 50")):
+            return (
+                400,
+                "Достигнут лимит 50 наград на канале — удалите лишнюю награду в Twitch.",
+            )
+        return 403, "Награды Channel Points доступны только компаньонам и партнёрам Twitch."
+    if code == 400:
+        title_conflict = "title" in text and any(
+            token in text
+            for token in ("already", "exist", "unique", "duplicate", "in use", "taken", "same")
+        )
+        if title_conflict or any(
+            token in text for token in ("same title", "already exists", "duplicate", "same name")
+        ):
+            return 400, "Награда с таким названием уже существует — выберите другое название."
+        if any(token in text for token in ("maximum", "limit", "too many", " 50")):
+            return (
+                400,
+                "Достигнут лимит 50 наград на канале — удалите лишнюю награду в Twitch.",
+            )
+        return 400, "Twitch отклонил запрос награды — проверьте название, цену и подсказку."
+    if code == 404:
+        return 404, "Награда не найдена в Twitch — возможно, она уже удалена. Обновите список."
+    if code == 0:
+        return 502, "Twitch недоступен — проверьте соединение и попробуйте ещё раз."
+    return 502, "Не удалось выполнить действие с наградой в Twitch."
+
+
 class TestVoiceBody(BaseModel):
     voice: str
     text: str = "Привет! Это проверка голоса."
@@ -78,6 +123,14 @@ class UserBody(BaseModel):
 
 class AuthStartBody(BaseModel):
     groups: list[str] = Field(default_factory=list)
+
+
+class ChannelPointRewardBody(BaseModel):
+    title: str
+    cost: int
+    prompt: str = ""
+    background_color: str = "#9146ff"
+    global_cooldown_seconds: int = 0
 
 
 class AutostartBody(BaseModel):
@@ -508,6 +561,48 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         except AuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"rewards": rewards}
+
+    @app.post("/api/channel_points/rewards")
+    async def api_channel_point_rewards_create(
+        body: ChannelPointRewardBody,
+    ) -> dict[str, Any]:
+        fields = body.model_dump()
+        try:
+            # Валидация полей до обращения к Twitch (422 вместо 400 от Helix).
+            build_custom_reward_payload(
+                title=fields["title"],
+                cost=fields["cost"],
+                prompt=fields["prompt"],
+                background_color=fields["background_color"],
+                global_cooldown_seconds=fields["global_cooldown_seconds"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            return await svc.create_channel_point_reward(fields)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except NetworkError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except HelixError as exc:
+            status_code, detail = _reward_action_error(exc)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
+
+    @app.delete("/api/channel_points/rewards/{reward_id}")
+    async def api_channel_point_rewards_delete(reward_id: str) -> dict[str, Any]:
+        try:
+            return await svc.delete_channel_point_reward(reward_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except NetworkError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except HelixError as exc:
+            status_code, detail = _reward_action_error(exc)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
 
     # ---------------------------------------------------------------- autostart
 

@@ -130,50 +130,105 @@ describe('demo api', () => {
   })
 
   it('serves channel points scopes, rewards and saved reward settings', async () => {
-    // Стартовое состояние: чат-токен есть, права на награды ещё не выданы.
+    // Стартовое состояние: чат-токен есть, озвучка выключена, прав на награды нет.
     const initialAuth = await api<AuthStatus>('/api/auth/status')
     expect(initialAuth.tokens.authorized).toBe(true)
     expect(initialAuth.tokens.scope_groups?.channel_points?.granted).toBe(false)
+    const initialConfig = await api<Config>('/api/config')
+    expect(initialConfig.channel_points).toEqual({
+      enabled: false,
+      reward_id: 'demo-tts',
+      reward_title: 'Озвучка сообщения',
+    })
+    await expect(api('/api/channel_points/rewards')).rejects.toThrow('нет доступа')
 
     const started = await api<{ flow: AuthStatus['flow']; status: AuthStatus }>('/api/auth/start', {
       method: 'POST',
       body: JSON.stringify({ groups: ['channel_points'] }),
     })
+    expect(started.status.tokens.scopes).toEqual(
+      expect.arrayContaining(['channel:read:redemptions', 'channel:manage:redemptions']),
+    )
     expect(started.status.tokens.scope_groups?.channel_points?.granted).toBe(true)
 
     const auth = await api<AuthStatus>('/api/auth/status')
     expect(auth.tokens.scope_groups?.channel_points?.granted).toBe(true)
     expect(auth.tokens.extra_scopes).toEqual([])
 
-    const config = await api<Config>('/api/config')
-    expect(config.channel_points).toEqual({
-      enabled: true,
-      reward_id: 'demo-tts',
-      reward_title: 'Озвучка сообщения',
-    })
-
     const rewards = await api<{ rewards: ChannelPointReward[] }>('/api/channel_points/rewards')
-    expect(rewards.rewards).toHaveLength(2)
-    expect(rewards.rewards.find((reward) => reward.id === 'demo-tts')?.is_user_input_required).toBe(true)
-    expect(rewards.rewards.find((reward) => reward.id === 'demo-shout')?.is_user_input_required).toBe(false)
+    expect(rewards.rewards).toHaveLength(3)
+    expect(rewards.rewards.find((reward) => reward.id === 'demo-tts')).toMatchObject({
+      is_manageable: true,
+      is_user_input_required: true,
+      should_redemptions_skip_request_queue: false,
+    })
+    expect(rewards.rewards.find((reward) => reward.id === 'demo-manual-tts')).toMatchObject({
+      is_manageable: false,
+      is_user_input_required: true,
+    })
+    expect(rewards.rewards.find((reward) => reward.id === 'demo-shout')).toMatchObject({
+      is_manageable: false,
+      is_user_input_required: false,
+    })
 
     const jobs = await api<{ jobs: Job[] }>('/api/jobs')
     expect(jobs.jobs.filter((job) => job.source === 'channel_points')).toHaveLength(1)
 
-    const patched = await api<Config>('/api/config', {
-      method: 'PATCH',
-      body: JSON.stringify({
-        channel_points: { enabled: false, reward_id: 'demo-shout', reward_title: 'Крик в эфир' },
-      }),
-    })
-    expect(patched.channel_points.enabled).toBe(false)
-    expect(patched.channel_points.reward_id).toBe('demo-shout')
-
-    await api('/api/config', {
+    const enabled = await api<Config>('/api/config', {
       method: 'PATCH',
       body: JSON.stringify({
         channel_points: { enabled: true, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
       }),
+    })
+    expect(enabled.channel_points.enabled).toBe(true)
+
+    const created = await api<{ reward: ChannelPointReward; rewards: ChannelPointReward[] }>(
+      '/api/channel_points/rewards',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          title: 'Новая награда',
+          cost: 900,
+          prompt: 'Введите текст',
+          background_color: '#112233',
+          global_cooldown_seconds: 15,
+        }),
+      },
+    )
+    expect(created.reward).toMatchObject({
+      title: 'Новая награда',
+      cost: 900,
+      is_manageable: true,
+      is_user_input_required: true,
+      should_redemptions_skip_request_queue: false,
+    })
+    expect(created.rewards).toHaveLength(4)
+    const selected = await api<Config>('/api/config')
+    expect(selected.channel_points.reward_id).toBe(created.reward.id)
+    expect(selected.channel_points.reward_title).toBe('Новая награда')
+
+    await expect(
+      api('/api/channel_points/rewards', {
+        method: 'POST',
+        body: JSON.stringify({ title: 'новая награда', cost: 100 }),
+      }),
+    ).rejects.toThrow('таким названием')
+    await expect(
+      api('/api/channel_points/rewards/demo-manual-tts', { method: 'DELETE' }),
+    ).rejects.toThrow('вручную')
+
+    const deleted = await api<{
+      ok: boolean
+      rewards: ChannelPointReward[]
+      selected_reset: boolean
+    }>(`/api/channel_points/rewards/${created.reward.id}`, { method: 'DELETE' })
+    expect(deleted.selected_reset).toBe(true)
+    expect(deleted.rewards).toHaveLength(3)
+    const afterDelete = await api<Config>('/api/config')
+    expect(afterDelete.channel_points).toEqual({
+      enabled: false,
+      reward_id: '',
+      reward_title: '',
     })
   })
 })

@@ -969,7 +969,7 @@ def _store_with_tokens(path: Path) -> TokenStore:
 
 
 def test_device_flow_requests_optional_channel_points_scope(tmp_path: Path) -> None:
-    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions"]
+    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions", "channel:manage:redemptions"]
     fake = FakeTwitch(client_id="cid", scopes=scopes, token_responses=[_ok_token()])
     store = TokenStore(tmp_path / "tokens.json")
     flow = DeviceCodeFlow(
@@ -987,11 +987,15 @@ def test_device_flow_requests_optional_channel_points_scope(tmp_path: Path) -> N
     final = asyncio.run(scenario())
     assert final["state"] == "done"
     assert fake.forms("/oauth2/device") == [
-        {"client_id": "cid", "scopes": "user:read:chat chat:read channel:read:redemptions"}
+        {
+            "client_id": "cid",
+            "scopes": "user:read:chat chat:read channel:read:redemptions channel:manage:redemptions",
+        }
     ]
     token_forms = fake.forms("/oauth2/token")
     assert token_forms and all(
-        form["scopes"] == "user:read:chat chat:read channel:read:redemptions"
+        form["scopes"]
+        == "user:read:chat chat:read channel:read:redemptions channel:manage:redemptions"
         for form in token_forms
     )
     info = store.info("cid")
@@ -1004,7 +1008,7 @@ def test_auth_api_can_request_channel_points_without_logout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions"]
+    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions", "channel:manage:redemptions"]
     fake = FakeTwitch(
         client_id=DEFAULT_TWITCH_CLIENT_ID,
         scopes=scopes,
@@ -1047,7 +1051,7 @@ def test_auth_api_can_request_channel_points_without_logout(
         assert forms == [
             {
                 "client_id": DEFAULT_TWITCH_CLIENT_ID,
-                "scopes": "user:read:chat chat:read channel:read:redemptions",
+                "scopes": "user:read:chat chat:read channel:read:redemptions channel:manage:redemptions",
             }
         ]
     svc.users.close()

@@ -117,11 +117,11 @@ const initialConfig: Config = {
   },
   updates: { auto_check: false, auto_install: false },
   hotkeys: { enabled: true, start: 'ctrl+kp_5', stop: 'ctrl+kp_6', skip: 'ctrl+kp_3' },
-  channel_points: { enabled: true, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
+  channel_points: { enabled: false, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
   max_queue: 30,
 }
 
-const DEMO_CHANNEL_POINT_REWARDS: ChannelPointReward[] = [
+let demoRewards: ChannelPointReward[] = [
   {
     id: 'demo-tts',
     title: 'Озвучка сообщения',
@@ -130,6 +130,19 @@ const DEMO_CHANNEL_POINT_REWARDS: ChannelPointReward[] = [
     is_user_input_required: true,
     is_enabled: true,
     is_paused: false,
+    should_redemptions_skip_request_queue: false,
+    is_manageable: true,
+  },
+  {
+    id: 'demo-manual-tts',
+    title: 'Вопрос в эфир',
+    cost: 750,
+    prompt: 'Введите вопрос для озвучки',
+    is_user_input_required: true,
+    is_enabled: true,
+    is_paused: false,
+    should_redemptions_skip_request_queue: false,
+    is_manageable: false,
   },
   {
     id: 'demo-shout',
@@ -139,8 +152,11 @@ const DEMO_CHANNEL_POINT_REWARDS: ChannelPointReward[] = [
     is_user_input_required: false,
     is_enabled: true,
     is_paused: false,
+    should_redemptions_skip_request_queue: false,
+    is_manageable: false,
   },
 ]
+let demoRewardSequence = 0
 
 let config: Config = clone(initialConfig)
 let demoChannelPointsGranted = false
@@ -148,10 +164,12 @@ let demoChannelPointsGranted = false
 function demoAuth(authorized = true, channelPointsGranted = demoChannelPointsGranted): AuthStatus {
   const scopes = authorized ? ['user:read:chat', 'chat:read'] : []
   if (authorized && channelPointsGranted) {
-    scopes.push('channel:read:redemptions')
+    scopes.push('channel:read:redemptions', 'channel:manage:redemptions')
   }
   const chatGranted = scopes.includes('user:read:chat') && scopes.includes('chat:read')
-  const pointsGranted = scopes.includes('channel:read:redemptions')
+  const readGranted = scopes.includes('channel:read:redemptions')
+  const manageGranted = scopes.includes('channel:manage:redemptions')
+  const pointsGranted = readGranted && manageGranted
   return {
     tokens: {
       authorized,
@@ -167,8 +185,11 @@ function demoAuth(authorized = true, channelPointsGranted = demoChannelPointsGra
           required: true,
         },
         channel_points: {
-          scopes: ['channel:read:redemptions'],
-          missing: pointsGranted ? [] : ['channel:read:redemptions'],
+          scopes: ['channel:read:redemptions', 'channel:manage:redemptions'],
+          missing: [
+            ...(readGranted ? [] : ['channel:read:redemptions']),
+            ...(manageGranted ? [] : ['channel:manage:redemptions']),
+          ],
           granted: pointsGranted,
           required: false,
         },
@@ -1024,10 +1045,10 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
     if (pathname === '/api/autostart') return reply(autostart)
     if (pathname === '/api/auth/status') return reply(auth)
     if (pathname === '/api/channel_points/rewards') {
-      if (!auth.tokens.authorized) {
-        return Promise.reject(new Error('Демо: нет авторизации Twitch'))
+      if (!auth.tokens.scopes.includes('channel:read:redemptions')) {
+        return Promise.reject(new Error('Демо: нет доступа к чтению наград Channel Points'))
       }
-      return reply({ rewards: DEMO_CHANNEL_POINT_REWARDS })
+      return reply({ rewards: demoRewards })
     }
     if (pathname === '/api/logs') {
       const limit = Math.max(1, Math.min(500, Number(params.get('limit') ?? 300)))
@@ -1060,6 +1081,49 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
     if (pathname === '/api/skip') {
       skipDemo()
       return reply({ ok: true })
+    }
+    if (pathname === '/api/channel_points/rewards' && body) {
+      if (!auth.tokens.scopes.includes('channel:manage:redemptions')) {
+        return Promise.reject(new Error('Демо: нужно разрешить управление наградами'))
+      }
+      const title = String(body.title ?? '').trim()
+      if (!title || title.length > 45) {
+        return Promise.reject(new Error('Название награды должно быть от 1 до 45 символов.'))
+      }
+      const cost = Number(body.cost)
+      if (!Number.isInteger(cost) || cost < 1 || cost > 1_000_000_000) {
+        return Promise.reject(new Error('Цена награды — целое число от 1 до 1 000 000 000 баллов.'))
+      }
+      if (demoRewards.some((reward) => reward.title.toLowerCase() === title.toLowerCase())) {
+        return Promise.reject(new Error('Награда с таким названием уже существует — выберите другое название.'))
+      }
+      const prompt = String(body.prompt ?? '').trim()
+      if (prompt.length > 200) {
+        return Promise.reject(new Error('Подсказка зрителю — не длиннее 200 символов.'))
+      }
+      demoRewardSequence += 1
+      const created: ChannelPointReward = {
+        id: `demo-reward-${demoRewardSequence}`,
+        title,
+        cost,
+        prompt,
+        is_user_input_required: true,
+        is_enabled: true,
+        is_paused: false,
+        should_redemptions_skip_request_queue: false,
+        is_manageable: true,
+      }
+      demoRewards = [...demoRewards, created]
+      config = {
+        ...config,
+        channel_points: {
+          ...config.channel_points,
+          reward_id: created.id,
+          reward_title: created.title,
+        },
+      }
+      emit('config', config)
+      return reply({ reward: created, rewards: demoRewards })
     }
     if (pathname === '/api/auth/start') {
       const groups = Array.isArray(body?.groups) ? body.groups.map((item) => String(item)) : []
@@ -1181,6 +1245,29 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
   }
 
   if (method === 'DELETE') {
+    if (pathname.startsWith('/api/channel_points/rewards/')) {
+      if (!auth.tokens.scopes.includes('channel:manage:redemptions')) {
+        return Promise.reject(new Error('Демо: нужно разрешить управление наградами'))
+      }
+      const rewardId = decodeURIComponent(pathname.slice('/api/channel_points/rewards/'.length))
+      const reward = demoRewards.find((item) => item.id === rewardId)
+      if (!reward) {
+        return Promise.reject(new Error('Награда не найдена — обновите список наград.'))
+      }
+      if (!reward.is_manageable) {
+        return Promise.reject(new Error('Эту награду создали вручную в Twitch — удалить её из приложения нельзя.'))
+      }
+      demoRewards = demoRewards.filter((item) => item.id !== rewardId)
+      const selectedReset = config.channel_points.reward_id === rewardId
+      if (selectedReset) {
+        config = {
+          ...config,
+          channel_points: { enabled: false, reward_id: '', reward_title: '' },
+        }
+        emit('config', config)
+      }
+      return reply({ ok: true, rewards: demoRewards, selected_reset: selectedReset })
+    }
     if (pathname.startsWith('/api/users/')) {
       const nick = decodeURIComponent(pathname.slice('/api/users/'.length)).toLowerCase()
       const before = users.length

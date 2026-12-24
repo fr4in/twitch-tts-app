@@ -36,7 +36,10 @@ def test_token_store_separates_required_and_extra_scopes(tmp_path: Path) -> None
     ]
     assert info["scope_groups"]["chat"]["granted"] is True
     assert info["scope_groups"]["channel_points"]["granted"] is False
-    assert info["scope_groups"]["channel_points"]["missing"] == ["channel:read:redemptions"]
+    assert info["scope_groups"]["channel_points"]["missing"] == [
+        "channel:read:redemptions",
+        "channel:manage:redemptions",
+    ]
 
     store.save(
         {
@@ -62,6 +65,8 @@ def test_token_store_separates_required_and_extra_scopes(tmp_path: Path) -> None
 
 def test_optional_channel_points_scope_keeps_token_authorized(tmp_path: Path) -> None:
     store = TokenStore(tmp_path / "tokens.json")
+    # Старый read-only токен продолжает работать для чата и чтения наград,
+    # но группа channel_points не считается полной без manage.
     store.save(
         {
             "access_token": "access",
@@ -71,10 +76,28 @@ def test_optional_channel_points_scope_keeps_token_authorized(tmp_path: Path) ->
     )
     info = store.info()
     assert info["authorized"] is True
-    assert info["scope_groups"]["channel_points"]["granted"] is True
-    assert info["scope_groups"]["channel_points"]["missing"] == []
+    assert info["scope_groups"]["channel_points"]["granted"] is False
+    assert info["scope_groups"]["channel_points"]["missing"] == ["channel:manage:redemptions"]
     # Известный опциональный скоуп не считается чужим «лишним».
     assert info["extra_scopes"] == []
+
+    store.save(
+        {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "scopes": [
+                "user:read:chat",
+                "chat:read",
+                "channel:read:redemptions",
+                "channel:manage:redemptions",
+            ],
+        }
+    )
+    full = store.info()
+    assert full["authorized"] is True
+    assert full["scope_groups"]["channel_points"]["granted"] is True
+    assert full["scope_groups"]["channel_points"]["missing"] == []
+    assert full["extra_scopes"] == []
 
 
 def test_scope_group_helpers() -> None:
@@ -85,6 +108,7 @@ def test_scope_group_helpers() -> None:
         "user:read:chat",
         "chat:read",
         "channel:read:redemptions",
+        "channel:manage:redemptions",
     ]
     assert requested_scopes() == REQUIRED_SCOPES
     with pytest.raises(ValueError, match="Неизвестная группа"):

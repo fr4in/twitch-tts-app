@@ -51,7 +51,7 @@
     <div class="mb-3 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2">
         <h2 class="text-sm font-semibold text-zinc-200">Активная очередь</h2>
-        <span class="chip chip-amber">{active.length}</span>
+        <span class="chip {active.length === 0 ? 'chip-gray' : 'chip-amber'}">{active.length}</span>
       </div>
       <button type="button" class="btn btn-outline btn-sm" onclick={() => app.skip()} disabled={active.length === 0}>
         <SkipForward size={14} /> Пропустить всё

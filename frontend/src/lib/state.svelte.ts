@@ -5,6 +5,7 @@ import type {
   AutostartStatus,
   CacheSettings,
   ChannelPointReward,
+  ChannelPointRewardCreate,
   Config,
   Device,
   FallbackSettings,
@@ -506,6 +507,29 @@ class AppState {
     return response.rewards
   }
 
+  async createChannelPointReward(
+    payload: ChannelPointRewardCreate,
+  ): Promise<{ reward: ChannelPointReward; rewards: ChannelPointReward[] }> {
+    const response = await api<{ reward: ChannelPointReward; rewards: ChannelPointReward[] }>(
+      '/api/channel_points/rewards',
+      { method: 'POST', body: JSON.stringify(payload) },
+    )
+    await this.refreshConfig()
+    return response
+  }
+
+  async deleteChannelPointReward(
+    rewardId: string,
+  ): Promise<{ ok: boolean; rewards: ChannelPointReward[]; selected_reset: boolean }> {
+    const response = await api<{
+      ok: boolean
+      rewards: ChannelPointReward[]
+      selected_reset: boolean
+    }>(`/api/channel_points/rewards/${encodeURIComponent(rewardId)}`, { method: 'DELETE' })
+    await this.refreshConfig()
+    return response
+  }
+
   async startBot(): Promise<void> {
     this.busyAction = 'start'
     try {
@@ -552,7 +576,7 @@ class AppState {
       if (response.flow?.state === 'waiting') {
         this.toast('Открыл Twitch — подтвердите код, показанный в панели', 'info')
       } else if (groups?.includes('channel_points')) {
-        this.toast('Доступ к наградам Channel Points выдан', 'success')
+        this.toast('Доступ к управлению наградами выдан', 'success')
       }
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')

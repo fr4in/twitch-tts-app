@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 from collections import OrderedDict
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -25,6 +26,11 @@ EVENTSUB_URL = "wss://eventsub.wss.twitch.tv/ws"
 HELIX_BASE = "https://api.twitch.tv/helix"
 MAX_DEDUP = 2000
 MAX_RECONNECTS_WITHOUT_WELCOME = 5
+REWARD_TITLE_MAX = 45
+REWARD_COST_MAX = 1_000_000_000
+REWARD_PROMPT_MAX = 200
+REWARD_COOLDOWN_MAX = 86_400
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 log = logging.getLogger("tts_app")
 
@@ -33,6 +39,81 @@ class HelixError(RuntimeError):
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _helix_error_detail(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        text = ": ".join(
+            part
+            for part in (
+                str(payload.get("error") or "").strip(),
+                str(payload.get("message") or "").strip(),
+            )
+            if part
+        )
+        if text:
+            return text[:400]
+    return (response.text or "")[:300]
+
+
+def build_custom_reward_payload(
+    *,
+    title: str,
+    cost: Any,
+    prompt: str = "",
+    background_color: str = "#9146ff",
+    global_cooldown_seconds: Any = 0,
+) -> dict[str, Any]:
+    """Проверить поля создания награды и собрать тело запроса Helix."""
+    clean_title = str(title or "").strip()
+    if not 1 <= len(clean_title) <= REWARD_TITLE_MAX:
+        raise ValueError(
+            f"Название награды должно быть от 1 до {REWARD_TITLE_MAX} символов."
+        )
+    if isinstance(cost, bool):
+        raise ValueError("Цена награды — целое число от 1 до 1 000 000 000 баллов.")
+    try:
+        cost_value = int(cost)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Цена награды — целое число от 1 до 1 000 000 000 баллов."
+        ) from exc
+    if not 1 <= cost_value <= REWARD_COST_MAX:
+        raise ValueError("Цена награды — целое число от 1 до 1 000 000 000 баллов.")
+    clean_prompt = str(prompt or "").strip()
+    if len(clean_prompt) > REWARD_PROMPT_MAX:
+        raise ValueError(f"Подсказка зрителю — не длиннее {REWARD_PROMPT_MAX} символов.")
+    color = str(background_color or "#9146ff").strip() or "#9146ff"
+    if not _HEX_COLOR_RE.fullmatch(color):
+        raise ValueError("Цвет фона должен быть в формате #RRGGBB.")
+    if isinstance(global_cooldown_seconds, bool):
+        raise ValueError(f"Кулдаун — целое число от 0 до {REWARD_COOLDOWN_MAX} секунд.")
+    try:
+        cooldown = int(global_cooldown_seconds or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Кулдаун — целое число от 0 до {REWARD_COOLDOWN_MAX} секунд."
+        ) from exc
+    if not 0 <= cooldown <= REWARD_COOLDOWN_MAX:
+        raise ValueError(f"Кулдаун — целое число от 0 до {REWARD_COOLDOWN_MAX} секунд.")
+    payload: dict[str, Any] = {
+        "title": clean_title,
+        "cost": cost_value,
+        "background_color": color,
+        "is_enabled": True,
+        "is_user_input_required": True,
+        "should_redemptions_skip_request_queue": False,
+        "is_global_cooldown_enabled": cooldown > 0,
+    }
+    if clean_prompt:
+        payload["prompt"] = clean_prompt
+    if cooldown > 0:
+        payload["global_cooldown_seconds"] = cooldown
+    return payload
 
 
 def _validate_reconnect_url(url: str) -> str:
@@ -63,9 +144,22 @@ async def _open_ws(url: str, **kwargs: Any):
 
 
 class TwitchApi:
-    def __init__(self, client_id: str, timeout: float = 15.0):
+    def __init__(
+        self,
+        client_id: str,
+        timeout: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         self.client_id = client_id or ""
         self.timeout = timeout
+        self.transport = transport
+
+    def _client(self) -> httpx.AsyncClient:
+        if self.transport is not None:
+            return httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport, trust_env=False
+            )
+        return httpx.AsyncClient(timeout=self.timeout)
 
     def _headers(self, access_token: str) -> dict[str, str]:
         return {
@@ -75,7 +169,7 @@ class TwitchApi:
 
     async def get_user_by_login(self, login: str, access_token: str) -> dict[str, Any] | None:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._client() as client:
                 response = await client.get(
                     f"{HELIX_BASE}/users",
                     params={"login": login},
@@ -84,7 +178,10 @@ class TwitchApi:
         except httpx.HTTPError as exc:
             raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
         if response.status_code >= 400:
-            raise HelixError(response.status_code, f"Helix users {response.status_code}: {response.text[:200]}")
+            raise HelixError(
+                response.status_code,
+                f"Helix users {response.status_code}: {_helix_error_detail(response)}",
+            )
         data = response.json().get("data") or []
         return data[0] if data else None
 
@@ -103,7 +200,7 @@ class TwitchApi:
             "transport": {"method": "websocket", "session_id": session_id},
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._client() as client:
                 response = await client.post(
                     f"{HELIX_BASE}/eventsub/subscriptions",
                     json=payload,
@@ -114,7 +211,7 @@ class TwitchApi:
         if response.status_code >= 400:
             raise HelixError(
                 response.status_code,
-                f"Helix eventsub {response.status_code}: {response.text[:300]}",
+                f"Helix eventsub {response.status_code}: {_helix_error_detail(response)}",
             )
         return response.json()
 
@@ -122,12 +219,17 @@ class TwitchApi:
         self,
         broadcaster_id: str,
         access_token: str,
+        *,
+        only_manageable_rewards: bool = False,
     ) -> list[dict[str, Any]]:
+        params = {"broadcaster_id": broadcaster_id}
+        if only_manageable_rewards:
+            params["only_manageable_rewards"] = "true"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._client() as client:
                 response = await client.get(
                     f"{HELIX_BASE}/channel_points/custom_rewards",
-                    params={"broadcaster_id": broadcaster_id},
+                    params=params,
                     headers=self._headers(access_token),
                 )
         except httpx.HTTPError as exc:
@@ -135,13 +237,94 @@ class TwitchApi:
         if response.status_code >= 400:
             raise HelixError(
                 response.status_code,
-                f"Helix custom_rewards {response.status_code}: {response.text[:300]}",
+                f"Helix custom_rewards {response.status_code}: {_helix_error_detail(response)}",
             )
         try:
             data = response.json().get("data") or []
         except Exception:
             data = []
         return [item for item in data if isinstance(item, dict)]
+
+    async def create_custom_reward(
+        self,
+        broadcaster_id: str,
+        access_token: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            async with self._client() as client:
+                response = await client.post(
+                    f"{HELIX_BASE}/channel_points/custom_rewards",
+                    params={"broadcaster_id": broadcaster_id},
+                    json=payload,
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(
+                response.status_code,
+                f"Helix custom_rewards create {response.status_code}: {_helix_error_detail(response)}",
+            )
+        try:
+            data = response.json().get("data") or []
+        except Exception:
+            data = []
+        return data[0] if data and isinstance(data[0], dict) else {}
+
+    async def delete_custom_reward(
+        self,
+        broadcaster_id: str,
+        reward_id: str,
+        access_token: str,
+    ) -> None:
+        try:
+            async with self._client() as client:
+                response = await client.delete(
+                    f"{HELIX_BASE}/channel_points/custom_rewards",
+                    params={"broadcaster_id": broadcaster_id, "id": reward_id},
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(
+                response.status_code,
+                f"Helix custom_rewards delete {response.status_code}: {_helix_error_detail(response)}",
+            )
+
+    async def update_redemption_status(
+        self,
+        broadcaster_id: str,
+        reward_id: str,
+        redemption_id: str,
+        status: str,
+        access_token: str,
+    ) -> dict[str, Any]:
+        try:
+            async with self._client() as client:
+                response = await client.patch(
+                    f"{HELIX_BASE}/channel_points/custom_rewards/redemptions",
+                    params={
+                        "broadcaster_id": broadcaster_id,
+                        "reward_id": reward_id,
+                        "id": redemption_id,
+                    },
+                    json={"status": status},
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(
+                response.status_code,
+                "Helix custom_rewards redemption "
+                f"{response.status_code}: {_helix_error_detail(response)}",
+            )
+        try:
+            return response.json()
+        except Exception:
+            return {}
 
 
 class EventSubClient:

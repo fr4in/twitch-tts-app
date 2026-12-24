@@ -39,7 +39,7 @@ REQUIRED_SCOPES = ["user:read:chat", "chat:read"]
 # Опциональные группы запрашиваются только при необходимости. Старый токен
 # без них остаётся полностью рабочим для чата.
 OPTIONAL_SCOPE_GROUPS: dict[str, tuple[str, ...]] = {
-    "channel_points": ("channel:read:redemptions",),
+    "channel_points": ("channel:read:redemptions", "channel:manage:redemptions"),
 }
 SCOPE_GROUPS: dict[str, tuple[str, ...]] = {
     "chat": tuple(REQUIRED_SCOPES),

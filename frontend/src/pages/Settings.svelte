@@ -145,6 +145,16 @@
   const flowFailed = $derived(auth?.flow?.state === 'failed')
   const requiredScopes = $derived(auth?.tokens.required_scopes ?? ['user:read:chat'])
   const extraScopes = $derived(auth?.tokens.extra_scopes ?? [])
+  const tokenScopes = $derived(auth?.tokens.scopes ?? [])
+  const channelPointsScopeStatus = $derived(
+    tokenScopes.includes('channel:manage:redemptions')
+      ? tokenScopes.includes('channel:read:redemptions')
+        ? '+ награды'
+        : '+ управление наградами'
+      : tokenScopes.includes('channel:read:redemptions')
+        ? '+ награды (чтение)'
+        : '',
+  )
   const defaultClientId = $derived(auth?.default_client_id || '')
   const savedSecretExists = $derived(Boolean(draft.twitch_client_secret_set) && !clearClientSecret)
   const effectiveMode = $derived(draft.twitch_client_secret || savedSecretExists ? 'confidential' : 'public')
@@ -1024,6 +1034,9 @@
               </p>
               <p class="text-[11.5px] text-zinc-500">
                 Нужные права: <span class="mono">{requiredScopes.join(', ') || '—'}</span>
+                {#if channelPointsScopeStatus}
+                  <span class="text-zinc-400"> · {channelPointsScopeStatus}</span>
+                {/if}
                 · {auth.client_mode === 'confidential' ? 'своё приложение (конфиденциальный клиент)' : 'публичное приложение'}
               </p>
               {#if extraScopes.length > 0}

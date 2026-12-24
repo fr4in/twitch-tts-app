@@ -318,6 +318,7 @@ class TtsPipeline:
         on_emergency_stop: Callable[[str], None],
         usage_store: CharUsageStore | None = None,
         audio_cache: AudioCache | None = None,
+        on_redemption_status: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.registry = registry
@@ -331,6 +332,7 @@ class TtsPipeline:
         self._publish_status = publish_status
         self._publish_jobs = publish_jobs
         self._on_emergency_stop = on_emergency_stop
+        self._on_redemption_status = on_redemption_status
 
         self.state = PipelineState()
         self.gen_queue: queue.Queue = queue.Queue()
@@ -342,6 +344,8 @@ class TtsPipeline:
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
         self._recent_redemptions: OrderedDict[str, bool] = OrderedDict()
+        self._redemption_lock = threading.Lock()
+        self._pending_redemptions: dict[str, tuple[str, str]] = {}
         self._chat_lock = threading.Lock()
         self._fast_chat_times: deque[float] = deque()
         self._fast_chat_log = _ThrottledLog()
@@ -550,8 +554,10 @@ class TtsPipeline:
 
     def _skip_job(self, job_id: str, reason: str, *, publish: bool = True) -> bool:
         changed = self.state.mark_skipped(job_id, reason)
-        if changed and publish:
-            self._publish_jobs()
+        if changed:
+            self._finish_redemption(job_id, "CANCELED")
+            if publish:
+                self._publish_jobs()
         return changed
 
     def queue_status(self, now: float | None = None) -> dict[str, Any]:
@@ -778,6 +784,30 @@ class TtsPipeline:
         self._publish_jobs()
         self._publish_status()
 
+    def _notify_redemption_status(
+        self,
+        redemption_id: str,
+        reward_id: str,
+        status: str,
+    ) -> None:
+        callback = self._on_redemption_status
+        if callback is None:
+            return
+        try:
+            callback(redemption_id, reward_id, status)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                "[баллы] не удалось запланировать обновление статуса заявки %s: %s",
+                redemption_id,
+                exc,
+            )
+
+    def _finish_redemption(self, job_id: str, status: str) -> None:
+        with self._redemption_lock:
+            pending = self._pending_redemptions.pop(job_id, None)
+        if pending is not None:
+            self._notify_redemption_status(pending[0], pending[1], status)
+
     def handle_channel_points_redemption(self, event: dict[str, Any]) -> None:
         """Озвучить текст из награды Channel Points (Channel Points — платная награда зрителя)."""
         if not isinstance(event, dict):
@@ -809,6 +839,7 @@ class TtsPipeline:
         text = str(event.get("user_input") or "")
         reward_title = str(reward.get("title") or cfg.channel_points.reward_title or "награда")
         if not text.strip():
+            self._notify_redemption_status(redemption_id, reward_id, "CANCELED")
             self.log.info(
                 "[баллы] %s: пустой текст награды «%s» — пропущено",
                 nick,
@@ -847,6 +878,7 @@ class TtsPipeline:
                 "Пустой текст награды" if decision.reason == "empty" else "Награда пропущена"
             )
             self.stats["skipped"] += 1
+            self._notify_redemption_status(redemption_id, reward_id, "CANCELED")
             self.log.info(
                 "[баллы] %s: награда «%s» пропущена — %s",
                 nick,
@@ -870,6 +902,7 @@ class TtsPipeline:
         if pending >= effective_limit:
             self.stats["skipped"] += 1
             message = f"Очередь переполнена ({effective_limit})"
+            self._notify_redemption_status(redemption_id, reward_id, "CANCELED")
             self.log.info(
                 "[баллы] %s: %s — награда «%s» пропущена",
                 nick,
@@ -921,6 +954,8 @@ class TtsPipeline:
             "updated_at": event_time,
         }
         self.state.add_job(job_id, entry, cancel_event)
+        with self._redemption_lock:
+            self._pending_redemptions[job_id] = (redemption_id, reward_id)
         self.stats["accepted"] += 1
         self.gen_queue.put(job)
         self._publish_jobs()
@@ -928,6 +963,11 @@ class TtsPipeline:
 
     def _update_job(self, job_id: str, **fields: Any) -> None:
         if self.state.update_job(job_id, fields):
+            status = fields.get("status")
+            if status == "done":
+                self._finish_redemption(job_id, "FULFILLED")
+            elif status == "error":
+                self._finish_redemption(job_id, "CANCELED")
             self._publish_jobs()
 
     def jobs_snapshot(self) -> list[dict[str, Any]]:
@@ -1410,6 +1450,7 @@ class TtsPipeline:
         for job_id in set(active_ids) | set(drained):
             if self.state.mark_skipped(job_id, reason):
                 skipped += 1
+                self._finish_redemption(job_id, "CANCELED")
         if active_ids or drained:
             self.stats["skipped"] += skipped
             if announce:

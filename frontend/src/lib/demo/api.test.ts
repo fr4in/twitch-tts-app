@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import type { AuthStatus, Config, Status, UserEntry } from '../types'
+import type {
+  AuthStatus,
+  CacheSettings,
+  Config,
+  FallbackSettings,
+  ProviderInfo,
+  ProvidersResponse,
+  Status,
+  UserEntry,
+} from '../types'
 import { api, subscribeEvents } from './api'
 
 describe('demo api', () => {
@@ -73,5 +82,48 @@ describe('demo api', () => {
     expect(stopped.running).toBe(false)
     await api('/api/users/newviewer', { method: 'DELETE' })
     subscription.close()
+  })
+
+  it('serves provider limits, usage, cache and free fallback voices', async () => {
+    const snapshot = await api<ProvidersResponse>('/api/tts/providers')
+    expect(snapshot.cache).toEqual({
+      enabled: false,
+      max_entries: 128,
+      max_bytes: 20 * 1024 * 1024,
+      max_text_chars: 160,
+    })
+    expect(snapshot.free_voices.some((voice) => voice.alias === 'edge_svetlana')).toBe(true)
+    const fish = snapshot.providers.find((provider) => provider.id === 'fish')
+    expect(fish?.character_billed).toBe(true)
+    expect(fish?.monthly_char_limit).toBe(50000)
+    expect(fish?.usage?.chars).toBeGreaterThan(0)
+
+    const patched = await api<ProviderInfo>('/api/tts/providers/fish', {
+      method: 'PATCH',
+      body: JSON.stringify({ monthly_char_limit: 100000 }),
+    })
+    expect(patched.monthly_char_limit).toBe(100000)
+    expect(patched.usage?.limit).toBe(100000)
+
+    const cacheOn = await api<CacheSettings>('/api/tts/cache', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true }),
+    })
+    expect(cacheOn.enabled).toBe(true)
+    const fallback = await api<FallbackSettings>('/api/tts/fallback', {
+      method: 'PATCH',
+      body: JSON.stringify({ to_local: true, voice: 'edge_svetlana' }),
+    })
+    expect(fallback.voice).toBe('edge_svetlana')
+
+    await api('/api/tts/cache', { method: 'PATCH', body: JSON.stringify({ enabled: false }) })
+    await api('/api/tts/providers/fish', {
+      method: 'PATCH',
+      body: JSON.stringify({ monthly_char_limit: 50000 }),
+    })
+    await api('/api/tts/fallback', {
+      method: 'PATCH',
+      body: JSON.stringify({ to_local: true, voice: '' }),
+    })
   })
 })

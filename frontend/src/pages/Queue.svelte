@@ -74,7 +74,7 @@
                 <span class="text-[13px] font-semibold text-zinc-100">{job.display_name || job.nick}</span>
                 <span class="chip chip-purple">{voiceLabel(voices, job.voice)}</span>
                 {#if job.fallback_from && job.fallback_voice}
-                  <span class="chip chip-amber" title={job.fallback_error || ''}>резерв: {voiceLabel(voices, job.fallback_voice)}</span>
+                  <span class="chip chip-amber" title={job.fallback_reason === 'limit' ? 'Лимит символов' : (job.fallback_error || '')}>резерв: {voiceLabel(voices, job.fallback_voice)}</span>
                 {/if}
                 {#if job.timings}
                   <span
@@ -139,8 +139,12 @@
                     <p class="mt-0.5 truncate text-[11.5px] text-rose-300" title={job.error}>{job.error}</p>
                   {/if}
                   {#if job.fallback_from && job.fallback_voice}
-                    <p class="mt-0.5 truncate text-[11.5px] text-amber-300/80" title={job.fallback_error || ''}>
-                      Резерв: {voiceLabel(voices, job.fallback_voice)} (облачный {job.fallback_from} не ответил)
+                    <p class="mt-0.5 truncate text-[11.5px] text-amber-300/80" title={job.fallback_reason === 'limit' ? 'Лимит символов' : (job.fallback_error || '')}>
+                      {#if job.fallback_reason === 'limit'}
+                        Резерв по лимиту: {voiceLabel(voices, job.fallback_voice)} (лимит символов для {voiceLabel(voices, job.fallback_from)})
+                      {:else}
+                        Резерв: {voiceLabel(voices, job.fallback_voice)} (облачный {job.fallback_from} не ответил)
+                      {/if}
                     </p>
                   {/if}
                 </td>

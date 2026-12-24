@@ -3,6 +3,7 @@ import { formatMs, queueWaitMs, timingsBreakdown } from './format'
 import type {
   AuthStatus,
   AutostartStatus,
+  CacheSettings,
   Config,
   Device,
   FallbackSettings,
@@ -48,6 +49,13 @@ class AppState {
   updatePromptVersion = $state<string | null>(null)
   fallback = $state<FallbackSettings>({ to_local: true, voice: '' })
   localVoices = $state<LocalVoiceOption[]>([])
+  freeVoices = $state<LocalVoiceOption[]>([])
+  cache = $state<CacheSettings>({
+    enabled: false,
+    max_entries: 128,
+    max_bytes: 20 * 1024 * 1024,
+    max_text_chars: 160,
+  })
   page = $state<PageId>('overview')
   settingsSection = $state<SettingsSection>('chat')
   sseConnected = $state(false)
@@ -329,6 +337,8 @@ class AppState {
       this.providers = data.providers
       this.fallback = data.fallback
       this.localVoices = data.local_voices
+      this.freeVoices = data.free_voices ?? data.local_voices
+      if (data.cache) this.cache = data.cache
     } catch {
       /* ignore */
     }
@@ -431,6 +441,14 @@ class AppState {
       method: 'PATCH',
       body: JSON.stringify(patch),
     })
+  }
+
+  async updateCache(enabled: boolean): Promise<CacheSettings> {
+    this.cache = await api<CacheSettings>('/api/tts/cache', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    })
+    return this.cache
   }
 
   async addFishVoice(name: string, voiceId: string): Promise<ProviderInfo> {

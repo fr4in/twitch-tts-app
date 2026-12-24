@@ -1,11 +1,13 @@
 import type {
   AuthStatus,
   AutostartStatus,
+  CacheSettings,
   Config,
   Device,
   FallbackSettings,
   Job,
   JobTextSegment,
+  LocalVoiceOption,
   LogItem,
   ModelsStatus,
   ProviderInfo,
@@ -173,6 +175,9 @@ function makeProvider(
     model_editable: false,
     voice_editable: false,
     experimental: false,
+    character_billed: false,
+    monthly_char_limit: 0,
+    usage: null,
     model: '',
     models: [],
     region: '',
@@ -208,6 +213,19 @@ let providers: ProviderInfo[] = [
       status_text: 'Готов (демо)',
       has_key: true,
       requires_key: true,
+      character_billed: true,
+      monthly_char_limit: 50000,
+      usage: {
+        month: new Date().toISOString().slice(0, 7),
+        provider_id: 'fish',
+        chars: 12840,
+        limit: 50000,
+        percent: 25.7,
+        remaining: 37160,
+        over_limit: false,
+        warned_80: false,
+        warned_100: false,
+      },
       model: 's3-pro-free',
       models: [
         { id: 's3-pro-free', label: 'Fish Audio S3 Pro Free', note: 'демо-модель' },
@@ -278,6 +296,12 @@ let providers: ProviderInfo[] = [
 ]
 
 let fallback: FallbackSettings = { to_local: true, voice: '' }
+let cache: CacheSettings = {
+  enabled: false,
+  max_entries: 128,
+  max_bytes: 20 * 1024 * 1024,
+  max_text_chars: 160,
+}
 let users: UserEntry[] = [
   { nick: 'viewer', level: 'whitelist', voice: 'irina', speak_nick: true, no_command: false, blocked: false },
   { nick: 'streamfan', level: 'all', voice: null, speak_nick: false, no_command: true, blocked: false },
@@ -759,12 +783,46 @@ function deepMerge<T extends Record<string, unknown>>(base: T, patch: Record<str
   return result as T
 }
 
+function freeVoices(): LocalVoiceOption[] {
+  const voices: LocalVoiceOption[] = LOCAL_VOICES.map((voice) => ({
+    alias: voice.alias,
+    label: voice.label,
+  }))
+  const edge = providers.find((item) => item.id === 'edge')
+  if (edge?.enabled && edge.configured) {
+    const seen = new Set(voices.map((voice) => voice.alias))
+    for (const voice of edge.voices) {
+      if (seen.has(voice.alias)) continue
+      voices.push({ alias: voice.alias, label: `Edge TTS · ${voice.name}` })
+    }
+  }
+  return voices
+}
+
 function patchProvider(id: string, patch: Record<string, unknown>): ProviderInfo {
   let provider = providers.find((item) => item.id === id)
   if (!provider) throw new Error(`Демо: провайдер ${id} не найден`)
   const next = { ...provider } as ProviderInfo & Record<string, unknown>
   for (const key of ['enabled', 'model', 'region', 'language', 'folder_id']) {
     if (key in patch) next[key] = patch[key]
+  }
+  if ('monthly_char_limit' in patch) {
+    const limit = Number(patch.monthly_char_limit)
+    if (!Number.isFinite(limit) || limit < 0) {
+      throw new Error('Демо: лимит символов должен быть целым числом >= 0')
+    }
+    next.monthly_char_limit = Math.trunc(limit)
+    if (next.usage) {
+      const used = next.usage.chars
+      const nextLimit = next.monthly_char_limit
+      next.usage = {
+        ...next.usage,
+        limit: nextLimit,
+        percent: nextLimit > 0 ? Math.round((used / nextLimit) * 1000) / 10 : null,
+        remaining: nextLimit > 0 ? Math.max(0, nextLimit - used) : null,
+        over_limit: nextLimit > 0 && used >= nextLimit,
+      }
+    }
   }
   if ('enabled' in patch) {
     next.enabled = Boolean(patch.enabled)
@@ -802,8 +860,13 @@ function fishVoicesFromState(): ProviderInfo {
 function updateFallback(patch: Partial<FallbackSettings>): FallbackSettings {
   fallback = { ...fallback, ...patch }
   if (fallback.voice) {
-    const local = LOCAL_VOICES.find((voice) => voice.alias === fallback.voice)
-    if (!local) throw new Error('Демо: локальный голос недоступен')
+    const available = freeVoices().some((voice) => voice.alias === fallback.voice)
+    if (!available) {
+      if (fallback.voice.startsWith('edge_')) {
+        throw new Error('Демо: голос Edge недоступен')
+      }
+      throw new Error('Демо: локальный голос недоступен')
+    }
   }
   return fallback
 }
@@ -904,10 +967,13 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
         providers,
         fallback,
         local_voices: LOCAL_VOICES.map((voice) => ({ alias: voice.alias, label: voice.label })),
+        free_voices: freeVoices(),
+        cache,
       }
       return reply(response)
     }
     if (pathname === '/api/tts/fallback') return reply(fallback)
+    if (pathname === '/api/tts/cache') return reply(cache)
     if (pathname === '/api/updates') return reply(updates)
   }
 
@@ -1018,6 +1084,11 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
       }
       emit('providers', providers)
       return reply(fallback)
+    }
+    if (pathname === '/api/tts/cache' && body) {
+      cache = { ...cache, enabled: Boolean(body.enabled) }
+      emit('providers', providers)
+      return reply(cache)
     }
     if (pathname.startsWith('/api/tts/providers/') && pathname.includes('/voices/')) {
       const provider = fishVoicesFromState()

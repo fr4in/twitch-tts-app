@@ -112,6 +112,7 @@ export interface Job {
   fallback_from?: string | null
   fallback_voice?: string | null
   fallback_error?: string | null
+  fallback_reason?: string | null
   engine?: string | null
   timings?: JobTimings | null
   duration_ms?: number | null
@@ -234,6 +235,18 @@ export interface FishLibraryEntry {
   unavailable_at?: number | null
 }
 
+export interface ProviderUsage {
+  month: string
+  provider_id: string
+  chars: number
+  limit: number
+  percent: number | null
+  remaining: number | null
+  over_limit: boolean
+  warned_80: boolean
+  warned_100: boolean
+}
+
 export interface ProviderInfo {
   id: string
   name: string
@@ -250,6 +263,9 @@ export interface ProviderInfo {
   model_editable: boolean
   voice_editable: boolean
   experimental: boolean
+  character_billed: boolean
+  monthly_char_limit: number
+  usage?: ProviderUsage | null
   model: string
   models: ProviderModel[]
   region: string
@@ -279,10 +295,19 @@ export interface LocalVoiceOption {
   label: string
 }
 
+export interface CacheSettings {
+  enabled: boolean
+  max_entries: number
+  max_bytes: number
+  max_text_chars: number
+}
+
 export interface ProvidersResponse {
   providers: ProviderInfo[]
   fallback: FallbackSettings
   local_voices: LocalVoiceOption[]
+  free_voices: LocalVoiceOption[]
+  cache: CacheSettings
 }
 
 export interface UserEntry {

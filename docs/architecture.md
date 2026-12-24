@@ -51,8 +51,10 @@ flowchart LR
 | `tts_app/chat_filters.py` | Чистые фильтры допуска: reply/упоминания, вырезание смайлов и стоп-слов с сегментами `spoken` для зачёркивания в UI, повторы слов/смайлов и фраз подряд, одинаковые сообщения подряд (`ChatFilterState`) |
 | `tts_app/emote_catalog.py` | Фоновый кэш кодов сторонних смайлов канала из публичных API 7TV, BTTV и FFZ; ошибки сети не ломают фильтрацию смайлов Twitch |
 | `tts_app/users.py` | SQLite-хранилище пользователей: whitelist, персональный голос, `no_command`, запрет озвучки (`blocked`), `first-seen`, недавние чаттеры для подсказок ников |
+| `tts_app/usage.py` | Месячный счётчик символов облачных TTS в SQLite (`cloud_char_usage`): расход по провайдерам, флаги порогов 80%/100%, сверка при смене лимита |
 | `tts_app/tts/registry.py` | Каталог локальных и облачных голосов, выбор fallback-голоса |
 | `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
+| `tts_app/tts/audio_cache.py` | In-memory LRU-кэш коротких фраз (128 записей / ~20 МБ, по умолчанию выключен): сырой PCM до `audio_fx`, ключ с параметрами запроса |
 | `tts_app/tts/providers/` | Облачные TTS-провайдеры и экспериментальный `local_tts` (OpenAI-совместимый `/v1/audio/speech`), `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
 | `tts_app/twitch/auth.py` | Device Code Flow, хранение/обновление/ротация токенов, классификация ошибок OAuth |
 | `tts_app/twitch/eventsub.py` | EventSub WebSocket: подписка `channel.chat.message`, keepalive, итеративный reconnect, дедупликация |
@@ -84,7 +86,7 @@ flowchart LR
 | `data/api_token` | Локальный API-токен (DPAPI) |
 | `data/tokens.json` | Токены Twitch (DPAPI), при повреждении уходит в `*.broken-*` |
 | `data/cloud_tts.json` | Настройки облачных провайдеров и ключи (DPAPI), при повреждении уходит в `*.broken-*` |
-| `data/tts.db` | SQLite: пользователи, whitelist, персональные голоса, запрет озвучки |
+| `data/tts.db` | SQLite: пользователи, whitelist, персональные голоса, запрет озвучки, месячный расход символов облачных TTS (`cloud_char_usage`) |
 | `data/fish_voices.json`, `data/cloud_voices.json` | Локальные библиотеки голосов/кэш каталогов |
 | `models/` | Локальные ONNX-модели Supertonic 3 / Piper (в git и релиз не входят) |
 | `logs/` | Логи приложения (с маскированием секретов) |
@@ -100,7 +102,7 @@ flowchart LR
 | Состояние | `GET /api/status`, `GET /api/jobs`, `GET /api/logs`, `GET /api/config`, `PATCH /api/config` |
 | Бот и очередь | `POST /api/bot/start`, `POST /api/bot/stop`, `POST /api/skip`, `POST /api/window/show` |
 | Голоса и аудио | `GET /api/voices`, `POST /api/voices/test`, `GET /api/audio/devices` (выбор устройства — через `PATCH /api/config`, поле `audio`) |
-| Облачные TTS | `GET /api/tts/providers`, `PATCH /api/tts/providers/{id}`, `POST .../check`, `POST .../refresh-voices`, `PATCH /api/tts/fallback`, `POST/PATCH/DELETE /api/tts/providers/fish/voices/...` |
+| Облачные TTS | `GET /api/tts/providers`, `PATCH /api/tts/providers/{id}`, `POST .../check`, `POST .../refresh-voices`, `PATCH /api/tts/fallback`, `PATCH /api/tts/cache`, `POST/PATCH/DELETE /api/tts/providers/fish/voices/...` |
 | Пользователи | `GET/POST /api/users`, `DELETE /api/users/{nick}`, `GET /api/chatters` (недавние ники из чата для подсказок) |
 | Авторизация | `GET /api/auth/status`, `POST /api/auth/start`, `POST /api/auth/cancel`, `POST /api/auth/logout` |
 | Обновления | `GET /api/updates`, `POST /api/updates/check`, `POST /api/updates/download`, `POST /api/updates/install`, `POST /api/updates/dismiss` |

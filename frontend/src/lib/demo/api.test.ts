@@ -95,7 +95,7 @@ describe('demo api', () => {
     expect(snapshot.free_voices.some((voice) => voice.alias === 'edge_svetlana')).toBe(true)
     const fish = snapshot.providers.find((provider) => provider.id === 'fish')
     expect(fish?.character_billed).toBe(true)
-    expect(fish?.monthly_char_limit).toBe(50000)
+    expect(fish?.monthly_char_limit).toBe(0)
     expect(fish?.usage?.chars).toBeGreaterThan(0)
 
     const patched = await api<ProviderInfo>('/api/tts/providers/fish', {
@@ -119,7 +119,7 @@ describe('demo api', () => {
     await api('/api/tts/cache', { method: 'PATCH', body: JSON.stringify({ enabled: false }) })
     await api('/api/tts/providers/fish', {
       method: 'PATCH',
-      body: JSON.stringify({ monthly_char_limit: 50000 }),
+      body: JSON.stringify({ monthly_char_limit: 0 }),
     })
     await api('/api/tts/fallback', {
       method: 'PATCH',

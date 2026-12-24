@@ -20,6 +20,7 @@
   let keyDrafts = $state<Record<string, string>>({})
   let busy = $state<Record<string, string>>({})
   let cacheBusy = $state(false)
+  let limitOpen = $state<Record<string, boolean>>({})
 
   onMount(() => {
     if (app.providers.length === 0) void app.refreshProviders()
@@ -94,6 +95,10 @@
     } finally {
       setBusy(provider.id, null)
     }
+  }
+
+  function toggleLimit(providerId: string): void {
+    limitOpen = { ...limitOpen, [providerId]: !limitOpen[providerId] }
   }
 
   async function saveLimit(provider: ProviderInfo, raw: string): Promise<void> {
@@ -376,55 +381,81 @@
       </div>
 
       {#if provider.character_billed}
-        <div class="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,220px)_1fr] sm:items-end">
-            <div>
-              <label class="label mb-1.5 block" for={`limit-${provider.id}`}>Лимит символов в месяц</label>
-              <input
-                id={`limit-${provider.id}`}
-                class="input mono"
-                type="number"
-                min="0"
-                step="1000"
-                value={provider.monthly_char_limit}
-                placeholder="0 — без лимита"
-                disabled={isBusy(provider.id)}
-                onchange={(event) => saveLimit(provider, event.currentTarget.value)}
-              />
+        <div class="mt-3">
+          {#if provider.monthly_char_limit > 0 && provider.usage}
+            <div class="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+              <div class="flex flex-wrap items-baseline justify-between gap-2 text-[11.5px] text-zinc-400">
+                <span>
+                  Лимит символов за {provider.usage.month}:
+                  <span class="mono text-zinc-200">{provider.usage.chars}</span>
+                  из <span class="mono text-zinc-200">{provider.usage.limit}</span>
+                  ({provider.usage.percent ?? 0}%)
+                </span>
+                {#if provider.usage.warned_100}
+                  <span class="text-amber-300">100% достигнуто</span>
+                {:else if provider.usage.warned_80}
+                  <span class="text-amber-300">80% пройдено</span>
+                {/if}
+              </div>
+              <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+                <div
+                  class="h-full rounded-full {provider.usage.over_limit ? 'bg-amber-400' : 'bg-[#9146ff]'}"
+                  style={`width: ${Math.min(100, provider.usage.percent ?? 0)}%`}
+                ></div>
+              </div>
             </div>
-            <div class="min-w-0 text-[11.5px] text-zinc-400">
-              {#if provider.usage}
-                <div class="flex flex-wrap items-baseline justify-between gap-2">
-                  <span>
-                    За {provider.usage.month}: <span class="mono text-zinc-200">{provider.usage.chars}</span>
-                    {#if provider.usage.limit > 0}
-                      из <span class="mono text-zinc-200">{provider.usage.limit}</span> ({provider.usage.percent ?? 0}%)
-                    {:else}
-                      символов
-                    {/if}
-                  </span>
-                  {#if provider.usage.warned_100}
-                    <span class="text-amber-300">100% достигнуто</span>
-                  {:else if provider.usage.warned_80}
-                    <span class="text-amber-300">80% пройдено</span>
+          {/if}
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={isBusy(provider.id)}
+              aria-expanded={Boolean(limitOpen[provider.id])}
+              onclick={() => toggleLimit(provider.id)}
+            >
+              {#if limitOpen[provider.id]}
+                Скрыть лимит
+              {:else if provider.monthly_char_limit > 0}
+                Изменить лимит символов
+              {:else}
+                Задать лимит символов
+              {/if}
+            </button>
+            {#if provider.monthly_char_limit === 0}
+              <span class="text-[11px] text-zinc-500">Лимит не задан</span>
+            {/if}
+          </div>
+          {#if limitOpen[provider.id]}
+            <div class="mt-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,220px)_1fr] sm:items-end">
+                <div>
+                  <label class="label mb-1.5 block" for={`limit-${provider.id}`}>Лимит символов в месяц</label>
+                  <input
+                    id={`limit-${provider.id}`}
+                    class="input mono"
+                    type="number"
+                    min="0"
+                    step="1000"
+                    value={provider.monthly_char_limit}
+                    placeholder="0 — без лимита"
+                    disabled={isBusy(provider.id)}
+                    onchange={(event) => saveLimit(provider, event.currentTarget.value)}
+                  />
+                </div>
+                <div class="min-w-0 text-[11.5px] text-zinc-400">
+                  {#if provider.usage}
+                    За {provider.usage.month} израсходовано
+                    <span class="mono text-zinc-200">{provider.usage.chars}</span> символов.
+                  {:else}
+                    Счётчик символов за текущий месяц.
                   {/if}
                 </div>
-                {#if provider.usage.limit > 0}
-                  <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                    <div
-                      class="h-full rounded-full {provider.usage.over_limit ? 'bg-amber-400' : 'bg-[#9146ff]'}"
-                      style={`width: ${Math.min(100, provider.usage.percent ?? 0)}%`}
-                    ></div>
-                  </div>
-                {/if}
-              {:else}
-                <span>Счётчик символов за текущий месяц.</span>
-              {/if}
+              </div>
               <p class="mt-1.5 text-[10.5px] text-zinc-500">
                 0 — без лимита. На 80% — предупреждение в лог, на 100% — переход на бесплатный голос, если включён автопереход.
               </p>
             </div>
-          </div>
+          {/if}
         </div>
       {/if}
 

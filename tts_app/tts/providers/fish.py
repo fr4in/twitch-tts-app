@@ -462,6 +462,8 @@ class FishProvider(CloudProvider):
         display_name: str,
         settings: dict[str, Any],
         stop_event: threading.Event,
+        *,
+        timings: dict[str, float] | None = None,
     ) -> bytes | None:
         """Сырой PCM от Fish (без авто-очистки). None — запрос прерван."""
         body: dict[str, Any] = {
@@ -483,45 +485,73 @@ class FishProvider(CloudProvider):
             connect=5.0, read=self.header_timeout, write=5.0, pool=5.0
         )
         deadline = time.monotonic() + self.total_timeout
+        started = time.perf_counter()
         chunks: list[bytes] = []
+        headers_ms = 0.0
+        first_chunk_ms: float | None = None
+        stream_ms: float | None = None
+        finalize_ms = 0.0
+        client: httpx.Client | None = None
+        reader_thread: threading.Thread | None = None
         try:
-            with httpx.Client(
-                timeout=header_timeout, transport=self._transport, follow_redirects=False
-            ) as client:
-                with client.stream("POST", url, headers=headers, json=body) as response:
-                    if response.status_code != 200:
-                        data = response.read()
-                        result = HttpResult(status=response.status_code, content=data)
-                        message = self._error_for_voice(display_name, voice_id, result)
-                        missing = self._is_missing_voice(voice_id, result)
-                        if missing:
-                            self._mark_unavailable(voice_id, message)
-                        error = self.note_failure(message, unavailable=missing)
-                        error.status = response.status_code
-                        retry_after = response.headers.get("Retry-After")
-                        if retry_after:
-                            error.retry_after = retry_after
-                        raise error
+            # Общий keep-alive клиент: без нового DNS/TLS-соединения на каждую фразу.
+            client = self._acquire_client()
+            with client.stream(
+                "POST", url, headers=headers, json=body, timeout=header_timeout
+            ) as response:
+                headers_ms = (time.perf_counter() - started) * 1000.0
+                if response.status_code != 200:
+                    data = response.read()
+                    result = HttpResult(status=response.status_code, content=data)
+                    message = self._error_for_voice(display_name, voice_id, result)
+                    missing = self._is_missing_voice(voice_id, result)
+                    if missing:
+                        self._mark_unavailable(voice_id, message)
+                    error = self.note_failure(message, unavailable=missing)
+                    error.status = response.status_code
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        error.retry_after = retry_after
+                    raise error
 
-                    events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+                events: "queue.Queue[tuple[str, Any]]" = queue.Queue()
 
-                    def _reader() -> None:
-                        try:
-                            for chunk in response.iter_bytes():
-                                if chunk:
-                                    events.put(("data", chunk))
-                            events.put(("end", None))
-                        except BaseException as exc:  # noqa: BLE001
-                            events.put(("error", exc))
+                def _reader() -> None:
+                    try:
+                        for chunk in response.iter_bytes():
+                            if chunk:
+                                events.put(("data", chunk))
+                        events.put(("end", None))
+                    except BaseException as exc:  # noqa: BLE001
+                        events.put(("error", exc))
 
-                    threading.Thread(target=_reader, name="fish-stream", daemon=True).start()
-                    got_any = False
-                    received_bytes = 0
-                    wait_until: float | None = None
-                    while True:
-                        if stop_event.is_set():
-                            response.close()
-                            return None
+                reader_thread = threading.Thread(
+                    target=_reader, name="fish-stream", daemon=True
+                )
+                reader_thread.start()
+                got_any = False
+                received_bytes = 0
+                wait_until: float | None = None
+                while True:
+                    if stop_event.is_set():
+                        response.close()
+                        return None
+                    now = time.monotonic()
+                    if now >= deadline:
+                        response.close()
+                        raise self.note_failure(
+                            f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
+                            "запрос прерван"
+                        )
+                    if wait_until is None:
+                        wait = self.first_chunk_timeout if not got_any else self.stall_timeout
+                        wait_until = now + wait
+                    slice_timeout = max(0.0, min(wait_until, deadline) - now)
+                    try:
+                        kind, payload = events.get(
+                            timeout=min(slice_timeout, EVENT_POLL_INTERVAL)
+                        )
+                    except queue.Empty:
                         now = time.monotonic()
                         if now >= deadline:
                             response.close()
@@ -529,66 +559,80 @@ class FishProvider(CloudProvider):
                                 f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
                                 "запрос прерван"
                             )
-                        if wait_until is None:
-                            wait = self.first_chunk_timeout if not got_any else self.stall_timeout
-                            wait_until = now + wait
-                        slice_timeout = max(0.0, min(wait_until, deadline) - now)
-                        try:
-                            kind, payload = events.get(
-                                timeout=min(slice_timeout, EVENT_POLL_INTERVAL)
+                        if now < wait_until:
+                            continue
+                        response.close()
+                        if got_any:
+                            message = (
+                                "Fish Audio замолчал после "
+                                f"{pcm_duration_text(sum(len(c) for c in chunks))} с — "
+                                f"пауза в потоке больше {self.stall_timeout:g} с"
                             )
-                        except queue.Empty:
-                            now = time.monotonic()
-                            if now >= deadline:
-                                response.close()
-                                raise self.note_failure(
-                                    f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
-                                    "запрос прерван"
-                                )
-                            if now < wait_until:
-                                continue
-                            response.close()
-                            if got_any:
-                                message = (
-                                    "Fish Audio замолчал после "
-                                    f"{pcm_duration_text(sum(len(c) for c in chunks))} с — "
-                                    f"пауза в потоке больше {self.stall_timeout:g} с"
-                                )
-                            else:
-                                message = (
-                                    f"Fish Audio не начал говорить за {self.first_chunk_timeout:g} с"
-                                )
-                            raise self.note_failure(message)
-                        wait_until = None
-                        if kind == "data":
-                            received_bytes += len(payload)
-                            if received_bytes > MAX_AUDIO_BYTES:
-                                response.close()
-                                raise self.note_failure(
-                                    "Fish Audio вернул слишком большой ответ (>20 МБ) — запрос прерван"
-                                )
-                            chunks.append(payload)
-                            got_any = True
-                        elif kind == "end":
-                            break
                         else:
-                            if isinstance(payload, httpx.TimeoutException):
-                                raise self.note_failure("Fish Audio замолчал, не прислав остаток фразы")
-                            raise self.note_failure(
-                                f"Fish Audio: поток оборвался: {self._scrub(str(payload))[:160]}"
+                            message = (
+                                f"Fish Audio не начал говорить за {self.first_chunk_timeout:g} с"
                             )
+                        raise self.note_failure(message)
+                    wait_until = None
+                    if kind == "data":
+                        if first_chunk_ms is None:
+                            first_chunk_ms = (time.perf_counter() - started) * 1000.0
+                        received_bytes += len(payload)
+                        if received_bytes > MAX_AUDIO_BYTES:
+                            response.close()
+                            raise self.note_failure(
+                                "Fish Audio вернул слишком большой ответ (>20 МБ) — запрос прерван"
+                            )
+                        chunks.append(payload)
+                        got_any = True
+                    elif kind == "end":
+                        stream_ms = (time.perf_counter() - started) * 1000.0
+                        break
+                    else:
+                        if isinstance(payload, httpx.TimeoutException):
+                            raise self.note_failure(
+                                "Fish Audio замолчал, не прислав остаток фразы"
+                            )
+                        raise self.note_failure(
+                            f"Fish Audio: поток оборвался: {self._scrub(str(payload))[:160]}"
+                        )
         except ProviderError:
             raise
         except httpx.TimeoutException:
             raise self.note_failure("Fish Audio не ответил вовремя") from None
         except httpx.HTTPError as exc:
             raise self.note_failure(f"Fish Audio недоступен: {self._scrub(str(exc))[:160]}") from None
+        finally:
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=0.1)
+            if client is not None:
+                self._release_client()
         if stop_event.is_set():
             return None
         try:
-            return self.finish_pcm(b"".join(chunks), "Fish Audio")
+            finalize_started = time.perf_counter()
+            finished = self.finish_pcm(b"".join(chunks), "Fish Audio")
+            finalize_ms = (time.perf_counter() - finalize_started) * 1000.0
         except ProviderError as exc:
             raise self.note_failure(str(exc)) from None
+        if timings is not None:
+            end_ms = (
+                stream_ms
+                if stream_ms is not None
+                else (time.perf_counter() - started) * 1000.0
+            )
+            timings.update(
+                {
+                    "headers_ms": round(headers_ms, 1),
+                    "first_chunk_ms": round(
+                        first_chunk_ms if first_chunk_ms is not None else end_ms, 1
+                    ),
+                    "stream_ms": round(end_ms, 1),
+                    "finalize_ms": round(finalize_ms, 1),
+                    "request_ms": round(end_ms, 1),
+                }
+            )
+        return finished
 
     def calibrate_voice(
         self,
@@ -681,9 +725,13 @@ class FishProvider(CloudProvider):
         entry = self._find_entry_by_id(voice_id)
         settings = dict(entry["settings"]) if entry else dict(DEFAULT_SETTINGS)
         display_name = entry["name"] if entry else (voice_id or "по умолчанию")
-        raw = self._request_pcm(text, voice_id, display_name, settings, stop_event)
+        timings: dict[str, float] = {}
+        raw = self._request_pcm(
+            text, voice_id, display_name, settings, stop_event, timings=timings
+        )
         if raw is None:
             return
+        cleanup_started = time.perf_counter()
         if entry is not None:
             if entry.get("unavailable"):
                 entry["unavailable"] = False
@@ -699,5 +747,24 @@ class FishProvider(CloudProvider):
         cleaned = process_pcm(raw, profile)
         if not cleaned:
             cleaned = raw
+        cleanup_ms = (time.perf_counter() - cleanup_started) * 1000.0
+        if timings:
+            timings["cleanup_ms"] = round(cleanup_ms, 1)
+            total_ms = (
+                float(timings.get("request_ms", 0.0))
+                + float(timings.get("finalize_ms", 0.0))
+                + cleanup_ms
+            )
+            log.info(
+                "[fish] %s: заголовки %d мс · первый чанк %d мс · поток %d мс · "
+                "финализация %d мс · чистка %d мс · всего %d мс",
+                display_name,
+                round(float(timings.get("headers_ms", 0.0))),
+                round(float(timings.get("first_chunk_ms", 0.0))),
+                round(float(timings.get("stream_ms", 0.0))),
+                round(float(timings.get("finalize_ms", 0.0))),
+                round(cleanup_ms),
+                round(total_ms),
+            )
         self.record_success()
         yield cleaned

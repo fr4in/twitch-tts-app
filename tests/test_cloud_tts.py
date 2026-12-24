@@ -256,6 +256,56 @@ def test_fish_synthesize_request_and_pcm(tmp_path: Path) -> None:
     assert seen["body"]["latency"] == "balanced"
 
 
+def test_fish_reuses_http_client_and_logs_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tts_app.tts.providers.fish as fish_module
+
+    pcm = make_pcm(0.25)
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(model="s3-pro-free"))
+    provider.add_voice("Вася", FISH_ID)
+    created = []
+    original_new = provider._new_client
+
+    def make_client():
+        client = original_new()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(provider, "_new_client", make_client)
+    messages: list[str] = []
+
+    class _Log:
+        def info(self, message: str, *args) -> None:
+            messages.append(message % args if args else message)
+
+        def warning(self, message: str, *args) -> None:
+            return None
+
+    monkeypatch.setattr(fish_module, "log", _Log())
+
+    for _ in range(2):
+        out = b"".join(provider.synthesize("Привет", FISH_ID, threading.Event()))
+        assert out
+    assert len(calls) == 2
+    assert len(created) == 1
+    fish_logs = [message for message in messages if message.startswith("[fish]")]
+    assert len(fish_logs) == 2
+    assert all(
+        token in fish_logs[0]
+        for token in ("заголовки", "первый чанк", "поток", "финализация", "чистка", "всего")
+    )
+    provider.close()
+    assert created[0].is_closed
+
+
 def test_fish_cache_params_track_voice_settings(tmp_path: Path) -> None:
     provider = FishProvider(tmp_path)
     provider.configure(enabled())

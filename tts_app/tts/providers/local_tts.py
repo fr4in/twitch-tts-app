@@ -9,10 +9,12 @@
 from __future__ import annotations
 
 import io
+import re
 import threading
 from typing import Any, Iterator
 from urllib.parse import urlsplit, urlunsplit
 
+from ...chat_filters import strip_unicode_emojis
 from ..audio_utils import OUTPUT_RATE, float_to_pcm16_mono
 from .base import (
     CloudProvider,
@@ -230,9 +232,12 @@ class LocalTtsProvider(CloudProvider):
         if voice is None:
             raise self.note_failure(f"{self.display_name}: нет такого голоса: {voice_id}")
         base = normalize_base_url(self.base_url)
+        speech_text = re.sub(r"\s+", " ", strip_unicode_emojis(text)).strip()
+        if not speech_text:
+            return
         body = {
             "model": self.model,
-            "input": text,
+            "input": speech_text,
             "voice": voice.voice_id,
             "response_format": "wav",
         }

@@ -757,6 +757,45 @@ def test_local_tts_optional_key_and_errors(tmp_path: Path) -> None:
     assert broken.stats["failed"] == 1
 
 
+def test_local_tts_strips_emojis_and_collapses_spaces(tmp_path: Path) -> None:
+    pcm = make_pcm(0.2)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=make_wav(pcm))
+
+    provider = LocalTtsProvider(tmp_path, make_transport(handler))
+    provider.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="demo", voice="v")
+    )
+    text = "  Привет 👋😄\t  мир! 👨‍👩‍👧 1️⃣ ❤️  "
+    out = b"".join(provider.synthesize(text, "v", __import__("threading").Event()))
+    assert out
+    assert json.loads(seen[-1].content)["input"] == "Привет мир!"
+    assert provider.stats["spoken"] == 1
+
+
+@pytest.mark.parametrize("text", ["👋😄", "  \n\t ", "👨‍👩‍👧 1️⃣ ❤️"])
+def test_local_tts_emoji_only_skips_without_request_or_failure(
+    tmp_path: Path, text: str
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        raise AssertionError("HTTP-запрос не должен отправляться")
+
+    provider = LocalTtsProvider(tmp_path, make_transport(handler))
+    provider.configure(
+        ProviderSettings(enabled=True, base_url="http://127.0.0.1:8001", model="demo", voice="v")
+    )
+    assert list(provider.synthesize(text, "v", __import__("threading").Event())) == []
+    assert seen == []
+    assert provider.stats == {"spoken": 0, "failed": 0}
+    assert provider.failures == []
+
+
 def test_local_tts_decodes_mp3_response(tmp_path: Path) -> None:
     import soundfile as sf
 
@@ -990,6 +1029,76 @@ def _chat_event(text: str, message_id: str) -> dict:
         "message": {"text": text, "fragments": []},
         "badges": [{"set_id": "broadcaster", "id": "1", "info": ""}],
     }
+
+
+def test_service_skips_emoji_only_local_tts_without_fallback(tmp_path: Path) -> None:
+    from tts_app.config import Config, ConfigStore
+    from tts_app.events import EventBus
+    from tts_app.service import TTSService
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=make_wav(make_pcm(0.2)))
+
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(
+        Config(
+            auto_start=False,
+            channel="testchan",
+            default_voice="natasha",
+            audio={"output": "overlay", "device": None},
+        )
+    )
+    cloud_store = CloudTtsStore(tmp_path / "cloud_tts.json")
+    cloud_store.update_provider(
+        "local_tts",
+        {
+            "enabled": True,
+            "base_url": "http://127.0.0.1:8001",
+            "model": "demo",
+            "voice": "ru_voice",
+        },
+    )
+    cloud_store.update_fallback({"fallback_to_local": True, "fallback_voice": "natasha"})
+    svc = TTSService(
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "tts.db",
+        tokens_path=tmp_path / "tokens.json",
+        logs_dir=tmp_path / "logs",
+        legacy_users_path=tmp_path / "missing.json",
+        bus=EventBus(),
+        data_dir=tmp_path,
+        http_transport=make_transport(handler),
+        cloud_store=cloud_store,
+    )
+
+    async def scenario() -> None:
+        await svc.startup()
+        try:
+            svc.handle_chat_event(_chat_event("!tts local_tts_ru_voice 👋😄", "msg-emoji-only"))
+            deadline = time.time() + 10.0
+            job = None
+            while time.time() < deadline:
+                job = next(
+                    (j for j in svc.jobs_snapshot() if j["id"] == "msg-emoji-only"), None
+                )
+                if job and job["status"] == "skipped":
+                    break
+                time.sleep(0.05)
+            assert job is not None and job["status"] == "skipped", job
+            assert job.get("skip_reason") == "Синтез не дал звука"
+            assert not job.get("fallback_from")
+            assert not job.get("fallback_voice")
+            assert svc.stats["errors"] == 0
+            assert seen == []
+            provider = svc.registry.get_provider("local_tts")
+            assert provider.stats == {"spoken": 0, "failed": 0}
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(scenario())
 
 
 @requires_models

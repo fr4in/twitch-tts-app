@@ -54,7 +54,13 @@ export interface Config {
   special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
   all_messages: { enabled: boolean }
   fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number; max_backlog_sec: number }
-  channel_points: { enabled: boolean; reward_id: string; reward_title: string }
+  channel_points: {
+    enabled: boolean
+    reward_id: string
+    reward_title: string
+    skip_repeated_token: boolean
+    skip_consecutive_repeats: boolean
+  }
   updates: { auto_check: boolean; auto_install: boolean }
   hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
   max_queue: number

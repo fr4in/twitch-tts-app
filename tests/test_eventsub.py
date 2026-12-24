@@ -394,6 +394,17 @@ def test_eventsub_routes_redemptions_with_dedup_and_reward_filter(
                     "event": {"chatter_user_login": "viewer", "message": {"text": "!tts дубль"}},
                 },
             },
+            {
+                "metadata": {"message_type": "notification", "message_id": "echo-1"},
+                "payload": {
+                    "subscription": {"type": "channel.chat.message"},
+                    "event": {
+                        "chatter_user_login": "viewer",
+                        "message": {"text": "дубль награды из чата"},
+                        "channel_points_custom_reward_id": "reward-1",
+                    },
+                },
+            },
             _points_notification(
                 {
                     "id": "redemption-1",

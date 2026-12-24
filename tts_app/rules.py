@@ -289,7 +289,12 @@ def evaluate_message(
             text_segments=tts_segments,
         )
 
-    if filters.skip_repeated_token:
+    skip_repeated_token = (
+        cfg.channel_points.skip_repeated_token
+        if channel_points
+        else filters.skip_repeated_token
+    )
+    if skip_repeated_token:
         block = find_repeated_block(tts_text)
         if block is not None and block.count >= filters.repeat_token_limit:
             times = plural_ru(block.count, "раз", "раза", "раз")
@@ -311,7 +316,12 @@ def evaluate_message(
                 text_segments=tts_segments if dropped_tokens else [],
             )
 
-    if filters.skip_consecutive_repeats and filter_state is not None:
+    skip_consecutive = (
+        cfg.channel_points.skip_consecutive_repeats
+        if channel_points
+        else filters.skip_consecutive_repeats
+    )
+    if skip_consecutive and filter_state is not None:
         normalized = normalize_message_text(tts_text)
         count = filter_state.observe(
             nick, normalized, now, float(filters.repeat_window_sec)

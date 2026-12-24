@@ -480,6 +480,18 @@ class EventSubClient:
                         continue
                     event = payload.get("event") or {}
                     if sub_type == "channel.chat.message":
+                        # Награда с текстом приходит и как обычное chat message
+                        # с channel_points_custom_reward_id. Не передаём этот
+                        # дубль в чат — его обработает только on_redemption.
+                        chat_reward_id = str(
+                            event.get("channel_points_custom_reward_id") or ""
+                        ).strip()
+                        if (
+                            chat_reward_id
+                            and self.channel_points_reward_id
+                            and chat_reward_id == self.channel_points_reward_id
+                        ):
+                            continue
                         try:
                             self.on_chat(event)
                         except Exception as exc:  # noqa: BLE001

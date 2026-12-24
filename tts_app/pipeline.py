@@ -628,6 +628,14 @@ class TtsPipeline:
         received_at: float | None = None,
     ) -> None:
         cfg = self.store.get()
+        # Twitch дублирует кастомную награду с вводом текста ещё и как
+        # channel.chat.message с channel_points_custom_reward_id. Озвучиваем
+        # только событие редимпа, иначе один ввод создаёт две записи.
+        if isinstance(event, dict):
+            chat_reward_id = str(event.get("channel_points_custom_reward_id") or "").strip()
+            selected_reward_id = str(cfg.channel_points.reward_id or "").strip()
+            if chat_reward_id and selected_reward_id and chat_reward_id == selected_reward_id:
+                return
         msg = parse_chat_event(event, cfg.channel)
         if msg is None:
             return

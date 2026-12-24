@@ -117,7 +117,13 @@ const initialConfig: Config = {
   },
   updates: { auto_check: false, auto_install: false },
   hotkeys: { enabled: true, start: 'ctrl+kp_5', stop: 'ctrl+kp_6', skip: 'ctrl+kp_3' },
-  channel_points: { enabled: false, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
+  channel_points: {
+    enabled: false,
+    reward_id: 'demo-tts',
+    reward_title: 'Озвучка сообщения',
+    skip_repeated_token: true,
+    skip_consecutive_repeats: true,
+  },
   max_queue: 30,
 }
 
@@ -1262,7 +1268,12 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
       if (selectedReset) {
         config = {
           ...config,
-          channel_points: { enabled: false, reward_id: '', reward_title: '' },
+          channel_points: {
+            ...config.channel_points,
+            enabled: false,
+            reward_id: '',
+            reward_title: '',
+          },
         }
         emit('config', config)
       }

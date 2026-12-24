@@ -532,7 +532,13 @@ class TTSService:
             self._twitch.invalidate_reward_cache()
             async with self._auth_serial_lock():
                 self.publish_auth()
-        channel_points_changed = old.channel_points != new.channel_points
+        old_cp = old.channel_points
+        new_cp = new.channel_points
+        channel_points_changed = (
+            old_cp.enabled != new_cp.enabled
+            or old_cp.reward_id != new_cp.reward_id
+            or old_cp.reward_title != new_cp.reward_title
+        )
         connection_changed = old.channel != new.channel or auth_changed or channel_points_changed
         if channel_points_changed and self._bot_running():
             self.log.info("[настройки] параметры наград Channel Points изменены — переподключаю EventSub")

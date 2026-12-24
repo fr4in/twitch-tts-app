@@ -91,6 +91,8 @@ class ChannelPointsConfig(BaseModel):
     enabled: bool = False
     reward_id: str = ""
     reward_title: str = ""
+    skip_repeated_token: bool = True
+    skip_consecutive_repeats: bool = True
 
     @field_validator("reward_id")
     @classmethod

@@ -139,6 +139,8 @@ describe('demo api', () => {
       enabled: false,
       reward_id: 'demo-tts',
       reward_title: 'Озвучка сообщения',
+      skip_repeated_token: true,
+      skip_consecutive_repeats: true,
     })
     await expect(api('/api/channel_points/rewards')).rejects.toThrow('нет доступа')
 
@@ -229,6 +231,17 @@ describe('demo api', () => {
       enabled: false,
       reward_id: '',
       reward_title: '',
+      skip_repeated_token: true,
+      skip_consecutive_repeats: true,
     })
+
+    const repeatOff = await api<Config>('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        channel_points: { skip_repeated_token: false, skip_consecutive_repeats: false },
+      }),
+    })
+    expect(repeatOff.channel_points.skip_repeated_token).toBe(false)
+    expect(repeatOff.channel_points.skip_consecutive_repeats).toBe(false)
   })
 })

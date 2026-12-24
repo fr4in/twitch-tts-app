@@ -278,6 +278,8 @@ def test_config_channel_points_defaults_and_validation() -> None:
     assert defaults.channel_points.enabled is False
     assert defaults.channel_points.reward_id == ""
     assert defaults.channel_points.reward_title == ""
+    assert defaults.channel_points.skip_repeated_token is True
+    assert defaults.channel_points.skip_consecutive_repeats is True
 
     loaded = Config.model_validate(
         {
@@ -445,6 +447,173 @@ def test_redemption_bypasses_command_roles_cooldown_and_fast_chat(tmp_path: Path
         svc.store.update({"channel_points": {"enabled": False}})
         svc._twitch._on_twitch_redemption_event(_redemption("red-6", "выключено"))
         assert svc.gen_queue.qsize() == 0
+    finally:
+        svc.users.close()
+
+
+def test_chat_echo_of_selected_reward_is_not_processed_twice(tmp_path: Path) -> None:
+    svc = _make_service(
+        tmp_path,
+        all_messages={"enabled": True},
+        allow_roles={"all": True},
+        fast_chat={"enabled": False},
+        chat_filters={
+            "skip_consecutive_repeats": True,
+            "repeat_message_limit": 2,
+            "repeat_window_sec": 30,
+        },
+    )
+    calls: list[tuple[str, str, str]] = []
+    svc._twitch.schedule_redemption_status = lambda rid, rew, st: calls.append((rid, rew, st))  # type: ignore[method-assign]
+    try:
+        # Twitch дублирует ввод награды как chat message с custom reward id.
+        svc.handle_chat_event(
+            {
+                "message_id": "chat-echo-1",
+                "chatter_user_login": "viewer",
+                "chatter_user_name": "Viewer",
+                "message": {"text": "уникальный текст", "fragments": []},
+                "badges": [],
+                "channel_points_custom_reward_id": "reward-1",
+            }
+        )
+        assert svc.gen_queue.qsize() == 0
+        assert svc.jobs_snapshot() == []
+
+        # Сам редимп с тем же уникальным текстом проходит один раз и не считается повтором.
+        svc.handle_channel_points_redemption(_redemption("red-unique", "уникальный текст"))
+        assert svc.gen_queue.qsize() == 1
+        job = svc.gen_queue.get_nowait()
+        assert job.id == "redemption-red-unique"
+        entries = svc.jobs_snapshot()
+        assert [item["id"] for item in entries] == ["redemption-red-unique"]
+        assert entries[0]["skip_reason"] is None
+        assert calls == []
+
+        # Чат с другим reward id (не выбранная награда) обрабатывается как обычное сообщение.
+        svc.handle_chat_event(
+            {
+                "message_id": "chat-other-reward",
+                "chatter_user_login": "viewer2",
+                "chatter_user_name": "Viewer2",
+                "message": {"text": "другое сообщение", "fragments": []},
+                "badges": [],
+                "channel_points_custom_reward_id": "other-reward",
+            }
+        )
+        assert svc.gen_queue.qsize() == 1
+    finally:
+        svc.users.close()
+
+
+def test_reward_repeat_filters_follow_reward_toggles(tmp_path: Path) -> None:
+    def make_service(folder: str, *, skip_token: bool, skip_messages: bool) -> TTSService:
+        base = tmp_path / folder
+        base.mkdir(parents=True, exist_ok=True)
+        return _make_service(
+            base,
+            channel_points={
+                "enabled": True,
+                "reward_id": "reward-1",
+                "reward_title": "Озвучка сообщения",
+                "skip_repeated_token": skip_token,
+                "skip_consecutive_repeats": skip_messages,
+            },
+            chat_filters={
+                "skip_consecutive_repeats": True,
+                "repeat_message_limit": 2,
+                "repeat_window_sec": 30,
+            },
+            allow_roles={"all": True},
+            fast_chat={"enabled": False},
+        )
+
+    svc_on = make_service("on", skip_token=True, skip_messages=True)
+    calls_on: list[tuple[str, str, str]] = []
+    svc_on._twitch.schedule_redemption_status = lambda rid, rew, st: calls_on.append((rid, rew, st))  # type: ignore[method-assign]
+    try:
+        svc_on.handle_channel_points_redemption(_redemption("red-1", "уникальный"))
+        svc_on.handle_channel_points_redemption(_redemption("red-2", "уникальный"))
+        svc_on.handle_channel_points_redemption(_redemption("red-3", "слово слово слово"))
+        assert svc_on.gen_queue.qsize() == 1
+        assert calls_on == [
+            ("red-2", "reward-1", "CANCELED"),
+            ("red-3", "reward-1", "CANCELED"),
+        ]
+        skipped = {item["id"]: item["skip_reason"] for item in svc_on.jobs_snapshot()}
+        assert "Повтор сообщения подряд" in skipped["redemption-red-2"]
+        assert "Повтор слова" in skipped["redemption-red-3"]
+    finally:
+        svc_on.users.close()
+
+    svc_off = make_service("off", skip_token=False, skip_messages=False)
+    calls_off: list[tuple[str, str, str]] = []
+    svc_off._twitch.schedule_redemption_status = lambda rid, rew, st: calls_off.append((rid, rew, st))  # type: ignore[method-assign]
+    try:
+        svc_off.handle_channel_points_redemption(_redemption("red-4", "слово слово слово"))
+        svc_off.handle_channel_points_redemption(_redemption("red-5", "повтор"))
+        svc_off.handle_channel_points_redemption(_redemption("red-6", "повтор"))
+        assert svc_off.gen_queue.qsize() == 3
+        assert calls_off == []
+        job = svc_off.gen_queue.get_nowait()
+        svc_off._update_job(job.id, status="done")
+        assert calls_off == [(job.id.removeprefix("redemption-"), "reward-1", "FULFILLED")]
+
+        # Награда с выключенными тумблерами не засоряет состояние повторов чата.
+        svc_off.handle_chat_event(
+            {
+                "message_id": "chat-1",
+                "chatter_user_login": "viewer",
+                "chatter_user_name": "Viewer",
+                "message": {"text": "!tts повтор", "fragments": []},
+                "badges": [],
+            }
+        )
+        assert svc_off.gen_queue.qsize() == 3  # 2 оставшиеся награды + чат
+    finally:
+        svc_off.users.close()
+
+
+def test_repeat_filter_toggle_does_not_reconnect_event_sub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        stops: list[bool] = []
+        starts: list[bool] = []
+
+        async def fake_stop() -> None:
+            stops.append(True)
+
+        async def fake_start() -> None:
+            starts.append(True)
+
+        monkeypatch.setattr(svc, "_bot_running", lambda: True)
+        monkeypatch.setattr(svc, "stop_bot", fake_stop)
+        monkeypatch.setattr(svc, "start_bot", fake_start)
+
+        asyncio.run(
+            svc.apply_config(
+                {
+                    "channel_points": {
+                        "skip_repeated_token": False,
+                        "skip_consecutive_repeats": False,
+                    }
+                }
+            )
+        )
+        assert stops == [] and starts == []
+        assert svc.store.get().channel_points.skip_repeated_token is False
+        assert svc.store.get().channel_points.skip_consecutive_repeats is False
+
+        asyncio.run(
+            svc.apply_config(
+                {"channel_points": {"reward_id": "reward-2", "reward_title": "Другая"}}
+            )
+        )
+        assert stops == [True]
+        assert starts == [True]
     finally:
         svc.users.close()
 

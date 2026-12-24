@@ -36,7 +36,13 @@
   let deleteError = $state('')
 
   const channelPoints = $derived(
-    app.config?.channel_points ?? { enabled: false, reward_id: '', reward_title: '' },
+    app.config?.channel_points ?? {
+      enabled: false,
+      reward_id: '',
+      reward_title: '',
+      skip_repeated_token: true,
+      skip_consecutive_repeats: true,
+    },
   )
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
@@ -107,6 +113,14 @@
 
   function onToggle(value: boolean): void {
     void savePatch({ enabled: value })
+  }
+
+  function onToggleRepeatedToken(value: boolean): void {
+    void savePatch({ skip_repeated_token: value })
+  }
+
+  function onToggleConsecutiveRepeats(value: boolean): void {
+    void savePatch({ skip_consecutive_repeats: value })
   }
 
   function onRewardChange(value: string): void {
@@ -429,6 +443,40 @@
       </p>
     </div>
   {/if}
+
+  <div class="mt-4 border-t border-white/[0.06] pt-3.5">
+    <div class="flex flex-col gap-2.5">
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-[12.5px] text-zinc-300">Пропускать повторы слов, смайлов и фраз</span>
+          <span class="chip chip-gray">награды</span>
+        </div>
+        <Toggle
+          checked={channelPoints.skip_repeated_token}
+          disabled={saving || !app.config}
+          onchange={onToggleRepeatedToken}
+        />
+      </div>
+      <div class="h-px bg-white/[0.05]"></div>
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-[12.5px] text-zinc-300">Пропускать одинаковые сообщения подряд</span>
+          <span class="chip chip-gray">награды</span>
+        </div>
+        <Toggle
+          checked={channelPoints.skip_consecutive_repeats}
+          disabled={saving || !app.config}
+          onchange={onToggleConsecutiveRepeats}
+        />
+      </div>
+    </div>
+    <p class="mt-2.5 text-[11px] leading-relaxed text-zinc-500">
+      Лимиты и окно берутся из фильтров чата. Выключенный тумблер разрешает такие повторы в наградах.
+    </p>
+    <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+      Если награда создана в приложении, при пропуске по фильтру или повтору заявка отменяется — баллы возвращаются зрителю. Для наград, созданных вручную в Twitch, авто-возврата нет.
+    </p>
+  </div>
 </section>
 
 {#if createOpen}

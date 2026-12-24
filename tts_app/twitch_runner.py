@@ -580,6 +580,7 @@ class TwitchRunner:
         state = status.get("state")
         if state == "done":
             self.log.info("[oauth] авторизация пройдена: %s", status.get("login") or "")
+            self.invalidate_reward_cache()
         elif state == "failed":
             self.log.warning("[oauth] авторизация не завершена: %s", status.get("message") or "")
         self._publish_auth()
@@ -625,8 +626,10 @@ class TwitchRunner:
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
-        async def fetch_lists(token: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+        async def fetch_lists(
+            token: str,
+            broadcaster_id: str,
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             general = await api.list_custom_rewards(broadcaster_id, token)
             try:
                 manageable = await api.list_custom_rewards(
@@ -640,13 +643,19 @@ class TwitchRunner:
             return general, manageable
 
         try:
-            general, manageable = await fetch_lists(access_token)
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
+            self._ensure_channel_owner(cfg, tokens, broadcaster_id)
+            general, manageable = await fetch_lists(access_token, broadcaster_id)
         except HelixError as exc:
+            if exc.status_code == 401 and self._is_broadcaster_mismatch_text(str(exc)):
+                raise self._channel_owner_mismatch_error(cfg) from exc
             if exc.status_code != 401:
                 raise
             tokens = await manager.force_refresh()
             access_token = str(tokens.get("access_token") or "")
-            general, manageable = await fetch_lists(access_token)
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
+            self._ensure_channel_owner(cfg, tokens, broadcaster_id)
+            general, manageable = await fetch_lists(access_token, broadcaster_id)
         manageable_ids = {
             str(item.get("id") or "") for item in manageable if item.get("id")
         }
@@ -680,18 +689,21 @@ class TwitchRunner:
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
-        async def create(token: str) -> dict[str, Any]:
+        async def create(token: str, token_data: dict[str, Any]) -> dict[str, Any]:
             broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+            self._ensure_channel_owner(cfg, token_data, broadcaster_id)
             return await api.create_custom_reward(broadcaster_id, token, normalized)
 
         try:
-            created = await create(access_token)
+            created = await create(access_token, tokens)
         except HelixError as exc:
+            if exc.status_code == 401 and self._is_broadcaster_mismatch_text(str(exc)):
+                raise self._channel_owner_mismatch_error(cfg) from exc
             if exc.status_code != 401:
                 raise
             tokens = await manager.force_refresh()
             access_token = str(tokens.get("access_token") or "")
-            created = await create(access_token)
+            created = await create(access_token, tokens)
         reward_id = str(created.get("id") or "")
         if not reward_id:
             raise HelixError(502, "Twitch не вернул данные созданной награды")
@@ -722,18 +734,21 @@ class TwitchRunner:
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
-        async def delete(token: str) -> None:
+        async def delete(token: str, token_data: dict[str, Any]) -> None:
             broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+            self._ensure_channel_owner(cfg, token_data, broadcaster_id)
             await api.delete_custom_reward(broadcaster_id, target, token)
 
         try:
-            await delete(access_token)
+            await delete(access_token, tokens)
         except HelixError as exc:
+            if exc.status_code == 401 and self._is_broadcaster_mismatch_text(str(exc)):
+                raise self._channel_owner_mismatch_error(cfg) from exc
             if exc.status_code != 401:
                 raise
             tokens = await manager.force_refresh()
             access_token = str(tokens.get("access_token") or "")
-            await delete(access_token)
+            await delete(access_token, tokens)
         if self._manageable_reward_ids is not None:
             self._manageable_reward_ids.discard(target)
 
@@ -780,20 +795,23 @@ class TwitchRunner:
             tokens = await manager.ensure_valid()
             access_token = str(tokens.get("access_token") or "")
 
-            async def patch(token: str) -> None:
+            async def patch(token: str, token_data: dict[str, Any]) -> None:
                 broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, token)
+                self._ensure_channel_owner(cfg, token_data, broadcaster_id)
                 await api.update_redemption_status(
                     broadcaster_id, target_reward, target_redemption, status, token
                 )
 
             try:
-                await patch(access_token)
+                await patch(access_token, tokens)
             except HelixError as exc:
+                if exc.status_code == 401 and self._is_broadcaster_mismatch_text(str(exc)):
+                    raise self._channel_owner_mismatch_error(cfg) from exc
                 if exc.status_code != 401:
                     raise
                 tokens = await manager.force_refresh()
                 access_token = str(tokens.get("access_token") or "")
-                await patch(access_token)
+                await patch(access_token, tokens)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(
                 "[баллы] не удалось обновить статус заявки %s (%s): %s",
@@ -843,6 +861,41 @@ class TwitchRunner:
 
     def invalidate_reward_cache(self) -> None:
         self._manageable_reward_ids = None
+
+    @staticmethod
+    def _is_broadcaster_mismatch_text(text: str) -> bool:
+        low = str(text or "").lower()
+        return (
+            "must match the user id found in the request" in low
+            or (
+                "broadcaster_id" in low
+                and ("oauth token" in low or "must match" in low or "user id" in low)
+            )
+        )
+
+    def _channel_owner_mismatch_error(
+        self, cfg: Config, token_login: str = ""
+    ) -> ValueError:
+        info = self.token_store.info(cfg.twitch_client_id)
+        login = token_login or str(info.get("login") or "?")
+        return ValueError(
+            "Награды Channel Points доступны только под аккаунтом канала. "
+            f"Вход выполнен как «{login}», а выбран канал «{cfg.channel}» — "
+            "войдите под аккаунтом стримера или выберите свой канал. "
+            "Вход в чат при этом не сбрасывается."
+        )
+
+    def _ensure_channel_owner(
+        self,
+        cfg: Config,
+        tokens: dict[str, Any],
+        broadcaster_id: str,
+    ) -> None:
+        info = self.token_store.info(cfg.twitch_client_id)
+        token_user_id = str(tokens.get("user_id") or info.get("user_id") or "").strip()
+        token_login = str(tokens.get("login") or info.get("login") or "?")
+        if token_user_id and broadcaster_id and token_user_id != str(broadcaster_id):
+            raise self._channel_owner_mismatch_error(cfg, token_login)
 
     def require_manage_redemptions(self) -> None:
         self._require_channel_points_access("manage")

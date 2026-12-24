@@ -75,7 +75,7 @@ def _save_token(svc: TTSService, scopes: list[str] | None = None) -> None:
             "access_token": "access",
             "refresh_token": "refresh",
             "expires_at": time.time() + 3600,
-            "user_id": "42",
+            "user_id": "4242",
             "login": "tester",
             "scopes": list(scopes or FULL_CP_SCOPES),
             "client_id": client_id,
@@ -84,13 +84,21 @@ def _save_token(svc: TTSService, scopes: list[str] | None = None) -> None:
 
 
 class _FakeManager:
-    def __init__(self, *args, **kwargs) -> None:
-        pass
+    force_refresh_calls = 0
+
+    def __init__(self, store=None, *args, **kwargs) -> None:
+        self.store = store
 
     async def ensure_valid(self) -> dict[str, Any]:
-        return {"access_token": "access", "user_id": "42"}
+        data = self.store.load() if self.store is not None and hasattr(self.store, "load") else {}
+        return {
+            "access_token": "access",
+            "user_id": str(data.get("user_id") or "4242"),
+            "login": str(data.get("login") or "tester"),
+        }
 
     async def force_refresh(self) -> dict[str, Any]:
+        type(self).force_refresh_calls += 1
         return await self.ensure_valid()
 
 
@@ -205,6 +213,64 @@ def _reward_item(
         "is_paused": paused,
         "should_redemptions_skip_request_queue": skip_queue,
     }
+
+
+def test_channel_points_require_broadcaster_account_without_token_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        _save_token(svc, FULL_CP_SCOPES)
+        # Токен принадлежит другому аккаунту (например, бот-аккаунту), а канал чужой.
+        svc.token_store.save(
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "expires_at": time.time() + 3600,
+                "user_id": "999",
+                "login": "bot_account",
+                "scopes": list(FULL_CP_SCOPES),
+                "client_id": svc.store.get().twitch_client_id,
+            }
+        )
+        api = _FakeRewardsApi()
+        api.general = [_reward_item("reward-1", "Награда")]
+        api.manageable = [_reward_item("reward-1", "Награда")]
+        _install_fake_api(monkeypatch, api)
+        _FakeManager.force_refresh_calls = 0
+
+        with pytest.raises(ValueError) as exc:
+            asyncio.run(svc.channel_point_rewards())
+        message = str(exc.value)
+        assert "только под аккаунтом канала" in message
+        assert "bot_account" in message
+        assert "testchan" in message
+        assert "не сбрасывается" in message
+        # Важно: ложного 401 и лишнего refresh/списка наград быть не должно.
+        assert api.list_calls == []
+        assert _FakeManager.force_refresh_calls == 0
+
+        with pytest.raises(ValueError, match="только под аккаунтом канала"):
+            asyncio.run(svc.create_channel_point_reward({"title": "Тест", "cost": 100}))
+        assert api.create_calls == []
+        _FakeManager.force_refresh_calls = 0
+
+        # Ошибка Helix с тем же текстом тоже не должна приводить к refresh.
+        svc.store.update({"channel_points": {"reward_id": "reward-1"}})
+        svc._twitch._manageable_reward_ids = {"reward-1"}
+        api.update_error = HelixError(
+            401,
+            "The ID in broadcaster_id must match the user ID found in the request's OAuth token.",
+        )
+        # update_redemption_status ловит ошибку и возвращает False, refresh не делает.
+        assert (
+            asyncio.run(svc._twitch.update_redemption_status("red-1", "reward-1", "FULFILLED"))
+            is False
+        )
+        assert _FakeManager.force_refresh_calls == 0
+    finally:
+        svc.users.close()
 
 
 def test_config_channel_points_defaults_and_validation() -> None:
@@ -641,6 +707,19 @@ def test_channel_points_rewards_api_errors_and_validation(
             assert forbidden.status_code == 403
             assert "компаньонам и партнёрам Twitch" in forbidden.json()["detail"]
 
+            async def mismatch_rewards() -> list[dict[str, Any]]:
+                raise HelixError(
+                    401,
+                    "Helix custom_rewards 401: The ID in broadcaster_id must match the user ID found in the request's OAuth token.",
+                )
+
+            monkeypatch.setattr(svc, "channel_point_rewards", mismatch_rewards)
+            mismatch = client.get("/api/channel_points/rewards")
+            assert mismatch.status_code == 400
+            mismatch_detail = mismatch.json()["detail"]
+            assert "аккаунтом канала" in mismatch_detail
+            assert "недействителен" not in mismatch_detail
+
             seen_groups: list[list[str] | None] = []
 
             async def no_auth(groups: list[str] | None = None) -> dict[str, Any]:
@@ -723,6 +802,14 @@ def test_channel_points_rewards_api_errors_and_validation(
                     HelixError(403, "broadcaster is not a partner or affiliate"),
                     403,
                     "компаньонам и партнёрам Twitch",
+                ),
+                (
+                    HelixError(
+                        401,
+                        "Helix custom_rewards 401: The ID in broadcaster_id must match the user ID found in the request's OAuth token.",
+                    ),
+                    400,
+                    "аккаунтом канала",
                 ),
             ]
             for error, expected_status, expected_text in cases:

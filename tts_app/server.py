@@ -61,10 +61,28 @@ def _safe_errors(exc: ValidationError) -> list[dict[str, Any]]:
     ]
 
 
+def _is_channel_owner_mismatch_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return (
+        "must match the user id found in the request" in low
+        or (
+            "broadcaster_id" in low
+            and ("oauth token" in low or "must match" in low or "user id" in low)
+        )
+    )
+
+
 def _reward_action_error(exc: HelixError) -> tuple[int, str]:
     """Понятный текст ошибки Helix для создания/удаления награды."""
     text = str(exc).lower()
     code = int(exc.status_code or 0)
+    if code in (400, 401, 403, 404) and _is_channel_owner_mismatch_text(text):
+        return (
+            400,
+            "Награды Channel Points доступны только под аккаунтом канала — "
+            "текущий вход выполнен под другим аккаунтом Twitch. Войдите под аккаунтом стримера "
+            "или выберите свой канал.",
+        )
     if code == 401:
         if any(token in text for token in ("scope", "permission", "manage:redemptions")):
             return (
@@ -537,6 +555,15 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except HelixError as exc:
+            if _is_channel_owner_mismatch_text(str(exc)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Награды Channel Points доступны только под аккаунтом канала — "
+                        "текущий вход выполнен под другим аккаунтом Twitch. Войдите под аккаунтом "
+                        "стримера или выберите свой канал. Вход в чат при этом не сбрасывается."
+                    ),
+                ) from exc
             if exc.status_code == 401:
                 raise HTTPException(
                     status_code=401,

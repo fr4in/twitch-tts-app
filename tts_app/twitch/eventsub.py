@@ -620,6 +620,14 @@ class EventSubClient:
                 "подтвердите доступ в панели"
             )
             return
+        token_user_id = str(tokens.get("user_id") or "").strip()
+        if token_user_id and token_user_id != self.broadcaster_user_id:
+            log.warning(
+                "[twitch] награды Channel Points доступны только под аккаунтом канала #%s — "
+                "подписка не создана (вход выполнен под другим аккаунтом)",
+                self.channel_login,
+            )
+            return
         condition = {
             "broadcaster_user_id": self.broadcaster_user_id,
             "reward_id": reward_id,

@@ -41,6 +41,13 @@
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
   const tokenScopes = $derived(auth?.tokens.scopes ?? [])
+  const channelLogin = $derived(
+    (app.config?.channel || '').trim().replace(/^#/, '').toLowerCase(),
+  )
+  const tokenLogin = $derived((auth?.tokens.login || '').trim().toLowerCase())
+  const accountMismatch = $derived(
+    Boolean(auth?.tokens.authorized && channelLogin && tokenLogin && channelLogin !== tokenLogin),
+  )
   const hasReadAccess = $derived(
     Boolean(auth?.tokens.authorized) &&
       (tokenScopes.includes('channel:read:redemptions') ||
@@ -61,7 +68,7 @@
   )
 
   $effect(() => {
-    if (hasReadAccess && !rewardsAttempted) {
+    if (!accountMismatch && hasReadAccess && !rewardsAttempted) {
       void loadRewards()
     }
   })
@@ -236,7 +243,22 @@
     </div>
   </div>
 
-  {#if !hasReadAccess}
+  {#if accountMismatch}
+    <div class="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.05] px-3.5 py-3">
+      <div class="flex items-start gap-2.5">
+        <CircleAlert size={15} class="mt-0.5 shrink-0 text-amber-300/80" />
+        <div class="min-w-0">
+          <p class="text-[12.5px] font-medium text-amber-100/90">
+            Награды Channel Points доступны только под аккаунтом канала
+          </p>
+          <p class="mt-0.5 text-[11.5px] leading-relaxed text-zinc-400">
+            Вход выполнен как «{auth?.tokens.login}», а канал — «{app.config?.channel}». Войдите под
+            аккаунтом стримера или выберите свой канал в настройках. Вход в чат при этом продолжает работать.
+          </p>
+        </div>
+      </div>
+    </div>
+  {:else if !hasReadAccess}
     <div class="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.05] px-3.5 py-3">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex min-w-0 flex-1 items-start gap-2.5">

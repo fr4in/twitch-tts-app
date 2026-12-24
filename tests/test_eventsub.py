@@ -261,7 +261,7 @@ def test_subscribe_creates_channel_points_subscription_for_selected_reward() -> 
         client.api.create_eventsub_subscription = fake_subscription  # type: ignore[method-assign]
         tokens = {
             "access_token": "tok",
-            "user_id": "7",
+            "user_id": "4242",
             "scopes": [*REQUIRED_SCOPES, "channel:read:redemptions"],
         }
         await client._subscribe("sess-1", tokens)
@@ -269,7 +269,7 @@ def test_subscribe_creates_channel_points_subscription_for_selected_reward() -> 
             (
                 "channel.chat.message",
                 "1",
-                {"broadcaster_user_id": "4242", "user_id": "7"},
+                {"broadcaster_user_id": "4242", "user_id": "4242"},
                 "sess-1",
             ),
             (
@@ -284,9 +284,50 @@ def test_subscribe_creates_channel_points_subscription_for_selected_reward() -> 
     asyncio.run(scenario())
 
 
+def test_points_subscription_requires_broadcaster_account() -> None:
+    async def scenario() -> None:
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_get_user(login: str, access_token: str) -> dict:
+            return {"id": "4242", "login": "testchan"}
+
+        async def fake_subscription(
+            access_token: str, sub_type: str, version: str, condition: dict, session_id: str
+        ) -> dict:
+            calls.append((sub_type, dict(condition)))
+            return {"data": []}
+
+        client = EventSubClient(
+            _TokenManager(),
+            "cid",
+            "testchan",
+            lambda _event: None,
+            channel_points_enabled=True,
+            channel_points_reward_id="reward-1",
+            on_redemption=lambda _event: None,
+        )
+        client.api.get_user_by_login = fake_get_user  # type: ignore[method-assign]
+        client.api.create_eventsub_subscription = fake_subscription  # type: ignore[method-assign]
+        tokens = {
+            "access_token": "tok",
+            "user_id": "777",
+            "scopes": [*REQUIRED_SCOPES, "channel:read:redemptions"],
+        }
+        await client._subscribe("sess-1", tokens)
+        assert calls == [
+            (
+                "channel.chat.message",
+                {"broadcaster_user_id": "4242", "user_id": "777"},
+            )
+        ]
+        assert client.channel_points_subscribed is False
+
+    asyncio.run(scenario())
+
+
 def test_points_subscription_requires_scope_and_failure_does_not_break_chat() -> None:
     async def scenario() -> None:
-        base_tokens = {"access_token": "tok", "user_id": "7", "scopes": list(REQUIRED_SCOPES)}
+        base_tokens = {"access_token": "tok", "user_id": "4242", "scopes": list(REQUIRED_SCOPES)}
         calls: list[str] = []
 
         async def fake_get_user(login: str, access_token: str) -> dict:
@@ -318,7 +359,7 @@ def test_points_subscription_requires_scope_and_failure_does_not_break_chat() ->
         calls.clear()
         tokens = {
             "access_token": "tok",
-            "user_id": "7",
+            "user_id": "4242",
             "scopes": [*REQUIRED_SCOPES, "channel:read:redemptions"],
         }
         await client._subscribe("sess-1", tokens)

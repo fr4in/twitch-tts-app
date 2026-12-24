@@ -152,6 +152,10 @@ class CloudProvider:
         self._health: dict[str, Any] | None = None
         self._health_at = 0.0
         self._lock = threading.RLock()
+        self._client_cond = threading.Condition()
+        self._http_client: httpx.Client | None = None
+        self._client_active = 0
+        self._closing = False
 
     # ------------------------------------------------------------------ настройки
 
@@ -220,12 +224,54 @@ class CloudProvider:
 
     # ------------------------------------------------------------------ HTTP
 
-    def _client(self, timeout: float | httpx.Timeout = HEALTH_TIMEOUT) -> httpx.Client:
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=httpx.Timeout(connect=5.0, read=HEALTH_TIMEOUT, write=5.0, pool=5.0),
+            transport=self._transport,
+            follow_redirects=False,
+        )
+
+    @staticmethod
+    def _timeout_for(timeout: float | httpx.Timeout) -> httpx.Timeout:
         if isinstance(timeout, httpx.Timeout):
-            resolved = timeout
-        else:
-            resolved = httpx.Timeout(connect=5.0, read=float(timeout), write=5.0, pool=5.0)
-        return httpx.Client(timeout=resolved, transport=self._transport, follow_redirects=False)
+            return timeout
+        return httpx.Timeout(connect=5.0, read=float(timeout), write=5.0, pool=5.0)
+
+    def _acquire_client(self) -> httpx.Client:
+        with self._client_cond:
+            while self._closing:
+                self._client_cond.wait()
+            if self._http_client is None:
+                self._http_client = self._new_client()
+            self._client_active += 1
+            return self._http_client
+
+    def _release_client(self) -> None:
+        with self._client_cond:
+            if self._client_active > 0:
+                self._client_active -= 1
+            if self._client_active == 0:
+                self._client_cond.notify_all()
+
+    def close(self) -> None:
+        """Закрыть общий HTTP-клиент, дождавшись активных запросов."""
+        with self._client_cond:
+            while self._closing:
+                self._client_cond.wait()
+            self._closing = True
+            while self._client_active > 0:
+                self._client_cond.wait()
+            client = self._http_client
+            self._http_client = None
+        try:
+            if client is not None:
+                client.close()
+        except Exception:
+            pass
+        finally:
+            with self._client_cond:
+                self._closing = False
+                self._client_cond.notify_all()
 
     def _request(
         self,
@@ -239,54 +285,59 @@ class CloudProvider:
         content: bytes | None = None,
         timeout: float = HEALTH_TIMEOUT,
     ) -> HttpResult:
+        client: httpx.Client | None = None
         try:
-            with self._client(timeout) as client:
-                with client.stream(
-                    method,
-                    url,
-                    headers=headers,
-                    params=params,
-                    json=json_body,
-                    data=data,
-                    content=content,
-                ) as response:
-                    headers_map = {
-                        key.lower(): value for key, value in response.headers.items()
-                    }
-                    raw_length = headers_map.get("content-length")
-                    if raw_length:
-                        try:
-                            declared = int(raw_length)
-                        except ValueError:
-                            declared = 0
-                        if declared > MAX_AUDIO_BYTES:
-                            return HttpResult(
-                                status=response.status_code,
-                                headers=headers_map,
-                                error=f"{self.display_name}: ответ слишком большой",
-                            )
-                    body = bytearray()
-                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                        if not chunk:
-                            continue
-                        body.extend(chunk)
-                        if len(body) > MAX_AUDIO_BYTES:
-                            return HttpResult(
-                                status=response.status_code,
-                                headers=headers_map,
-                                error=f"{self.display_name}: ответ слишком большой",
-                            )
-                    return HttpResult(
-                        status=response.status_code,
-                        content=bytes(body),
-                        headers=headers_map,
-                    )
+            client = self._acquire_client()
+            with client.stream(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                data=data,
+                content=content,
+                timeout=self._timeout_for(timeout),
+            ) as response:
+                headers_map = {
+                    key.lower(): value for key, value in response.headers.items()
+                }
+                raw_length = headers_map.get("content-length")
+                if raw_length:
+                    try:
+                        declared = int(raw_length)
+                    except ValueError:
+                        declared = 0
+                    if declared > MAX_AUDIO_BYTES:
+                        return HttpResult(
+                            status=response.status_code,
+                            headers=headers_map,
+                            error=f"{self.display_name}: ответ слишком большой",
+                        )
+                body = bytearray()
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    body.extend(chunk)
+                    if len(body) > MAX_AUDIO_BYTES:
+                        return HttpResult(
+                            status=response.status_code,
+                            headers=headers_map,
+                            error=f"{self.display_name}: ответ слишком большой",
+                        )
+                return HttpResult(
+                    status=response.status_code,
+                    content=bytes(body),
+                    headers=headers_map,
+                )
         except httpx.TimeoutException:
             return HttpResult(error=f"{self.display_name} не ответил вовремя")
         except httpx.HTTPError as exc:
             return HttpResult(error=f"{self.display_name} недоступен: {self._scrub(str(exc))[:160]}")
         except Exception as exc:  # noqa: BLE001
             return HttpResult(error=f"{self.display_name}: запрос не удался: {self._scrub(str(exc))[:160]}")
+        finally:
+            if client is not None:
+                self._release_client()
 
     # ------------------------------------------------------------------ статистика
 

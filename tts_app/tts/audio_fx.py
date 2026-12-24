@@ -223,27 +223,30 @@ def _limit_peak(samples: np.ndarray, ceiling_db: float) -> np.ndarray:
 
 def apply_preset(samples: np.ndarray, sample_rate: int, preset: AudioFxPreset) -> np.ndarray:
     """Применить пресет к float-массиву [-1..1]; возвращает float-массив."""
+    rate = int(sample_rate)
+    if rate <= 0:
+        raise ValueError("sample_rate должен быть положительным")
     x = np.asarray(samples, dtype=np.float64).reshape(-1)
     if len(x) == 0:
         return x
     if preset.trim_silence:
-        x = _trim_silence(x, sample_rate)
-    x = _apply_fades(x, sample_rate, preset.fade_ms)
-    if preset.highpass_hz > 0 and sample_rate > preset.highpass_hz * 4:
+        x = _trim_silence(x, rate)
+    if preset.highpass_hz > 0 and rate > preset.highpass_hz * 4:
         from scipy.signal import butter, sosfilt
 
-        sos = butter(2, preset.highpass_hz, btype="highpass", fs=sample_rate, output="sos")
+        sos = butter(2, preset.highpass_hz, btype="highpass", fs=rate, output="sos")
         x = sosfilt(sos, x)
     if preset.eq:
-        x = _apply_eq(x, sample_rate, preset.eq)
+        x = _apply_eq(x, rate, preset.eq)
     if preset.compressor:
-        x = _compress(x, sample_rate, preset)
+        x = _compress(x, rate, preset)
     # Выравнивание громкости по активной речи.
-    current_db = _active_rms_db(x, sample_rate)
+    current_db = _active_rms_db(x, rate)
     if current_db > -100.0:
         gain_db = float(np.clip(preset.target_rms_db - current_db, -24.0, 24.0))
         x = x * _db_to_linear(gain_db)
     x = _limit_peak(x, preset.ceiling_db)
+    x = _apply_fades(x, rate, preset.fade_ms)
     return np.clip(x, -1.0, 1.0)
 
 
@@ -255,6 +258,9 @@ def process_pcm(
     sample_rate: int = OUTPUT_RATE,
 ) -> bytes:
     """PCM 16 бит моно → PCM 16 бит моно после обработки. Выключено = байт-в-байт."""
+    rate = int(sample_rate)
+    if rate <= 0:
+        raise ValueError("sample_rate должен быть положительным")
     if not enabled or not pcm:
         return pcm
     config = PRESETS.get(str(preset or "").strip().lower())
@@ -264,7 +270,7 @@ def process_pcm(
     if usable <= 0:
         return pcm
     source = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float64) / 32768.0
-    processed = apply_preset(source, int(sample_rate), config)
+    processed = apply_preset(source, rate, config)
     result = np.clip(processed, -1.0, 1.0)
     output = np.rint(result * 32767.0).astype("<i2").tobytes()
     if len(pcm) % SAMPLE_WIDTH:

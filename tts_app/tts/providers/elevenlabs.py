@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote
@@ -24,6 +25,10 @@ DEFAULT_URL = "https://api.elevenlabs.io"
 DEFAULT_MODEL = "eleven_v4"
 SPEAK_TIMEOUT = 20.0
 HEALTH_TIMEOUT = 5.0
+REFRESH_TIMEOUT = 20.0
+REFRESH_TOTAL_TIMEOUT = 30.0
+REFRESH_MAX_PAGES = 20
+REFRESH_PAGE_SIZE = 100
 
 MODELS: list[dict[str, str]] = [
     {"id": "eleven_v4", "label": "eleven_v4", "note": "новейшая модель: лучшее качество и эмоции"},
@@ -112,6 +117,14 @@ class ElevenLabsProvider(CloudProvider):
             return "ElevenLabs не принял ключ (401) — проверьте API-ключ"
         if status == 402:
             return "ElevenLabs: тариф не позволяет этот голос или модель (402) — проверьте план и голос"
+        if status == 403:
+            words = self._words(result)
+            suffix = f": {words}" if words else ""
+            return (
+                "ElevenLabs: доступ запрещён (403) — проверьте права API-ключа "
+                "и региональные ограничения"
+                + suffix
+            )
         if status == 422:
             words = self._words(result)
             return "ElevenLabs: неверный голос или модель (422)" + (f": {words}" if words else "")
@@ -143,12 +156,23 @@ class ElevenLabsProvider(CloudProvider):
         seen: set[str] = set()
         token: str | None = None
         headers = {"xi-api-key": self.api_key}
-        for _page in range(5):
-            params: dict[str, Any] = {"page_size": 100}
+        deadline = time.monotonic() + REFRESH_TOTAL_TIMEOUT
+        for _page in range(REFRESH_MAX_PAGES):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError(
+                    f"ElevenLabs: обновление списка голосов заняло больше "
+                    f"{REFRESH_TOTAL_TIMEOUT:g} с — список не обновлён"
+                )
+            params: dict[str, Any] = {"page_size": REFRESH_PAGE_SIZE}
             if token:
                 params["next_page_token"] = token
             result = self._request(
-                "GET", f"{self.base_url}/v2/voices", params=params, headers=headers, timeout=10.0
+                "GET",
+                f"{self.base_url}/v2/voices",
+                params=params,
+                headers=headers,
+                timeout=min(REFRESH_TIMEOUT, remaining),
             )
             if result.status != 200 or not isinstance(result.json, dict):
                 raise ProviderError(self._reason(result, "список голосов не получен:"))
@@ -170,6 +194,10 @@ class ElevenLabsProvider(CloudProvider):
             token = str(result.json.get("next_page_token") or "") or None
             if not token:
                 break
+        else:
+            raise ProviderError(
+                f"ElevenLabs: слишком много страниц голосов (>{REFRESH_MAX_PAGES}) — список не обновлён"
+            )
         if not collected:
             raise ProviderError("ElevenLabs вернул пустой список голосов")
         save_voice_cache(

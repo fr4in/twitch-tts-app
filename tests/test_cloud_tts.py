@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import threading
 import time
 import wave
 from pathlib import Path
@@ -70,6 +71,118 @@ def test_audio_helpers_resample_and_wav() -> None:
     assert abs(pcm16_duration(pcm24) - 0.2) < 0.01
     wav = make_wav(pcm24)
     assert wav_to_pcm16(wav) == pcm24
+
+
+def test_cloud_provider_reuses_http_client_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = []
+    provider = OpenAIProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, json={}))
+    )
+    original_new = provider._new_client
+
+    def make_client():
+        client = original_new()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(provider, "_new_client", make_client)
+    first = provider._request("GET", "https://example.com/1", headers={})
+    second = provider._request("GET", "https://example.com/2", headers={})
+    assert first.status == 200 and second.status == 200
+    assert len(created) == 1
+    provider.close()
+    assert created[0].is_closed
+    provider.close()
+
+
+def test_cloud_provider_close_waits_for_parallel_health_and_synthesis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = {"count": 0}
+    guard = threading.Lock()
+    both_entered = threading.Event()
+    release = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        with guard:
+            entered["count"] += 1
+            if entered["count"] >= 2:
+                both_entered.set()
+        assert release.wait(2.0)
+        if request.url.path.startswith("/v1/models/"):
+            return httpx.Response(200, json={"id": "gpt-audio-1.5"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "audio": {"data": base64.b64encode(make_pcm(0.1)).decode()}
+                        }
+                    }
+                ]
+            },
+        )
+
+    provider = OpenAIProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    created = []
+    original_new = provider._new_client
+
+    def make_client():
+        client = original_new()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(provider, "_new_client", make_client)
+    results: dict[str, object] = {}
+    health_thread = threading.Thread(
+        target=lambda: results.setdefault("health", provider.check_health(force=True))
+    )
+    synth_thread = threading.Thread(
+        target=lambda: results.setdefault(
+            "synth", b"".join(provider.synthesize("Привет", "alloy", threading.Event()))
+        )
+    )
+    health_thread.start()
+    synth_thread.start()
+    assert both_entered.wait(2.0)
+    close_done = threading.Event()
+
+    def do_close() -> None:
+        provider.close()
+        close_done.set()
+
+    close_thread = threading.Thread(target=do_close)
+    close_thread.start()
+    time.sleep(0.1)
+    assert not close_done.is_set()
+    assert len(created) == 1 and not created[0].is_closed
+    release.set()
+    for thread in (health_thread, synth_thread, close_thread):
+        thread.join(2.0)
+        assert not thread.is_alive()
+    assert results["health"]["ok"] is True
+    assert results["synth"]
+    assert close_done.is_set()
+    assert created[0].is_closed
+
+
+def test_registry_close_closes_all_cloud_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path)
+    calls: list[str] = []
+    for provider_id in registry.provider_ids():
+        monkeypatch.setattr(
+            registry.get_provider(provider_id),
+            "close",
+            lambda provider_id=provider_id: calls.append(provider_id),
+        )
+    registry.close()
+    assert sorted(calls) == sorted(registry.provider_ids())
 
 
 # --------------------------------------------------------------------------- Fish
@@ -381,6 +494,143 @@ def test_elevenlabs_refresh_health_and_cache(tmp_path: Path) -> None:
     assert {v.voice_id for v in again.catalog_voices()} == {"voice-1", "voice-2"}
     aliases = [alias for alias, _ in again.catalog_entries()]
     assert "elevenlabs_alisa" in aliases
+
+
+def test_elevenlabs_403_has_dedicated_message_and_scrubs_secret(
+    tmp_path: Path,
+) -> None:
+    provider = ElevenLabsProvider(
+        tmp_path,
+        make_transport(
+            lambda request: httpx.Response(
+                403, json={"detail": {"message": "region blocked sk-test-secret-123"}}
+            )
+        ),
+    )
+    provider.configure(enabled())
+    with pytest.raises(ProviderError) as excinfo:
+        list(
+            provider.synthesize(
+                "Привет", "JBFqnCBsd6RMkjVDRZzb", threading.Event()
+            )
+        )
+    message = str(excinfo.value)
+    assert "403" in message and "доступ запрещён" in message
+    assert message != "ElevenLabs ответил 403"
+    assert "sk-test-secret-123" not in message
+
+
+def test_elevenlabs_refresh_paginates_beyond_five_pages_with_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tts_app.tts.providers.elevenlabs import (
+        REFRESH_TIMEOUT,
+        REFRESH_TOTAL_TIMEOUT,
+    )
+
+    assert REFRESH_TOTAL_TIMEOUT == 30.0
+    pages: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.params.get("next_page_token")
+        pages.append(token)
+        index = int(token) if token else 0
+        return httpx.Response(
+            200,
+            json={
+                "voices": [{"voice_id": f"voice-{index}", "name": f"Voice {index}"}],
+                "has_more": index < 5,
+                "next_page_token": str(index + 1) if index < 5 else None,
+            },
+        )
+
+    provider = ElevenLabsProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    timeouts: list[object] = []
+    original_request = provider._request
+
+    def tracking_request(method: str, url: str, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return original_request(method, url, **kwargs)
+
+    monkeypatch.setattr(provider, "_request", tracking_request)
+    result = provider.refresh_voices()
+    assert result["ok"] and "6" in result["message"]
+    assert [v.voice_id for v in provider.catalog_voices()] == [
+        f"voice-{index}" for index in range(6)
+    ]
+    assert len(pages) == 6
+    assert len(timeouts) == 6
+    assert all(isinstance(value, float) and 0 < value <= REFRESH_TIMEOUT for value in timeouts)
+    assert REFRESH_TIMEOUT >= 15.0
+
+
+def test_elevenlabs_refresh_respects_total_timeout_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tts_app.tts.providers.elevenlabs as elevenlabs_module
+    from tts_app.tts.providers.base import HttpResult
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(
+        elevenlabs_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"]),
+    )
+    timeouts: list[float] = []
+    requested = 0
+
+    def fake_request(method: str, url: str, **kwargs):
+        nonlocal requested
+        requested += 1
+        timeouts.append(float(kwargs["timeout"]))
+        clock["now"] += 12.0
+        return HttpResult(
+            status=200,
+            content=json.dumps(
+                {
+                    "voices": [{"voice_id": f"v{requested}", "name": "Voice"}],
+                    "has_more": True,
+                    "next_page_token": f"p{requested}",
+                }
+            ).encode("utf-8"),
+        )
+
+    provider = ElevenLabsProvider(tmp_path)
+    provider.configure(enabled())
+    monkeypatch.setattr(provider, "_request", fake_request)
+    with pytest.raises(ProviderError, match="больше 30"):
+        provider.refresh_voices()
+    assert requested == 3
+    assert timeouts == [20.0, 18.0, 6.0]
+    assert not (tmp_path / "cloud_voices.json").exists()
+
+
+def test_elevenlabs_refresh_stops_at_page_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tts_app.tts.providers.elevenlabs as elevenlabs_module
+
+    requested = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requested
+        requested += 1
+        return httpx.Response(
+            200,
+            json={
+                "voices": [{"voice_id": "same", "name": "Same"}],
+                "has_more": True,
+                "next_page_token": "next",
+            },
+        )
+
+    provider = ElevenLabsProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    monkeypatch.setattr(elevenlabs_module, "REFRESH_MAX_PAGES", 3)
+    with pytest.raises(ProviderError, match="страниц"):
+        provider.refresh_voices()
+    assert requested == 3
 
 
 # --------------------------------------------------------------------------- OpenAI
@@ -1103,6 +1353,46 @@ def test_registry_includes_local_tts_voice_when_configured(tmp_path: Path) -> No
     assert registry.is_cloud_alias("local_tts_ru_voice") is True
     out = registry.synthesize_pcm("local_tts_ru_voice", "Привет")
     assert out and abs(pcm16_duration(out) - 0.1) < 0.01
+
+
+def test_registry_configure_cloud_holds_lock_during_reconfigure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = VoiceRegistry(tmp_path / "models", data_dir=tmp_path)
+    provider = registry.get_provider("local_tts")
+    started = threading.Event()
+    release = threading.Event()
+    original_configure = provider.configure
+
+    def slow_configure(settings):
+        started.set()
+        assert release.wait(2.0)
+        original_configure(settings)
+
+    monkeypatch.setattr(provider, "configure", slow_configure)
+    settings = CloudTtsSettings.model_validate(
+        {
+            "providers": {
+                "local_tts": {
+                    "enabled": True,
+                    "base_url": "http://127.0.0.1:8001",
+                    "model": "demo",
+                    "voice": "ru_voice",
+                }
+            }
+        }
+    )
+    worker = threading.Thread(target=lambda: registry.configure_cloud(settings))
+    worker.start()
+    assert started.wait(2.0)
+    lock_free = registry._lock.acquire(blocking=False)
+    if lock_free:
+        registry._lock.release()
+    release.set()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert lock_free is False
+    assert registry.resolve("local_tts_ru_voice") is not None
 
 
 def test_cloud_store_persists_local_tts_fields(tmp_path: Path) -> None:

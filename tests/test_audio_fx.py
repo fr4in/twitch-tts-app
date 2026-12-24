@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from tts_app.config import Config, ConfigStore, migrate_legacy_config
-from tts_app.tts.audio_fx import PRESET_KEYS, PRESETS, _trim_silence, process_pcm
+from tts_app.tts.audio_fx import PRESET_KEYS, PRESETS, _trim_silence, apply_preset, process_pcm
 from tts_app.tts.audio_utils import OUTPUT_RATE
 
 CEILING = 10.0 ** (-1.0 / 20.0)
@@ -128,6 +128,29 @@ def test_clean_highpass_reduces_rumble_relative_to_speech_band() -> None:
     raw_ratio = ratio(source)
     processed = from_pcm(process_pcm(to_pcm(source), enabled=True, preset="clean"))
     assert ratio(processed) < raw_ratio * 0.5  # минимум −6 дБ по НЧ относительно 1 кГц
+
+
+@pytest.mark.parametrize("preset_key", ["clean", "broadcast"])
+def test_fades_applied_after_filters_zero_edges(preset_key: str) -> None:
+    rate = OUTPUT_RATE
+    t = np.arange(rate, dtype=np.float64) / rate
+    samples = 0.2 * np.sin(2 * np.pi * 180 * t) + 0.1 * np.sin(2 * np.pi * 330 * t)
+    processed = apply_preset(samples, rate, PRESETS[preset_key])
+    assert abs(float(processed[0])) < 1e-6
+    assert abs(float(processed[-1])) < 1e-6
+
+
+@pytest.mark.parametrize("rate", [0, -1])
+def test_nonpositive_sample_rate_rejected(rate: int) -> None:
+    with pytest.raises(ValueError):
+        apply_preset(np.zeros(32, dtype=np.float64), rate, PRESETS["level"])
+    with pytest.raises(ValueError):
+        process_pcm(
+            b"\x00\x00" * 32,
+            enabled=True,
+            preset="level",
+            sample_rate=rate,
+        )
 
 
 def test_processing_latency_is_small() -> None:

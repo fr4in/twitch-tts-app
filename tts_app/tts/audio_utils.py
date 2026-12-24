@@ -13,14 +13,19 @@ OUTPUT_RATE = 24000
 
 def float_to_pcm16_mono(samples: np.ndarray, sample_rate: int, target_rate: int = OUTPUT_RATE) -> bytes:
     """Float-массив [-1..1] любой частоты → PCM 16 бит моно target_rate."""
+    rate = int(sample_rate)
+    target = int(target_rate)
+    if rate <= 0 or target <= 0:
+        raise ValueError("sample_rate и target_rate должны быть положительными")
     audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-    if int(sample_rate) != int(target_rate) and len(audio):
+    if len(audio):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
+    if rate != target and len(audio):
         from scipy.signal import resample_poly
 
-        rate = int(sample_rate)
-        target = int(target_rate)
         divisor = gcd(rate, target)
         audio = resample_poly(audio, target // divisor, rate // divisor).astype(np.float32)
+        audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
     audio = np.clip(audio, -1.0, 1.0)
     return (audio * 32767.0).astype("<i2").tobytes()
 
@@ -65,6 +70,10 @@ def wav_to_pcm16(data: bytes, target_rate: int = OUTPUT_RATE) -> bytes:
         frames = wav.readframes(wav.getnframes())
     if width != 2:
         raise ValueError(f"неподдерживаемая разрядность WAV: {width * 8} бит")
+    if channels <= 0:
+        raise ValueError("некорректное число каналов WAV")
+    if rate <= 0:
+        raise ValueError("некорректная частота дискретизации WAV")
     if channels == 1:
         mono = frames
     else:

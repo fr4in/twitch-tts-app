@@ -7,7 +7,13 @@ import numpy as np
 import pytest
 from helpers import requires_models
 
-from tts_app.tts.audio_utils import OUTPUT_RATE, float_to_pcm16_mono, pcm16_duration, pcm16_to_wav
+from tts_app.tts.audio_utils import (
+    OUTPUT_RATE,
+    float_to_pcm16_mono,
+    pcm16_duration,
+    pcm16_to_wav,
+    wav_to_pcm16,
+)
 from tts_app.tts.registry import VoiceRegistry
 
 
@@ -19,6 +25,58 @@ def test_resample_and_wav_header() -> None:
     wav = pcm16_to_wav(pcm, OUTPUT_RATE)
     assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
     assert len(wav) == len(pcm) + 44
+
+
+def test_float_to_pcm16_sanitizes_nan_and_inf() -> None:
+    samples = np.array([np.nan, np.inf, -np.inf, 0.5, -0.5], dtype=np.float32)
+    pcm = float_to_pcm16_mono(samples, OUTPUT_RATE)
+    values = np.frombuffer(pcm, dtype="<i2")
+    assert values.tolist()[:3] == [0, 32767, -32767]
+
+
+@pytest.mark.parametrize(
+    ("rate", "target"),
+    [(0, OUTPUT_RATE), (OUTPUT_RATE, 0), (-1, OUTPUT_RATE)],
+)
+def test_float_to_pcm16_rejects_nonpositive_rates(rate: int, target: int) -> None:
+    with pytest.raises(ValueError):
+        float_to_pcm16_mono(np.zeros(4, dtype=np.float32), rate, target)
+
+
+@pytest.mark.parametrize(
+    ("channels", "rate", "message"),
+    [(0, OUTPUT_RATE, "каналов"), (1, 0, "частот")],
+)
+def test_wav_to_pcm16_rejects_invalid_header(
+    monkeypatch, channels: int, rate: int, message: str
+) -> None:
+    import tts_app.tts.audio_utils as audio_utils
+
+    class FakeWave:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def getnchannels(self):
+            return channels
+
+        def getsampwidth(self):
+            return 2
+
+        def getframerate(self):
+            return rate
+
+        def getnframes(self):
+            return 0
+
+        def readframes(self, count):
+            return b""
+
+    monkeypatch.setattr(audio_utils.wave, "open", lambda *args, **kwargs: FakeWave())
+    with pytest.raises(ValueError, match=message):
+        wav_to_pcm16(b"RIFF", OUTPUT_RATE)
 
 
 @requires_models

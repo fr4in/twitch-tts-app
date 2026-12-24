@@ -308,6 +308,10 @@ class TTSService:
         finally:
             self._stop_workers()
             try:
+                self.registry.close()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("[озвучка] не удалось закрыть HTTP-клиенты провайдеров: %s", exc)
+            try:
                 self.users.close()
             except Exception:
                 pass

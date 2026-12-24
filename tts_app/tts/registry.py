@@ -72,10 +72,19 @@ class VoiceRegistry:
     # ------------------------------------------------------------------ облако
 
     def configure_cloud(self, settings: CloudTtsSettings) -> None:
-        self._cloud = settings.model_copy(deep=True)
-        for provider_id, provider in self.providers.items():
-            provider.configure(self._cloud.providers.get(provider_id) or ProviderSettings())
-        self.refresh_catalog()
+        with self._lock:
+            self._cloud = settings.model_copy(deep=True)
+            for provider_id, provider in self.providers.items():
+                provider.configure(self._cloud.providers.get(provider_id) or ProviderSettings())
+            self._catalog = None
+
+    def close(self) -> None:
+        """Закрыть HTTP-клиенты облачных провайдеров."""
+        for provider in self.providers.values():
+            try:
+                provider.close()
+            except Exception:
+                pass
 
     def refresh_catalog(self) -> None:
         with self._lock:

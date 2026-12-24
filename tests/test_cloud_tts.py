@@ -462,7 +462,7 @@ def test_google_synthesize_refresh_and_errors(tmp_path: Path) -> None:
     out = list(provider.synthesize("Привет", "ru-RU-Wavenet-A", __import__("threading").Event()))
     assert b"".join(out) == pcm
     assert seen["key"] == "sk-test-secret-123"
-    assert seen["body"]["audioConfig"] == {"encoding": "LINEAR16", "sampleRateHertz": 24000}
+    assert seen["body"]["audioConfig"] == {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000}
     assert seen["body"]["voice"] == {"languageCode": "ru-RU", "name": "ru-RU-Wavenet-A"}
     assert seen["body"]["input"] == {"text": "Привет"}
     assert provider.stats["spoken"] == 1
@@ -482,6 +482,19 @@ def test_google_synthesize_refresh_and_errors(tmp_path: Path) -> None:
         list(denied.synthesize("Привет", "ru-RU-Wavenet-A", __import__("threading").Event()))
     message = str(excinfo.value)
     assert "403" in message and "Text-to-Speech API" in message and "sk-test-secret-123" not in message
+
+
+def test_google_rejects_invalid_base64_characters(tmp_path: Path) -> None:
+    encoded = base64.b64encode(make_wav(make_pcm(0.1))).decode()
+    bad = encoded[:8] + "!" + encoded[8:]
+    provider = GoogleProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(200, json={"audioContent": bad})),
+    )
+    provider.configure(enabled())
+    with pytest.raises(ProviderError, match="base64"):
+        list(provider.synthesize("Привет", "ru-RU-Wavenet-A", __import__("threading").Event()))
+    assert provider.stats["failed"] == 1
 
 
 # --------------------------------------------------------------------------- Azure
@@ -533,6 +546,50 @@ def test_azure_synthesize_refresh_and_region(tmp_path: Path) -> None:
         list(no_region.synthesize("Привет", "ru-RU-SvetlanaNeural", __import__("threading").Event()))
 
 
+def test_azure_ssml_escapes_quotes_and_strips_invalid_xml_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    from tts_app.tts.providers import CloudVoice
+
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, content=make_wav(make_pcm(0.2)))
+
+    voice_id = 'ru"x-RU\'&'
+    provider = AzureProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled(region="westeurope"))
+    monkeypatch.setattr(provider, "catalog_voices", lambda: [CloudVoice(voice_id, "Test")])
+    text = 'Привет <чат> "ок" \'да\'\x00\x08\x0b\x0c\x0e\x1f\t\n'
+    out = b"".join(
+        provider.synthesize(text, voice_id, __import__("threading").Event())
+    )
+    assert out
+    body = seen["body"]
+    for char in "\x00\x08\x0b\x0c\x0e\x1f":
+        assert char not in body
+    root = ET.fromstring(body)
+    assert root.attrib["{http://www.w3.org/XML/1998/namespace}lang"] == voice_id
+    voice_el = root.find("{http://www.w3.org/2001/10/synthesis}voice")
+    assert voice_el is not None
+    assert voice_el.attrib["name"] == voice_id
+    assert voice_el.text == 'Привет <чат> "ок" \'да\'\t\n'
+
+
+def test_azure_missing_region_uses_note_failure(tmp_path: Path) -> None:
+    provider = AzureProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(200, content=make_wav(make_pcm(0.2)))),
+    )
+    provider.configure(enabled(region=""))
+    with pytest.raises(ProviderError, match="регион"):
+        list(provider.synthesize("Привет", "ru-RU-SvetlanaNeural", __import__("threading").Event()))
+    assert provider.stats["failed"] == 1
+
+
 # --------------------------------------------------------------------------- Yandex
 
 
@@ -575,6 +632,35 @@ def test_yandex_synthesize_resamples_and_health(tmp_path: Path) -> None:
     with pytest.raises(ProviderError) as excinfo:
         list(bad.synthesize("Привет", "alena", __import__("threading").Event()))
     assert "401" in str(excinfo.value) and "sk-test-secret-123" not in str(excinfo.value)
+
+
+def test_yandex_resample_failure_uses_note_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_resample(*args, **kwargs):
+        raise ValueError("odd lpcm")
+
+    monkeypatch.setattr("tts_app.tts.providers.yandex.pcm16_resample", broken_resample)
+    provider = YandexProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(200, content=b"\x01\x02\x03")),
+    )
+    provider.configure(enabled())
+    with pytest.raises(ProviderError, match="LPCM"):
+        list(provider.synthesize("Привет", "alena", __import__("threading").Event()))
+    assert provider.stats["failed"] == 1
+
+
+def test_yandex_health_empty_200_body_message(tmp_path: Path) -> None:
+    provider = YandexProvider(
+        tmp_path,
+        make_transport(lambda request: httpx.Response(200, content=b"")),
+    )
+    provider.configure(enabled())
+    health = provider.check_health(force=True)
+    assert health["ok"] is False
+    assert "пустой ответ" in health["message"]
+    assert health["message"] != "Yandex SpeechKit ответил 200"
 
 
 # --------------------------------------------------------------------------- Edge
@@ -620,6 +706,102 @@ def test_edge_refresh_and_mp3_decode_path(tmp_path: Path, monkeypatch: pytest.Mo
     assert len(decoded) == len(pcm)
     assert abs(pcm16_duration(decoded) - 0.2) < 0.01
     assert provider.check_health(force=True)["ok"] is True
+
+
+def test_edge_stream_aborts_when_audio_exceeds_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import soundfile as sf
+
+    streams: list = []
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+            self.chunks = [
+                {"type": "audio", "data": b"a" * 6},
+                {"type": "audio", "data": b"b" * 6},
+                {"type": "audio", "data": b"c" * 6},
+            ]
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.chunks:
+                raise StopAsyncIteration
+            return self.chunks.pop(0)
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            pass
+
+        def stream(self):
+            stream = FakeStream()
+            streams.append(stream)
+            return stream
+
+    fake_edge = SimpleNamespace(Communicate=FakeCommunicate)
+    monkeypatch.setattr("tts_app.tts.providers.edge.MAX_AUDIO_BYTES", 10)
+    provider = EdgeProvider(tmp_path)
+    provider.configure(enabled())
+    monkeypatch.setattr(provider, "_ensure_packages", lambda: (fake_edge, sf, np))
+    with pytest.raises(ProviderError, match="слишком большой"):
+        list(
+            provider.synthesize(
+                "Привет", "ru-RU-SvetlanaNeural", __import__("threading").Event()
+            )
+        )
+    assert streams and streams[0].closed is True
+    assert provider.stats["failed"] == 1
+
+
+def test_edge_stream_checks_stop_event_each_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import soundfile as sf
+
+    stop = __import__("threading").Event()
+    streams: list = []
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+            self.index = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.index >= 2:
+                raise StopAsyncIteration
+            self.index += 1
+            if self.index == 2:
+                stop.set()
+            return {"type": "audio", "data": b"x" * 16}
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            pass
+
+        def stream(self):
+            stream = FakeStream()
+            streams.append(stream)
+            return stream
+
+    fake_edge = SimpleNamespace(Communicate=FakeCommunicate)
+    provider = EdgeProvider(tmp_path)
+    provider.configure(enabled())
+    monkeypatch.setattr(provider, "_ensure_packages", lambda: (fake_edge, sf, np))
+    assert list(provider.synthesize("Привет", "ru-RU-SvetlanaNeural", stop)) == []
+    assert streams and streams[0].closed is True
+    assert provider.stats == {"spoken": 0, "failed": 0}
 
 
 # --------------------------------------------------------------------------- Local TTS server

@@ -17,6 +17,7 @@ import httpx
 
 from ..audio_utils import OUTPUT_RATE, float_to_pcm16_mono
 from .base import (
+    MAX_AUDIO_BYTES,
     CloudProvider,
     CloudVoice,
     ProviderError,
@@ -197,20 +198,45 @@ class EdgeProvider(CloudProvider):
             raise self.note_failure(f"Edge TTS: нет такого голоса: {voice_id}")
         edge_tts, sf, np = self._ensure_packages()
 
+        class _TooLarge(Exception):
+            pass
+
+        class _Stopped(Exception):
+            pass
+
         async def _synth() -> bytes:
             communicate = edge_tts.Communicate(text, voice.voice_id)
 
             async def collect() -> bytes:
                 chunks: list[bytes] = []
-                async for chunk in communicate.stream():
-                    if chunk.get("type") == "audio" and chunk.get("data"):
-                        chunks.append(chunk["data"])
+                total = 0
+                stream = communicate.stream()
+                try:
+                    async for chunk in stream:
+                        if stop_event.is_set():
+                            raise _Stopped()
+                        if chunk.get("type") == "audio" and chunk.get("data"):
+                            data = chunk["data"]
+                            total += len(data)
+                            if total > MAX_AUDIO_BYTES:
+                                raise _TooLarge()
+                            chunks.append(data)
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
                 return b"".join(chunks)
 
             return await asyncio.wait_for(collect(), timeout=SYNTH_TIMEOUT)
 
         try:
             mp3 = self._run_async(_synth())
+        except _Stopped:
+            return
+        except _TooLarge:
+            raise self.note_failure(
+                "Edge TTS вернул слишком большой ответ (>20 МБ) — запрос отклонён"
+            ) from None
         except ProviderError:
             raise
         except asyncio.TimeoutError:

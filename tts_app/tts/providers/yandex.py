@@ -105,8 +105,10 @@ class YandexProvider(CloudProvider):
 
     def _probe_health(self) -> dict[str, Any]:
         result = self._tts_request("Проверка связи", "alena", HEALTH_TIMEOUT)
-        if result.status != 200 or not result.content:
+        if result.status != 200:
             return {"ok": False, "message": self._reason(result)}
+        if not result.content:
+            return {"ok": False, "message": "Yandex SpeechKit вернул пустой ответ"}
         return {"ok": True, "message": "Ключ принят, сервис отвечает (пробный синтез выполнен)"}
 
     def synthesize(
@@ -130,6 +132,13 @@ class YandexProvider(CloudProvider):
             raise self.note_failure("Yandex SpeechKit вернул слишком большой ответ (>20 МБ) — запрос отклонён")
         try:
             pcm = pcm16_resample(result.content, SAMPLE_RATE, OUTPUT_RATE)
+        except ProviderError as exc:
+            raise self.note_failure(str(exc)) from None
+        except Exception as exc:  # noqa: BLE001
+            raise self.note_failure(
+                f"Yandex SpeechKit вернул звук в неверном формате LPCM: {self._scrub(str(exc))[:160]}"
+            ) from None
+        try:
             pcm = self.finish_pcm(pcm, "Yandex SpeechKit")
         except ProviderError as exc:
             raise self.note_failure(str(exc)) from None

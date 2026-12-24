@@ -219,7 +219,7 @@ class GoogleProvider(CloudProvider):
         body = {
             "input": {"text": text},
             "voice": {"languageCode": language_code, "name": voice.voice_id},
-            "audioConfig": {"encoding": "LINEAR16", "sampleRateHertz": OUTPUT_RATE},
+            "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": OUTPUT_RATE},
         }
         result = self._request(
             "POST",
@@ -239,7 +239,7 @@ class GoogleProvider(CloudProvider):
         if len(audio_b64) > MAX_AUDIO_BYTES * 2:
             raise self.note_failure("Google Cloud TTS вернул слишком большой ответ (>20 МБ) — запрос отклонён")
         try:
-            wav = base64.b64decode(audio_b64, validate=False)
+            wav = base64.b64decode(audio_b64, validate=True)
         except (binascii.Error, ValueError):
             raise self.note_failure("Google Cloud TTS вернул звук в неверном формате (base64)") from None
         if len(wav) > MAX_AUDIO_BYTES:

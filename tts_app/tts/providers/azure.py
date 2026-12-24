@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterator
@@ -25,6 +26,15 @@ DEFAULT_LANGUAGE = "ru-RU"
 SPEAK_TIMEOUT = 15.0
 HEALTH_TIMEOUT = 6.0
 OUTPUT_FORMAT = "riff-24khz-16bit-mono-pcm"
+
+_INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_SSML_ENTITIES = {'"': "&quot;", "'": "&apos;"}
+
+
+def _ssml_escape(value: str) -> str:
+    """Убрать невалидные для XML 1.0 управляющие символы и экранировать текст/атрибуты."""
+    cleaned = _INVALID_XML_CHARS.sub("", str(value or ""))
+    return xml_escape(cleaned, _SSML_ENTITIES)
 
 DEFAULT_VOICE_IDS = (
     "ru-RU-SvetlanaNeural",
@@ -219,19 +229,20 @@ class AzureProvider(CloudProvider):
     ) -> Iterator[bytes]:
         problem = self.credentials_problem()
         if problem:
-            raise ProviderError(f"Azure Speech: {problem}")
+            raise self.note_failure(f"Azure Speech: {problem}")
         voice = self.find_voice(voice_id)
         if voice is None:
             raise self.note_failure(f"Azure Speech: нет такого голоса: {voice_id}")
         parts = voice.voice_id.split("-")
         language = "-".join(parts[:2]) if len(parts) >= 2 else (self.language or DEFAULT_LANGUAGE)
         ssml = (
-            f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="{language}">'
-            f'<voice name="{xml_escape(voice.voice_id)}">{xml_escape(text)}</voice></speak>'
+            f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+            f'xml:lang="{_ssml_escape(language)}">'
+            f'<voice name="{_ssml_escape(voice.voice_id)}">{_ssml_escape(text)}</voice></speak>'
         )
         base = self.base_url
         if not base:
-            raise ProviderError("Azure Speech: не задан регион")
+            raise self.note_failure("Azure Speech: не задан регион")
         result = self._request(
             "POST",
             f"{base}/cognitiveservices/v1",

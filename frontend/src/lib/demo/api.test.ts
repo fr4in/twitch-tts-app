@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type {
   AuthStatus,
   CacheSettings,
+  ChannelPointReward,
   Config,
   FallbackSettings,
+  Job,
   ProviderInfo,
   ProvidersResponse,
   Status,
@@ -124,6 +126,54 @@ describe('demo api', () => {
     await api('/api/tts/fallback', {
       method: 'PATCH',
       body: JSON.stringify({ to_local: true, voice: '' }),
+    })
+  })
+
+  it('serves channel points scopes, rewards and saved reward settings', async () => {
+    // Стартовое состояние: чат-токен есть, права на награды ещё не выданы.
+    const initialAuth = await api<AuthStatus>('/api/auth/status')
+    expect(initialAuth.tokens.authorized).toBe(true)
+    expect(initialAuth.tokens.scope_groups?.channel_points?.granted).toBe(false)
+
+    const started = await api<{ flow: AuthStatus['flow']; status: AuthStatus }>('/api/auth/start', {
+      method: 'POST',
+      body: JSON.stringify({ groups: ['channel_points'] }),
+    })
+    expect(started.status.tokens.scope_groups?.channel_points?.granted).toBe(true)
+
+    const auth = await api<AuthStatus>('/api/auth/status')
+    expect(auth.tokens.scope_groups?.channel_points?.granted).toBe(true)
+    expect(auth.tokens.extra_scopes).toEqual([])
+
+    const config = await api<Config>('/api/config')
+    expect(config.channel_points).toEqual({
+      enabled: true,
+      reward_id: 'demo-tts',
+      reward_title: 'Озвучка сообщения',
+    })
+
+    const rewards = await api<{ rewards: ChannelPointReward[] }>('/api/channel_points/rewards')
+    expect(rewards.rewards).toHaveLength(2)
+    expect(rewards.rewards.find((reward) => reward.id === 'demo-tts')?.is_user_input_required).toBe(true)
+    expect(rewards.rewards.find((reward) => reward.id === 'demo-shout')?.is_user_input_required).toBe(false)
+
+    const jobs = await api<{ jobs: Job[] }>('/api/jobs')
+    expect(jobs.jobs.filter((job) => job.source === 'channel_points')).toHaveLength(1)
+
+    const patched = await api<Config>('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        channel_points: { enabled: false, reward_id: 'demo-shout', reward_title: 'Крик в эфир' },
+      }),
+    })
+    expect(patched.channel_points.enabled).toBe(false)
+    expect(patched.channel_points.reward_id).toBe('demo-shout')
+
+    await api('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        channel_points: { enabled: true, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
+      }),
     })
   })
 })

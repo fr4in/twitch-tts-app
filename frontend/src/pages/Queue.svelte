@@ -72,6 +72,9 @@
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-[13px] font-semibold text-zinc-100">{job.display_name || job.nick}</span>
+                {#if job.source === 'channel_points'}
+                  <span class="chip chip-amber">Баллы</span>
+                {/if}
                 <span class="chip chip-purple">{voiceLabel(voices, job.voice)}</span>
                 {#if job.fallback_from && job.fallback_voice}
                   <span class="chip chip-amber" title={job.fallback_reason === 'limit' ? 'Лимит символов' : (job.fallback_error || '')}>резерв: {voiceLabel(voices, job.fallback_voice)}</span>
@@ -129,7 +132,14 @@
             {#each history as job (job.id)}
               <tr class="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]">
                 <td class="whitespace-nowrap px-4 py-2.5 tabular-nums text-zinc-500">{formatTime(job.created_at)}</td>
-                <td class="px-4 py-2.5 font-medium text-zinc-200">{job.nick}</td>
+                <td class="px-4 py-2.5 font-medium text-zinc-200">
+                  <span class="inline-flex flex-wrap items-center gap-1.5">
+                    {job.nick}
+                    {#if job.source === 'channel_points'}
+                      <span class="chip chip-amber">Баллы</span>
+                    {/if}
+                  </span>
+                </td>
                 <td class="whitespace-nowrap px-4 py-2.5 text-zinc-400">{job.voice ? voiceLabel(voices, job.voice) : '—'}</td>
                 <td class="max-w-md px-4 py-2.5">
                   <p class="truncate text-zinc-300" title={segmentsText(job.text_segments, job.text)}>

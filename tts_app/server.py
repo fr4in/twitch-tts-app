@@ -24,6 +24,7 @@ from .service import TTSService
 from .tts.audio import resolve_output_device
 from .tts.providers.base import ProviderError
 from .twitch.auth import AuthError, NetworkError, is_safe_verification_uri
+from .twitch.eventsub import HelixError
 from .users import VALID_LEVELS
 
 log = logging.getLogger("tts_app")
@@ -73,6 +74,10 @@ class UserBody(BaseModel):
     speak_nick: bool = False
     no_command: bool = False
     blocked: bool = False
+
+
+class AuthStartBody(BaseModel):
+    groups: list[str] = Field(default_factory=list)
 
 
 class AutostartBody(BaseModel):
@@ -448,9 +453,12 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         return svc.auth_status()
 
     @app.post("/api/auth/start")
-    async def api_auth_start() -> dict[str, Any]:
+    async def api_auth_start(body: AuthStartBody | None = Body(default=None)) -> dict[str, Any]:
         try:
-            flow = await svc.start_auth()
+            if body is None:
+                flow = await svc.start_auth()
+            else:
+                flow = await svc.start_auth(groups=body.groups)
         except NetworkError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except (ValueError, AuthError) as exc:
@@ -468,6 +476,38 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     async def api_auth_logout() -> dict[str, Any]:
         await svc.logout()
         return svc.auth_status()
+
+    @app.get("/api/channel_points/rewards")
+    async def api_channel_point_rewards() -> dict[str, Any]:
+        try:
+            rewards = await svc.channel_point_rewards()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except HelixError as exc:
+            if exc.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Токен Twitch недействителен — войдите с Twitch заново.",
+                ) from exc
+            if exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Награды Channel Points доступны только компаньонам и партнёрам Twitch.",
+                ) from exc
+            if exc.status_code == 0:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Twitch недоступен — проверьте соединение и попробуйте ещё раз.",
+                ) from exc
+            raise HTTPException(
+                status_code=502,
+                detail="Не удалось получить награды Channel Points из Twitch.",
+            ) from exc
+        except NetworkError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"rewards": rewards}
 
     # ---------------------------------------------------------------- autostart
 

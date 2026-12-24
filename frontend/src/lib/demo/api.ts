@@ -2,6 +2,7 @@ import type {
   AuthStatus,
   AutostartStatus,
   CacheSettings,
+  ChannelPointReward,
   Config,
   Device,
   FallbackSettings,
@@ -116,19 +117,62 @@ const initialConfig: Config = {
   },
   updates: { auto_check: false, auto_install: false },
   hotkeys: { enabled: true, start: 'ctrl+kp_5', stop: 'ctrl+kp_6', skip: 'ctrl+kp_3' },
+  channel_points: { enabled: true, reward_id: 'demo-tts', reward_title: 'Озвучка сообщения' },
   max_queue: 30,
 }
 
-let config: Config = clone(initialConfig)
+const DEMO_CHANNEL_POINT_REWARDS: ChannelPointReward[] = [
+  {
+    id: 'demo-tts',
+    title: 'Озвучка сообщения',
+    cost: 500,
+    prompt: 'Введите текст, который озвучит бот',
+    is_user_input_required: true,
+    is_enabled: true,
+    is_paused: false,
+  },
+  {
+    id: 'demo-shout',
+    title: 'Крик в эфир',
+    cost: 1000,
+    prompt: 'Без ввода текста',
+    is_user_input_required: false,
+    is_enabled: true,
+    is_paused: false,
+  },
+]
 
-function demoAuth(authorized = true): AuthStatus {
+let config: Config = clone(initialConfig)
+let demoChannelPointsGranted = false
+
+function demoAuth(authorized = true, channelPointsGranted = demoChannelPointsGranted): AuthStatus {
+  const scopes = authorized ? ['user:read:chat', 'chat:read'] : []
+  if (authorized && channelPointsGranted) {
+    scopes.push('channel:read:redemptions')
+  }
+  const chatGranted = scopes.includes('user:read:chat') && scopes.includes('chat:read')
+  const pointsGranted = scopes.includes('channel:read:redemptions')
   return {
     tokens: {
       authorized,
       login: authorized ? 'demo_channel' : '',
       user_id: authorized ? '100001' : '',
-      scopes: authorized ? ['user:read:chat', 'chat:read'] : [],
+      scopes,
       required_scopes: ['user:read:chat', 'chat:read'],
+      scope_groups: {
+        chat: {
+          scopes: ['user:read:chat', 'chat:read'],
+          missing: chatGranted ? [] : ['user:read:chat', 'chat:read'],
+          granted: chatGranted,
+          required: true,
+        },
+        channel_points: {
+          scopes: ['channel:read:redemptions'],
+          missing: pointsGranted ? [] : ['channel:read:redemptions'],
+          granted: pointsGranted,
+          required: false,
+        },
+      },
       extra_scopes: [],
       expires_at: authorized ? nowSec() + 30 * 86400 : null,
       has_tokens: authorized,
@@ -151,7 +195,7 @@ function demoAuth(authorized = true): AuthStatus {
   }
 }
 
-let auth: AuthStatus = demoAuth(true)
+let auth: AuthStatus = demoAuth(true, false)
 
 function makeProvider(
   id: string,
@@ -447,6 +491,27 @@ function seedDemoData(): void {
       skip_reason: 'Только смайлы',
       created_at: base - 10,
       updated_at: base - 10,
+    },
+    {
+      id: 'demo-job-4',
+      message_id: 'demo-redemption-1',
+      source: 'channel_points',
+      nick: 'streamfan',
+      display_name: 'StreamFan',
+      level: 'all',
+      voice: 'fish_nyusha',
+      text: 'спасибо за баллы',
+      speak_text: 'спасибо за баллы',
+      text_segments: [],
+      status: 'done',
+      error: null,
+      skip_reason: null,
+      engine: 'fish/s3-pro-free',
+      timings: makeTimings(980),
+      duration_ms: 2100,
+      play_started_at: base - 4,
+      created_at: base - 6,
+      updated_at: base - 4,
     },
   ]
   logs = []
@@ -958,6 +1023,12 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
     }
     if (pathname === '/api/autostart') return reply(autostart)
     if (pathname === '/api/auth/status') return reply(auth)
+    if (pathname === '/api/channel_points/rewards') {
+      if (!auth.tokens.authorized) {
+        return Promise.reject(new Error('Демо: нет авторизации Twitch'))
+      }
+      return reply({ rewards: DEMO_CHANNEL_POINT_REWARDS })
+    }
     if (pathname === '/api/logs') {
       const limit = Math.max(1, Math.min(500, Number(params.get('limit') ?? 300)))
       return reply({ logs: logs.slice(-limit) })
@@ -991,6 +1062,10 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
       return reply({ ok: true })
     }
     if (pathname === '/api/auth/start') {
+      const groups = Array.isArray(body?.groups) ? body.groups.map((item) => String(item)) : []
+      const wantsPoints =
+        groups.includes('channel_points') || (groups.length === 0 && config.channel_points.enabled)
+      if (wantsPoints) demoChannelPointsGranted = true
       auth = demoAuth(true)
       emit('auth', auth)
       return reply({ flow: auth.flow, status: auth })
@@ -1000,6 +1075,7 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
       return reply(auth)
     }
     if (pathname === '/api/auth/logout') {
+      demoChannelPointsGranted = false
       auth = demoAuth(false)
       emit('auth', auth)
       return reply(auth)

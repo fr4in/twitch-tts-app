@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -33,8 +34,18 @@ VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
 # user:read:chat — EventSub channel.chat.message, chat:read — IRC-канал для
-# настоящего тега first-msg.
+# настоящего тега first-msg. Эти права обязательны для любого токена.
 REQUIRED_SCOPES = ["user:read:chat", "chat:read"]
+# Опциональные группы запрашиваются только при необходимости. Старый токен
+# без них остаётся полностью рабочим для чата.
+OPTIONAL_SCOPE_GROUPS: dict[str, tuple[str, ...]] = {
+    "channel_points": ("channel:read:redemptions",),
+}
+SCOPE_GROUPS: dict[str, tuple[str, ...]] = {
+    "chat": tuple(REQUIRED_SCOPES),
+    **OPTIONAL_SCOPE_GROUPS,
+}
+KNOWN_SCOPES = frozenset(scope for group in SCOPE_GROUPS.values() for scope in group)
 SCOPES_VALUE = " ".join(REQUIRED_SCOPES)
 REFRESH_MARGIN_SECONDS = 300
 DEVICE_DEFAULT_INTERVAL = 5.0
@@ -61,6 +72,50 @@ class NetworkError(RuntimeError):
     pass
 
 
+def normalize_scope_groups(groups: Iterable[str] | None) -> list[str]:
+    """Проверить и нормализовать список групп скоупов."""
+    out: list[str] = []
+    for raw in groups or ():
+        name = str(raw or "").strip().lower()
+        if not name:
+            continue
+        if name not in SCOPE_GROUPS:
+            raise ValueError(f"Неизвестная группа прав Twitch: {name}")
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def requested_scopes(groups: Iterable[str] | None = None) -> list[str]:
+    """Базовые скоупы + скоупы запрошенных опциональных групп."""
+    scopes = list(REQUIRED_SCOPES)
+    for group in normalize_scope_groups(groups or ()):
+        for scope in SCOPE_GROUPS[group]:
+            if scope not in scopes:
+                scopes.append(scope)
+    return scopes
+
+
+def _check_validation_claims(
+    validation: dict[str, Any],
+    *,
+    client_id: str,
+    mismatch_message: str,
+    scopes_prefix: str,
+    scopes_suffix: str = "",
+    require_client_id: bool = False,
+    required_scopes: Iterable[str] | None = None,
+) -> None:
+    token_client_id = str(validation.get("client_id") or "")
+    if (require_client_id or client_id) and token_client_id != client_id:
+        raise AuthError(mismatch_message)
+    scopes = validation.get("scopes") or []
+    expected = list(REQUIRED_SCOPES if required_scopes is None else required_scopes)
+    missing = [scope for scope in expected if scope not in scopes]
+    if missing:
+        raise AuthError(scopes_prefix + ", ".join(missing) + scopes_suffix)
+
+
 def _oauth_error_text(response: httpx.Response) -> str:
     """Достать код/сообщение ошибки Twitch, не логируя тело целиком."""
     try:
@@ -80,24 +135,6 @@ def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
     raw = _oauth_error_text(response)
     code = raw.lower()
     return code, mask_secrets(raw)[:200]
-
-
-def _check_validation_claims(
-    validation: dict[str, Any],
-    *,
-    client_id: str,
-    mismatch_message: str,
-    scopes_prefix: str,
-    scopes_suffix: str = "",
-    require_client_id: bool = False,
-) -> None:
-    token_client_id = str(validation.get("client_id") or "")
-    if (require_client_id or client_id) and token_client_id != client_id:
-        raise AuthError(mismatch_message)
-    scopes = validation.get("scopes") or []
-    missing = [scope for scope in REQUIRED_SCOPES if scope not in scopes]
-    if missing:
-        raise AuthError(scopes_prefix + ", ".join(missing) + scopes_suffix)
 
 
 def _is_client_config_error(code: str) -> bool:
@@ -222,7 +259,8 @@ class TokenStore:
 
     def info(self, expected_client_id: str | None = None) -> dict[str, Any]:
         data = self.load()
-        scopes = list(data.get("scopes") or [])
+        scopes = [str(scope) for scope in (data.get("scopes") or []) if str(scope)]
+        scopes_set = set(scopes)
         has_refresh = bool(data.get("refresh_token"))
         has_access = bool(data.get("access_token"))
         stored_client_id = str(data.get("client_id") or "").strip()
@@ -230,17 +268,27 @@ class TokenStore:
         client_ok = not expected or stored_client_id == expected
         client_mismatch = bool(expected and stored_client_id and stored_client_id != expected)
         client_missing = bool(expected and not stored_client_id)
-        scopes_ok = all(scope in scopes for scope in REQUIRED_SCOPES)
+        scope_groups: dict[str, dict[str, Any]] = {}
+        for name, group_scopes in SCOPE_GROUPS.items():
+            missing = [scope for scope in group_scopes if scope not in scopes_set]
+            scope_groups[name] = {
+                "scopes": list(group_scopes),
+                "missing": missing,
+                "granted": not missing,
+                "required": name == "chat",
+            }
+        scopes_ok = bool(scope_groups["chat"]["granted"])
         return {
             "authorized": bool(has_access and has_refresh and scopes_ok and client_ok),
             "login": data.get("login") or "",
             "user_id": data.get("user_id") or "",
             "scopes": scopes,
             "required_scopes": list(REQUIRED_SCOPES),
+            "scope_groups": scope_groups,
             # Лишние права бывают только у токена, скопированного из другого
-            # приложения (например, Twitch AI Moderator): сам TTS просит
-            # исключительно REQUIRED_SCOPES.
-            "extra_scopes": [scope for scope in scopes if scope not in REQUIRED_SCOPES],
+            # приложения (например, Twitch AI Moderator): сам TTS просит только
+            # базовые права и включённые пользователем опциональные группы.
+            "extra_scopes": [scope for scope in scopes if scope not in KNOWN_SCOPES],
             "expires_at": data.get("expires_at"),
             "refresh_issued_at": data.get("refresh_issued_at"),
             "has_tokens": bool(has_access or has_refresh),
@@ -472,6 +520,7 @@ class DeviceCodeFlow:
         log_fn: Callable[[str], None] | None = None,
         timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        groups: Iterable[str] | None = None,
     ):
         self.store = store
         self.client_id = (client_id or "").strip()
@@ -480,6 +529,9 @@ class DeviceCodeFlow:
         self._log = log_fn or (lambda message: log.info("[oauth] %s", message))
         self.timeout = timeout
         self.transport = transport
+        self.groups = normalize_scope_groups(groups)
+        self.scopes = requested_scopes(self.groups)
+        self.scopes_value = " ".join(self.scopes)
         self.mode = "confidential" if self.client_secret else "public"
         self.status: dict[str, Any] = dict(DEVICE_IDLE_STATUS, mode=self.mode)
         self._poll_task: asyncio.Task | None = None
@@ -512,7 +564,7 @@ class DeviceCodeFlow:
             async with self._make_client() as client:
                 response = await client.post(
                     DEVICE_URL,
-                    data={"client_id": self.client_id, "scopes": SCOPES_VALUE},
+                    data={"client_id": self.client_id, "scopes": self.scopes_value},
                 )
         except httpx.HTTPError as exc:
             raise NetworkError(f"Twitch недоступен: {exc.__class__.__name__}") from exc
@@ -658,7 +710,7 @@ class DeviceCodeFlow:
             {
                 "device_code": self._device_code,
                 "grant_type": DEVICE_GRANT_TYPE,
-                "scopes": SCOPES_VALUE,
+                "scopes": self.scopes_value,
             }
         )
         try:
@@ -702,6 +754,7 @@ class DeviceCodeFlow:
             mismatch_message="Токен Twitch выдан для другого приложения — войдите заново.",
             scopes_prefix="Не выданы обязательные права: ",
             require_client_id=True,
+            required_scopes=self.scopes,
         )
 
     async def _accept_token(self, token: dict[str, Any]) -> None:

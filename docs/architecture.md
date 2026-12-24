@@ -56,8 +56,8 @@ flowchart LR
 | `tts_app/tts/supertonic.py`, `piper.py` | Локальный синтез через ONNX Runtime (без `torch`) |
 | `tts_app/tts/audio_cache.py` | In-memory LRU-кэш коротких фраз (128 записей / ~20 МБ, по умолчанию выключен): сырой PCM до `audio_fx`, ключ с параметрами запроса |
 | `tts_app/tts/providers/` | Облачные TTS-провайдеры и экспериментальный `local_tts` (OpenAI-совместимый `/v1/audio/speech`), `CloudTtsStore` (`data/cloud_tts.json`), потоковый лимит ответа |
-| `tts_app/twitch/auth.py` | Device Code Flow, хранение/обновление/ротация токенов, классификация ошибок OAuth |
-| `tts_app/twitch/eventsub.py` | EventSub WebSocket: подписка `channel.chat.message`, keepalive, итеративный reconnect, дедупликация |
+| `tts_app/twitch/auth.py` | Device Code Flow, хранение/обновление/ротация токенов, классификация ошибок OAuth; обязательные права чата и опциональные группы (`channel_points` — `channel:read:redemptions`), старые токены без опциональных прав остаются авторизованными |
+| `tts_app/twitch/eventsub.py` | EventSub WebSocket: подписки `channel.chat.message` и опционально `channel.channel_points_custom_reward_redemption.add` на выбранную награду, keepalive, итеративный reconnect, дедупликация по `message_id` |
 | `tts_app/twitch/irc_first_msg.py` | Авторизованный IRC только для тегов `first-msg`/`id`, `FirstMsgResolver` |
 | `tts_app/updater.py` | Проверка `update.json`, скачивание, SHA-256, безопасная распаковка, PowerShell-установщик |
 | `overlay/index.html` | OBS Browser Source: SSE-события и воспроизведение WAV |
@@ -72,6 +72,7 @@ flowchart LR
 - **Владение состоянием:** `TwitchRunner` ведёт Twitch-задачи, чат-очередь, OAuth и состояния бота; `TtsPipeline` — очереди, задания, воркеры, ограничение отставания воспроизведения, причины пропусков, `ChatFilterState`, `EmoteCatalog` и overlay-аудио; `TTSService` связывает их и публикует события. Локальные ONNX-модели прогреваются после старта бота и выгружаются при остановке бота или после 10 минут без локального синтеза (generation worker проверяет простой в idle-цикле). Фоновый прогрев локальных голосов больше не запускается при старте приложения.
 - **Общие данные:** `PipelineState._jobs_lock` (`threading.RLock`) защищает `jobs`, `_cancel_events` и `_timing_marks`; `stats` — общий словарь без отдельного lock; очереди `gen_queue`/`play_queue` потокобезопасны (`queue.Queue`), overlay-аудио защищено отдельным `_overlay_lock`; события идут через `EventBus` (SSE).
 - **Состояния бота:** `stopped`, `connecting`, `connected`, `reconnecting`, `unauthorized`, `error`. Состояния EventSub и IRC объединяются в `TwitchRunner._recompute_bot_state`.
+- **Channel Points:** `EventSubClient` принимает уведомления только выбранной награды и передаёт их через `TwitchRunner` в `TtsPipeline.handle_channel_points_redemption`; редимпы дедуплицируются по `message_id` и `redemption.id`. В `evaluate_message(channel_points=True)` обходятся команда, роли, кулдаун и fast-chat, но сохраняются фильтры текста, `max_chars`, голос пользователя и префикс ника. Награды читаются через Helix (`/api/channel_points/rewards`) с `is_user_input_required`; авто-статусы `FULFILLED`/`CANCELED` не используются, потому что PATCH доступен только для наград, созданных тем же Client-Id.
 - **Остановка и аварийный режим:** `TTSService.shutdown()` останавливает бота, затем воркеры и только потом закрывает SQLite. `TtsPipeline` при частых ошибках синтеза вызывает узкий callback через `TTSService._request_emergency_stop` → `TwitchRunner.request_emergency_stop`, который планирует `TwitchRunner.emergency_stop` в event loop без удержания `_jobs_lock`.
 
 ## Хранение данных (portable)

@@ -54,6 +54,7 @@ export interface Config {
   special_rules: { first_msg_without_command: boolean; first_msg_voice: string; first_msg_random: boolean }
   all_messages: { enabled: boolean }
   fast_chat: { enabled: boolean; threshold: number; window_sec: number; pause_sec: number; max_queue: number; max_backlog_sec: number }
+  channel_points: { enabled: boolean; reward_id: string; reward_title: string }
   updates: { auto_check: boolean; auto_install: boolean }
   hotkeys: { enabled: boolean; start: string; stop: string; skip: string }
   max_queue: number
@@ -103,6 +104,7 @@ export interface Job {
   display_name: string
   level: string
   voice: string
+  source?: string
   text: string
   speak_text?: string
   text_segments?: JobTextSegment[] | null
@@ -335,6 +337,13 @@ export interface AuthFlow {
   mode: 'public' | 'confidential' | string
 }
 
+export interface AuthScopeGroup {
+  scopes: string[]
+  missing: string[]
+  granted: boolean
+  required: boolean
+}
+
 export interface AuthStatus {
   tokens: {
     authorized: boolean
@@ -342,6 +351,7 @@ export interface AuthStatus {
     user_id: string
     scopes: string[]
     required_scopes: string[]
+    scope_groups?: Record<string, AuthScopeGroup>
     extra_scopes: string[]
     expires_at: number | null
     refresh_issued_at?: number | null
@@ -355,6 +365,16 @@ export interface AuthStatus {
   default_client_id: string
   client_mode: 'public' | 'confidential' | string
   client_configured: boolean
+}
+
+export interface ChannelPointReward {
+  id: string
+  title: string
+  cost: number
+  prompt: string
+  is_user_input_required: boolean
+  is_enabled: boolean
+  is_paused: boolean
 }
 
 export interface AutostartStatus {

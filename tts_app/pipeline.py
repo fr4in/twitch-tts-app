@@ -28,6 +28,7 @@ from .users import UserStore
 ACTIVE_STATUSES = ("queued", "synthesizing", "ready", "playing")
 TERMINAL_STATUSES = ("done", "skipped", "error")
 MAX_HISTORY_JOBS = 120
+MAX_RECENT_REDEMPTIONS = 2000
 MAX_OVERLAY_AUDIO = 40
 OVERLAY_AUDIO_TTL = 900.0
 FAST_CHAT_LOG_INTERVAL = 5.0
@@ -340,6 +341,7 @@ class TtsPipeline:
         self._worker_threads: list[threading.Thread] = []
         self.last_used: dict[str, float] = {}
         self._recent_messages: OrderedDict[str, bool] = OrderedDict()
+        self._recent_redemptions: OrderedDict[str, bool] = OrderedDict()
         self._chat_lock = threading.Lock()
         self._fast_chat_times: deque[float] = deque()
         self._fast_chat_log = _ThrottledLog()
@@ -506,6 +508,7 @@ class TtsPipeline:
         reason: str,
         *,
         user_entry: Any = None,
+        source: str = "chat",
     ) -> str:
         job_id = msg.message_id or uuid.uuid4().hex[:12]
         text = (
@@ -530,6 +533,7 @@ class TtsPipeline:
             "display_name": msg.display_name,
             "level": level,
             "voice": decision.voice if decision is not None else "",
+            "source": source,
             "text": text,
             "speak_text": speak_text,
             "status": "skipped",
@@ -767,6 +771,154 @@ class TtsPipeline:
             "timings": None,
             "created_at": now,
             "updated_at": now,
+        }
+        self.state.add_job(job_id, entry, cancel_event)
+        self.stats["accepted"] += 1
+        self.gen_queue.put(job)
+        self._publish_jobs()
+        self._publish_status()
+
+    def handle_channel_points_redemption(self, event: dict[str, Any]) -> None:
+        """Озвучить текст из награды Channel Points (Channel Points — платная награда зрителя)."""
+        if not isinstance(event, dict):
+            return
+        cfg = self.store.get()
+        if not cfg.channel_points.enabled:
+            return
+        reward = event.get("reward") if isinstance(event.get("reward"), dict) else {}
+        configured_reward = str(cfg.channel_points.reward_id or "").strip()
+        reward_id = str(reward.get("id") or "").strip()
+        if not configured_reward or not reward_id or reward_id != configured_reward:
+            return
+        status = str(event.get("status") or "").strip().lower()
+        if status and status != "unfulfilled":
+            return
+        redemption_id = str(event.get("id") or "").strip()
+        if not redemption_id:
+            return
+        if redemption_id in self._recent_redemptions:
+            return
+        self._recent_redemptions[redemption_id] = True
+        while len(self._recent_redemptions) > MAX_RECENT_REDEMPTIONS:
+            self._recent_redemptions.popitem(last=False)
+
+        nick = str(event.get("user_login") or "").strip().lower()
+        if not nick:
+            return
+        display_name = str(event.get("user_name") or nick)
+        text = str(event.get("user_input") or "")
+        reward_title = str(reward.get("title") or cfg.channel_points.reward_title or "награда")
+        if not text.strip():
+            self.log.info(
+                "[баллы] %s: пустой текст награды «%s» — пропущено",
+                nick,
+                reward_title,
+            )
+            return
+        event_time = time.time()
+        self.users.mark_chatter_seen(nick)
+        msg = ChatMessage(
+            message_id=f"redemption-{redemption_id}",
+            nick=nick,
+            display_name=display_name,
+            text=text,
+        )
+        user_entry = self.users.get_user(nick)
+        filters = cfg.chat_filters
+        emote_codes: frozenset[str] = frozenset()
+        if filters.strip_emotes and filters.third_party_emote_sets:
+            self.refresh_emote_catalog_if_needed()
+            emote_codes = self.emote_catalog.codes()
+        decision = evaluate_message(
+            msg,
+            cfg,
+            user_entry,
+            self.registry.available_aliases(),
+            self.last_used,
+            event_time,
+            filter_state=self._chat_filter_state,
+            emote_codes=emote_codes,
+            channel_points=True,
+        )
+        for line in decision.log_lines:
+            self.log.info(line)
+        if not decision.accepted:
+            reason = decision.reason_text or (
+                "Пустой текст награды" if decision.reason == "empty" else "Награда пропущена"
+            )
+            self.stats["skipped"] += 1
+            self.log.info(
+                "[баллы] %s: награда «%s» пропущена — %s",
+                nick,
+                reward_title,
+                reason,
+            )
+            self._record_skipped_job(
+                msg,
+                decision,
+                event_time,
+                f"Награда: {reason}",
+                user_entry=user_entry,
+                source="channel_points",
+            )
+            self._publish_jobs()
+            self._publish_status()
+            return
+
+        effective_limit = cfg.max_queue
+        pending = self.state.active_count()
+        if pending >= effective_limit:
+            self.stats["skipped"] += 1
+            message = f"Очередь переполнена ({effective_limit})"
+            self.log.info(
+                "[баллы] %s: %s — награда «%s» пропущена",
+                nick,
+                message.lower(),
+                reward_title,
+            )
+            self._record_skipped_job(
+                msg,
+                decision,
+                event_time,
+                message,
+                user_entry=user_entry,
+                source="channel_points",
+            )
+            self._publish_jobs()
+            self._publish_status()
+            return
+
+        job_id = msg.message_id
+        cancel_event = threading.Event()
+        job = TtsJob(
+            id=job_id,
+            message_id=msg.message_id,
+            nick=msg.nick,
+            display_name=msg.display_name,
+            level=decision.level,
+            voice=decision.voice,
+            text=decision.speak_text,
+            created_at=event_time,
+            cancel_event=cancel_event,
+        )
+        entry = {
+            "id": job_id,
+            "message_id": msg.message_id,
+            "nick": msg.nick,
+            "display_name": msg.display_name,
+            "level": decision.level,
+            "voice": decision.voice,
+            "source": "channel_points",
+            "text": decision.tts_text,
+            "speak_text": decision.speak_text,
+            "text_segments": list(decision.text_segments),
+            "status": "queued",
+            "skip_reason": None,
+            "error": None,
+            "engine": None,
+            "timings": None,
+            "created_at": event_time,
+            "updated_at": event_time,
         }
         self.state.add_job(job_id, entry, cancel_event)
         self.stats["accepted"] += 1

@@ -968,6 +968,91 @@ def _store_with_tokens(path: Path) -> TokenStore:
     return store
 
 
+def test_device_flow_requests_optional_channel_points_scope(tmp_path: Path) -> None:
+    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions"]
+    fake = FakeTwitch(client_id="cid", scopes=scopes, token_responses=[_ok_token()])
+    store = TokenStore(tmp_path / "tokens.json")
+    flow = DeviceCodeFlow(
+        store,
+        "cid",
+        "",
+        transport=fake.transport(),
+        groups=["channel_points"],
+    )
+
+    async def scenario() -> dict[str, Any]:
+        await flow.start()
+        return await _wait_finished(flow)
+
+    final = asyncio.run(scenario())
+    assert final["state"] == "done"
+    assert fake.forms("/oauth2/device") == [
+        {"client_id": "cid", "scopes": "user:read:chat chat:read channel:read:redemptions"}
+    ]
+    token_forms = fake.forms("/oauth2/token")
+    assert token_forms and all(
+        form["scopes"] == "user:read:chat chat:read channel:read:redemptions"
+        for form in token_forms
+    )
+    info = store.info("cid")
+    assert info["authorized"] is True
+    assert info["scope_groups"]["channel_points"]["granted"] is True
+    assert info["extra_scopes"] == []
+
+
+def test_auth_api_can_request_channel_points_without_logout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scopes = [*REQUIRED_SCOPES, "channel:read:redemptions"]
+    fake = FakeTwitch(
+        client_id=DEFAULT_TWITCH_CLIENT_ID,
+        scopes=scopes,
+        token_responses=[_ok_token()],
+        interval=0.01,
+    )
+    svc = _make_service(
+        tmp_path,
+        transport=fake.transport(),
+        config=Config(
+            auto_start=False,
+            channel="testchan",
+            channel_points={"enabled": True, "reward_id": "reward-1", "reward_title": "Награда"},
+        ),
+    )
+    _save_authorized_token(svc, age_seconds=0)
+    monkeypatch.setattr("tts_app.server.webbrowser.open", lambda _url: True)
+    app = create_app(svc)
+    with TestClient(app, headers={"X-TTS-Token": svc.api_token}) as client:
+        before = client.get("/api/auth/status").json()
+        assert before["tokens"]["authorized"] is True
+        assert before["tokens"]["scope_groups"]["channel_points"]["granted"] is False
+
+        started = client.post("/api/auth/start", json={"groups": ["channel_points"]})
+        assert started.status_code == 200
+        assert started.json()["flow"]["state"] == "waiting"
+
+        deadline = time.time() + 3.0
+        data: dict[str, Any] = {}
+        while time.time() < deadline:
+            data = client.get("/api/auth/status").json()
+            if data["flow"]["state"] == "done":
+                break
+            time.sleep(0.01)
+        assert data["flow"]["state"] == "done"
+        assert data["tokens"]["authorized"] is True
+        assert data["tokens"]["scope_groups"]["channel_points"]["granted"] is True
+        assert fake.device_calls == 1
+        forms = fake.forms("/oauth2/device")
+        assert forms == [
+            {
+                "client_id": DEFAULT_TWITCH_CLIENT_ID,
+                "scopes": "user:read:chat chat:read channel:read:redemptions",
+            }
+        ]
+    svc.users.close()
+
+
 @pytest.mark.parametrize("mode", ["500", "429", "timeout", "connect"])
 def test_token_manager_refresh_keeps_rotated_tokens_on_transient_validate_error(
     tmp_path: Path, mode: str

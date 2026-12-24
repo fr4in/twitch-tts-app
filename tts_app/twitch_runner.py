@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore
 from .pipeline import SKIP_REASON_BOT_STOPPED, SKIP_REASON_EMERGENCY_STOP
@@ -16,8 +16,10 @@ from .twitch.auth import (
     NetworkError,
     TokenManager,
     TokenStore,
+    normalize_scope_groups,
+    requested_scopes,
 )
-from .twitch.eventsub import EventSubClient
+from .twitch.eventsub import EventSubClient, HelixError, TwitchApi
 from .twitch.irc_first_msg import FIRST_MSG_TIMEOUT, FirstMsgResolver, IrcFirstMsgClient
 
 MAX_CHAT_QUEUE = 1000
@@ -50,6 +52,7 @@ class TwitchRunner:
         stop_bot_callback: Callable[[], Awaitable[None]],
         irc_client_factory: Callable[..., Any] | None = None,
         on_broadcaster_id: Callable[[str], None] | None = None,
+        handle_redemption_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.token_store = token_store
@@ -67,6 +70,7 @@ class TwitchRunner:
         self._stop_bot_callback = stop_bot_callback
         self._irc_client_factory = irc_client_factory or IrcFirstMsgClient
         self._on_broadcaster_id = on_broadcaster_id
+        self._handle_redemption_event = handle_redemption_event
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._twitch_task: asyncio.Task | None = None
@@ -257,6 +261,9 @@ class TwitchRunner:
             self._on_twitch_chat_event,
             on_state=self._on_twitch_state,
             on_broadcaster_id=self._on_broadcaster_id,
+            channel_points_enabled=bool(cfg.channel_points.enabled),
+            channel_points_reward_id=cfg.channel_points.reward_id,
+            on_redemption=self._on_twitch_redemption_event,
         )
         self._twitch_client = client
         irc_task = asyncio.create_task(
@@ -324,6 +331,15 @@ class TwitchRunner:
             self.log.warning("[twitch] очередь событий переполнена — старейшее сообщение отброшено")
         except Exception as exc:  # noqa: BLE001
             self.log.warning("[twitch] не удалось поставить сообщение в очередь: %s", exc)
+
+    def _on_twitch_redemption_event(self, event: dict[str, Any]) -> None:
+        callback = self._handle_redemption_event
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("[баллы] ошибка обработки награды: %s", exc)
 
     async def _chat_consumer_loop(self, chat_queue: asyncio.Queue) -> None:
         while True:
@@ -487,16 +503,22 @@ class TwitchRunner:
         self._publish_auth()
         return True
 
-    async def start_auth(self) -> dict[str, Any]:
+    async def start_auth(self, groups: Iterable[str] | None = None) -> dict[str, Any]:
         cfg = self.store.get()
         if not cfg.twitch_client_id:
             raise ValueError("Не задан Client ID приложения Twitch в настройках.")
+        if groups is None:
+            requested_groups = ["channel_points"] if cfg.channel_points.enabled else []
+        else:
+            requested_groups = normalize_scope_groups(groups)
+        scopes = requested_scopes(requested_groups)
         current = self._oauth_flow
         if (
             current is not None
             and current.status.get("state") == "waiting"
             and current.client_id == cfg.twitch_client_id
             and current.client_secret == cfg.twitch_client_secret
+            and list(getattr(current, "scopes", [])) == scopes
         ):
             return current.status_dict()
         await self._cancel_oauth()
@@ -506,6 +528,7 @@ class TwitchRunner:
             cfg.twitch_client_secret,
             on_finished=self._on_oauth_finished,
             transport=self._auth_transport,
+            groups=requested_groups,
         )
         self._oauth_flow = flow
         try:
@@ -515,8 +538,9 @@ class TwitchRunner:
                 self._oauth_flow = None
             raise
         self.log.info(
-            "[oauth] запрошен код устройства (%s)",
+            "[oauth] запрошен код устройства (%s%s)",
             "конфиденциальный клиент" if cfg.twitch_client_secret else "публичный клиент",
+            f", группы: {', '.join(requested_groups)}" if requested_groups else "",
         )
         self._publish_auth()
         return status
@@ -565,6 +589,68 @@ class TwitchRunner:
         self.log.info("[oauth] авторизация сброшена")
         self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
         self._publish_auth()
+
+    async def list_custom_rewards(self) -> list[dict[str, Any]]:
+        """Получить кастомные награды канала через Helix (нужен channel:read:redemptions)."""
+        cfg = self.store.get()
+        if not cfg.channel:
+            raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
+        info = self.token_store.info(cfg.twitch_client_id)
+        if not info["authorized"]:
+            raise ValueError("Нет авторизации Twitch — войдите с Twitch в панели.")
+        groups = info.get("scope_groups") or {}
+        if not (groups.get("channel_points") or {}).get("granted"):
+            raise ValueError(
+                "Нет доступа к наградам Channel Points — разрешите доступ в настройках."
+            )
+        manager = TokenManager(
+            self.token_store,
+            cfg.twitch_client_id,
+            cfg.twitch_client_secret,
+            transport=self._auth_transport,
+            lock=self._auth_serial_lock(),
+        )
+        api = TwitchApi(cfg.twitch_client_id)
+        tokens = await manager.ensure_valid()
+        access_token = str(tokens.get("access_token") or "")
+        try:
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
+            raw_rewards = await api.list_custom_rewards(broadcaster_id, access_token)
+        except HelixError as exc:
+            if exc.status_code != 401:
+                raise
+            tokens = await manager.force_refresh()
+            access_token = str(tokens.get("access_token") or "")
+            broadcaster_id = await self._resolve_broadcaster_id(api, cfg.channel, access_token)
+            raw_rewards = await api.list_custom_rewards(broadcaster_id, access_token)
+        rewards: list[dict[str, Any]] = []
+        for item in raw_rewards:
+            rewards.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "title": str(item.get("title") or ""),
+                    "cost": int(item.get("cost") or 0),
+                    "prompt": str(item.get("prompt") or ""),
+                    "is_user_input_required": bool(item.get("is_user_input_required")),
+                    "is_enabled": bool(item.get("is_enabled", True)),
+                    "is_paused": bool(item.get("is_paused", False)),
+                }
+            )
+        return rewards
+
+    async def _resolve_broadcaster_id(
+        self,
+        api: TwitchApi,
+        channel_login: str,
+        access_token: str,
+    ) -> str:
+        client = self._twitch_client
+        if client is not None and client.broadcaster_user_id:
+            return client.broadcaster_user_id
+        channel = await api.get_user_by_login(channel_login, access_token)
+        if not channel:
+            raise ValueError(f"Канал Twitch не найден: {channel_login}")
+        return str(channel.get("id") or "")
 
     # ------------------------------------------------------------------ emergency stop
 

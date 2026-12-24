@@ -4,6 +4,7 @@ import type {
   AuthStatus,
   AutostartStatus,
   CacheSettings,
+  ChannelPointReward,
   Config,
   Device,
   FallbackSettings,
@@ -495,6 +496,16 @@ class AppState {
     return cfg
   }
 
+  async updateChannelPoints(patch: Partial<Config['channel_points']>): Promise<Config> {
+    const current = this.config?.channel_points ?? { enabled: false, reward_id: '', reward_title: '' }
+    return this.patchConfig({ channel_points: { ...current, ...patch } })
+  }
+
+  async refreshChannelPointRewards(): Promise<ChannelPointReward[]> {
+    const response = await api<{ rewards: ChannelPointReward[] }>('/api/channel_points/rewards')
+    return response.rewards
+  }
+
   async startBot(): Promise<void> {
     this.busyAction = 'start'
     try {
@@ -525,11 +536,24 @@ class AppState {
     }
   }
 
-  async startAuth(): Promise<void> {
+  async startAuth(groups?: string[]): Promise<void> {
     try {
-      await api<{ flow: AuthStatus['flow'] }>('/api/auth/start', { method: 'POST' })
-      await this.refreshAuth()
-      this.toast('Открыл Twitch — подтвердите код, показанный в панели', 'info')
+      const init: RequestInit = { method: 'POST' }
+      if (groups && groups.length > 0) {
+        init.headers = { 'Content-Type': 'application/json' }
+        init.body = JSON.stringify({ groups })
+      }
+      const response = await api<{ flow: AuthStatus['flow']; status?: AuthStatus }>(
+        '/api/auth/start',
+        init,
+      )
+      if (response.status) this.auth = response.status
+      else await this.refreshAuth()
+      if (response.flow?.state === 'waiting') {
+        this.toast('Открыл Twitch — подтвердите код, показанный в панели', 'info')
+      } else if (groups?.includes('channel_points')) {
+        this.toast('Доступ к наградам Channel Points выдан', 'success')
+      }
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error), 'error')
     }

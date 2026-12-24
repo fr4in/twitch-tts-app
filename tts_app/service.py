@@ -143,6 +143,7 @@ class TTSService:
             stop_bot_callback=lambda: self.stop_bot(),
             irc_client_factory=lambda *args, **kwargs: IrcFirstMsgClient(*args, **kwargs),
             on_broadcaster_id=self._on_broadcaster_id,
+            handle_redemption_event=self.handle_channel_points_redemption,
         )
         self._pipeline = TtsPipeline(
             store=self.store,
@@ -407,8 +408,8 @@ class TTSService:
         """
         return await self._twitch.refresh_token_if_due()
 
-    async def start_auth(self) -> dict[str, Any]:
-        return await self._twitch.start_auth()
+    async def start_auth(self, groups: list[str] | None = None) -> dict[str, Any]:
+        return await self._twitch.start_auth(groups=groups)
 
     async def cancel_auth(self) -> dict[str, Any]:
         return await self._twitch.cancel_auth()
@@ -421,6 +422,9 @@ class TTSService:
 
     async def logout(self) -> None:
         await self._twitch.logout()
+
+    async def channel_point_rewards(self) -> list[dict[str, Any]]:
+        return await self._twitch.list_custom_rewards()
 
     # ------------------------------------------------------------------ config
 
@@ -482,7 +486,10 @@ class TTSService:
             await self._cancel_oauth()
             async with self._auth_serial_lock():
                 self.publish_auth()
-        connection_changed = old.channel != new.channel or auth_changed
+        channel_points_changed = old.channel_points != new.channel_points
+        connection_changed = old.channel != new.channel or auth_changed or channel_points_changed
+        if channel_points_changed and self._bot_running():
+            self.log.info("[настройки] параметры наград Channel Points изменены — переподключаю EventSub")
         if connection_changed and self._bot_running():
             await self.stop_bot()
             if new.channel:
@@ -559,6 +566,9 @@ class TTSService:
         self._pipeline.handle_chat_event(
             event, first_msg=first_msg, received_at=received_at
         )
+
+    def handle_channel_points_redemption(self, event: dict[str, Any]) -> None:
+        self._pipeline.handle_channel_points_redemption(event)
 
     def _update_job(self, job_id: str, **fields: Any) -> None:
         self._pipeline._update_job(job_id, **fields)

@@ -23,6 +23,7 @@
   } from '@lucide/svelte'
   import Toggle from '../components/Toggle.svelte'
   import CloudProviders from '../components/CloudProviders.svelte'
+  import ChannelPointsSettings from '../components/ChannelPointsSettings.svelte'
   import { app } from '../lib/state.svelte'
   import type { SettingsSection } from '../lib/state.svelte'
   import { formatHotkey, LEVEL_LABELS, LEVEL_ORDER, pluralize } from '../lib/format'
@@ -80,6 +81,7 @@
     special_rules: { first_msg_without_command: false, first_msg_voice: '', first_msg_random: false },
     all_messages: { enabled: false },
     fast_chat: { enabled: true, threshold: 5, window_sec: 10, pause_sec: 3, max_queue: 5, max_backlog_sec: 3 },
+    channel_points: { enabled: false, reward_id: '', reward_title: '' },
     updates: { auto_check: true, auto_install: false },
     hotkeys: { enabled: false, start: '', stop: '', skip: '' },
     max_queue: 30,
@@ -231,6 +233,10 @@
     saving = true
     try {
       const payload = JSON.parse(JSON.stringify(draft)) as Record<string, unknown>
+      if (app.config?.channel_points) {
+        // Карточка Channel Points сохраняется сразу, не перетираем её устаревшим draft.
+        payload.channel_points = app.config.channel_points
+      }
       if (clearClientSecret && !draft.twitch_client_secret) {
         payload.twitch_client_secret_clear = true
       }
@@ -1194,6 +1200,8 @@
         </div>
       {/if}
     </section>
+
+    <ChannelPointsSettings />
 
     {:else if app.settingsSection === 'app'}
     <!-- Хоткеи -->

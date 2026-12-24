@@ -105,6 +105,7 @@ def evaluate_message(
     rng: random.Random | None = None,
     filter_state: ChatFilterState | None = None,
     emote_codes: Iterable[str] | None = None,
+    channel_points: bool = False,
 ) -> Decision:
     voices = {normalize_voice_alias(v) for v in available_voices}
     voices.discard("")
@@ -121,13 +122,13 @@ def evaluate_message(
     nick = msg.nick
     lower_text = text.lower()
     lower_command = command.lower()
-    has_command = lower_text.startswith(lower_command) and (
+    has_command = not channel_points and lower_text.startswith(lower_command) and (
         len(lower_text) == len(lower_command) or lower_text[len(lower_command)].isspace()
     )
 
     user_no_command = bool(user_entry.no_command) if user_entry else False
     first_msg_no_command = bool(cfg.special_rules.first_msg_without_command and msg.is_first_msg)
-    accepts_without_command = user_no_command or first_msg_no_command
+    accepts_without_command = channel_points or user_no_command or first_msg_no_command
     all_messages = bool(cfg.all_messages.enabled)
     plain_all = all_messages and not has_command
 
@@ -142,7 +143,7 @@ def evaluate_message(
             level=effective_level(msg, user_entry),
         )
 
-    if not accepts_without_command and not can_use_command(msg, cfg, user_entry):
+    if not channel_points and not accepts_without_command and not can_use_command(msg, cfg, user_entry):
         role_title = _ROLE_TITLES.get(dynamic_role(msg), dynamic_role(msg))
         reason_text = f"Нет доступа: {role_title}"
         if plain_all:
@@ -325,17 +326,18 @@ def evaluate_message(
                 text_segments=tts_segments if dropped_tokens else [],
             )
 
-    cooldown = int(cfg.cooldown.get(level, 15))
-    last = float(last_used.get(nick.lower(), 0.0))
-    remaining = cooldown - (now - last)
-    if remaining > 0:
-        return Decision(
-            accepted=False,
-            reason="cooldown",
-            log_lines=[f"[бот] {nick}: кулдаун {remaining:.0f}с, пропущено"],
-            reason_text=f"Кулдаун: осталось {remaining:.0f} с",
-            level=level,
-        )
+    if not channel_points:
+        cooldown = int(cfg.cooldown.get(level, 15))
+        last = float(last_used.get(nick.lower(), 0.0))
+        remaining = cooldown - (now - last)
+        if remaining > 0:
+            return Decision(
+                accepted=False,
+                reason="cooldown",
+                log_lines=[f"[бот] {nick}: кулдаун {remaining:.0f}с, пропущено"],
+                reason_text=f"Кулдаун: осталось {remaining:.0f} с",
+                level=level,
+            )
 
     max_chars = max(1, int(cfg.max_chars.get(level, 80)))
     truncated = False
@@ -349,7 +351,7 @@ def evaluate_message(
     if should_add_nick_prefix(msg, cfg, user_entry):
         speak_text = f"{nick} пишет: {speak_body}"
 
-    log_lines.append(f"[бот] {nick} [{level}]: {voice_alias} — {tts_text}")
+    log_lines.append(f"[{'баллы' if channel_points else 'бот'}] {nick} [{level}]: {voice_alias} — {tts_text}")
     if dropped_tokens:
         log_lines.append(
             f"[бот] {nick}: не озвучено — {format_dropped_tokens(dropped_tokens)}"

@@ -86,6 +86,23 @@ class FastChatConfig(BaseModel):
     max_backlog_sec: float = Field(default=3.0, ge=0, le=120)
 
 
+class ChannelPointsConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = False
+    reward_id: str = ""
+    reward_title: str = ""
+
+    @field_validator("reward_id")
+    @classmethod
+    def _clean_reward_id(cls, value: Any) -> str:
+        return str(value or "").strip()[:120]
+
+    @field_validator("reward_title")
+    @classmethod
+    def _clean_reward_title(cls, value: Any) -> str:
+        return str(value or "").strip()[:200]
+
+
 class ChatFiltersConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     skip_replies_to_others: bool = False
@@ -175,6 +192,7 @@ class Config(BaseModel):
     special_rules: SpecialRules = Field(default_factory=SpecialRules)
     all_messages: AllMessagesConfig = Field(default_factory=AllMessagesConfig)
     fast_chat: FastChatConfig = Field(default_factory=FastChatConfig)
+    channel_points: ChannelPointsConfig = Field(default_factory=ChannelPointsConfig)
     updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     hotkeys: HotkeysConfig = Field(default_factory=HotkeysConfig)
 

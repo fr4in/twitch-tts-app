@@ -118,6 +118,31 @@ class TwitchApi:
             )
         return response.json()
 
+    async def list_custom_rewards(
+        self,
+        broadcaster_id: str,
+        access_token: str,
+    ) -> list[dict[str, Any]]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    f"{HELIX_BASE}/channel_points/custom_rewards",
+                    params={"broadcaster_id": broadcaster_id},
+                    headers=self._headers(access_token),
+                )
+        except httpx.HTTPError as exc:
+            raise HelixError(0, f"Twitch Helix недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise HelixError(
+                response.status_code,
+                f"Helix custom_rewards {response.status_code}: {response.text[:300]}",
+            )
+        try:
+            data = response.json().get("data") or []
+        except Exception:
+            data = []
+        return [item for item in data if isinstance(item, dict)]
+
 
 class EventSubClient:
     def __init__(
@@ -128,6 +153,9 @@ class EventSubClient:
         on_chat: Callable[[dict[str, Any]], None],
         on_state: Callable[[str, str], None] | None = None,
         on_broadcaster_id: Callable[[str], None] | None = None,
+        channel_points_enabled: bool = False,
+        channel_points_reward_id: str = "",
+        on_redemption: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.token_manager = token_manager
         self.client_id = client_id or ""
@@ -135,9 +163,13 @@ class EventSubClient:
         self.on_chat = on_chat
         self.on_state = on_state
         self.on_broadcaster_id = on_broadcaster_id
+        self.channel_points_enabled = bool(channel_points_enabled)
+        self.channel_points_reward_id = str(channel_points_reward_id or "").strip()
+        self.on_redemption = on_redemption
         self.api = TwitchApi(self.client_id)
         self.state = "idle"
         self.broadcaster_user_id = ""
+        self.channel_points_subscribed = False
         self._seen: OrderedDict[str, bool] = OrderedDict()
 
     def _set_state(self, state: str, message: str) -> None:
@@ -254,16 +286,37 @@ class EventSubClient:
                     continue
                 elif message_type == "notification":
                     subscription = payload.get("subscription") or {}
-                    if subscription.get("type") != "channel.chat.message":
+                    sub_type = str(subscription.get("type") or "")
+                    if sub_type not in (
+                        "channel.chat.message",
+                        "channel.channel_points_custom_reward_redemption.add",
+                    ):
                         continue
                     event_id = str(meta.get("message_id") or "")
                     if self._is_duplicate(event_id):
                         continue
                     event = payload.get("event") or {}
+                    if sub_type == "channel.chat.message":
+                        try:
+                            self.on_chat(event)
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("[twitch] ошибка обработки сообщения: %s", exc)
+                        continue
+                    if not self.channel_points_enabled or self.on_redemption is None:
+                        continue
+                    reward = event.get("reward") or {}
+                    if (
+                        self.channel_points_reward_id
+                        and str(reward.get("id") or "") != self.channel_points_reward_id
+                    ):
+                        continue
+                    status = str(event.get("status") or "").strip().lower()
+                    if status and status != "unfulfilled":
+                        continue
                     try:
-                        self.on_chat(event)
+                        self.on_redemption(event)
                     except Exception as exc:  # noqa: BLE001
-                        log.exception("[twitch] ошибка обработки сообщения: %s", exc)
+                        log.exception("[twitch] ошибка обработки награды Channel Points: %s", exc)
                 elif message_type == "session_reconnect":
                     session = payload.get("session") or {}
                     reconnect_url = str(session.get("reconnect_url") or "").strip()
@@ -273,6 +326,14 @@ class EventSubClient:
                     return "reconnect", reconnect_url, welcomed
                 elif message_type == "revocation":
                     subscription = payload.get("subscription") or {}
+                    sub_type = str(subscription.get("type") or "")
+                    if sub_type == "channel.channel_points_custom_reward_redemption.add":
+                        self.channel_points_subscribed = False
+                        log.warning(
+                            "[twitch] подписка на награды Channel Points отозвана Twitch (%s)",
+                            subscription.get("status") or "revoked",
+                        )
+                        continue
                     raise AuthError(
                         "подписка отозвана Twitch: "
                         f"{subscription.get('type')} ({subscription.get('status')}) — "
@@ -282,6 +343,7 @@ class EventSubClient:
     async def _subscribe(self, session_id: str, tokens: dict[str, Any]) -> None:
         if not session_id:
             raise RuntimeError("EventSub не прислал session_id")
+        self.channel_points_subscribed = False
         access_token = tokens["access_token"]
         try:
             channel = await self.api.get_user_by_login(self.channel_login, access_token)
@@ -330,4 +392,91 @@ class EventSubClient:
             "[twitch] подписка channel.chat.message создана (канал %s, id %s)",
             self.channel_login,
             self.broadcaster_user_id,
+        )
+        await self._subscribe_channel_points(session_id, tokens)
+
+    async def _create_channel_points_subscription(
+        self,
+        access_token: str,
+        condition: dict[str, str],
+        session_id: str,
+    ) -> None:
+        try:
+            await self.api.create_eventsub_subscription(
+                access_token,
+                "channel.channel_points_custom_reward_redemption.add",
+                "1",
+                condition,
+                session_id,
+            )
+        except HelixError as exc:
+            if exc.status_code == 409:
+                log.info(
+                    "[twitch] подписка на награды Channel Points уже существует для сессии"
+                )
+                return
+            raise
+
+    async def _subscribe_channel_points(
+        self,
+        session_id: str,
+        tokens: dict[str, Any],
+    ) -> None:
+        if not self.channel_points_enabled:
+            return
+        reward_id = str(self.channel_points_reward_id or "").strip()
+        if not reward_id:
+            log.info(
+                "[twitch] награды Channel Points включены, но награда не выбрана — подписка не создана"
+            )
+            return
+        scopes = {str(scope) for scope in (tokens.get("scopes") or [])}
+        if "channel:read:redemptions" not in scopes:
+            log.warning(
+                "[twitch] для наград Channel Points не хватает права channel:read:redemptions — "
+                "подтвердите доступ в панели"
+            )
+            return
+        condition = {
+            "broadcaster_user_id": self.broadcaster_user_id,
+            "reward_id": reward_id,
+        }
+        try:
+            await self._create_channel_points_subscription(
+                str(tokens.get("access_token") or ""),
+                condition,
+                session_id,
+            )
+        except HelixError as exc:
+            if exc.status_code == 401:
+                try:
+                    refreshed = await self.token_manager.force_refresh()
+                    await self._create_channel_points_subscription(
+                        str(refreshed.get("access_token") or ""),
+                        condition,
+                        session_id,
+                    )
+                except Exception as exc2:  # noqa: BLE001
+                    log.warning(
+                        "[twitch] не удалось подписаться на награды Channel Points после обновления токена: %s",
+                        exc2,
+                    )
+                    return
+            else:
+                log.warning(
+                    "[twitch] не удалось подписаться на награды Channel Points (%s): %s",
+                    exc.status_code,
+                    exc,
+                )
+                return
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "[twitch] не удалось подписаться на награды Channel Points: %s",
+                exc,
+            )
+            return
+        self.channel_points_subscribed = True
+        log.info(
+            "[twitch] подписка на награды Channel Points создана (reward %s)",
+            reward_id,
         )

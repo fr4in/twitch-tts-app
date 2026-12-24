@@ -430,7 +430,7 @@
           class="input"
           maxlength="45"
           bind:value={createDraft.title}
-          placeholder="Например, Озвучка сообщения"
+          placeholder="Например: Озвучка сообщения"
           autocomplete="off"
           disabled={createBusy}
         />

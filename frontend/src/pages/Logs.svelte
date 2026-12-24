@@ -14,6 +14,12 @@
       : app.logs,
   )
 
+  function logLevelClass(level: string): string {
+    if (level === 'error') return 'text-rose-300'
+    if (level === 'warning') return 'text-amber-300'
+    return 'text-zinc-300'
+  }
+
   $effect(() => {
     if (autoScroll && container) {
       void app.logs.length
@@ -69,12 +75,7 @@
           {#each filtered as entry, index (entry.ts + '-' + index)}
             <div class="flex gap-2.5 rounded px-1 py-0.5 hover:bg-white/[0.025]">
               <span class="shrink-0 text-zinc-600">{entry.time}</span>
-              <span
-                class="min-w-0 whitespace-pre-wrap break-words"
-                class:text-rose-300={entry.level === 'error'}
-                class:text-amber-300={entry.level === 'warning'}
-                class:text-zinc-300={entry.level !== 'error' && entry.level !== 'warning'}
-              >{entry.message}</span>
+              <span class="min-w-0 whitespace-pre-wrap break-words {logLevelClass(entry.level)}">{entry.message}</span>
             </div>
           {/each}
         </div>

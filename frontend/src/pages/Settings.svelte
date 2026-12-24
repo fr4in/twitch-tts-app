@@ -867,7 +867,7 @@
         </div>
       {:else}
         <div class="mt-4">
-          <label class="label mb-1.5 block">Адрес для OBS Browser Source</label>
+          <p class="label mb-1.5 block">Адрес для OBS Browser Source</p>
           <div class="flex gap-2">
             <code class="mono flex-1 truncate rounded-xl border border-white/10 bg-[#0d0d12] px-3 py-2.5 text-[12.5px] text-zinc-300">
               http://127.0.0.1:{draft.server_port}/overlay

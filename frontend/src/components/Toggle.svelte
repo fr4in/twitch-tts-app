@@ -14,8 +14,7 @@
 
 <button
   type="button"
-  class="toggle"
-  class:on={checked}
+  class={checked ? 'toggle on' : 'toggle'}
   disabled={disabled}
   aria-label={ariaLabel}
   aria-pressed={checked}

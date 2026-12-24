@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { SkipForward, LoaderCircle, Clock3, CheckCircle2, CircleAlert, ListMusic } from '@lucide/svelte'
+  import { SkipForward, LoaderCircle, Clock3 } from '@lucide/svelte'
+  import JobStatusIcon from '../components/JobStatusIcon.svelte'
   import MessageText from '../components/MessageText.svelte'
   import { app } from '../lib/state.svelte'
   import {
@@ -27,14 +28,6 @@
   const queuePressure = $derived(
     Boolean(queueInfo && (queueInfo.fast_chat_active || active.length > 1)),
   )
-
-  function statusIcon(status: string) {
-    if (status === 'done') return CheckCircle2
-    if (status === 'error') return CircleAlert
-    if (status === 'playing' || status === 'synthesizing') return LoaderCircle
-    if (status === 'queued' || status === 'ready') return Clock3
-    return ListMusic
-  }
 
   function latencyColorClass(synthMs: number | null | undefined): string {
     const tone = latencyTone(synthMs, warnMs)
@@ -69,10 +62,12 @@
     {:else}
       <div class="flex flex-col gap-2">
         {#each active as job (job.id)}
-          {@const Icon = statusIcon(job.status)}
           <div class="flex items-start gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-3">
             <div class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#9146ff]/15 text-[#c4a7ff]">
-              <Icon size={16} class={job.status === 'playing' || job.status === 'synthesizing' ? 'animate-spin' : ''} />
+              <JobStatusIcon
+                status={job.status}
+                class={job.status === 'playing' || job.status === 'synthesizing' ? 'animate-spin' : ''}
+              />
             </div>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">

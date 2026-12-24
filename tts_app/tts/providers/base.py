@@ -156,6 +156,8 @@ class CloudProvider:
         self._client_cond = threading.Condition()
         self._http_client: httpx.Client | None = None
         self._client_active = 0
+        self._retired_clients: dict[httpx.Client, int] = {}
+        self._retired_closing = 0
         self._closing = False
 
     # ------------------------------------------------------------------ настройки
@@ -247,12 +249,72 @@ class CloudProvider:
             self._client_active += 1
             return self._http_client
 
-    def _release_client(self) -> None:
+    def _release_client(self, client: httpx.Client | None = None) -> None:
+        to_close: httpx.Client | None = None
         with self._client_cond:
-            if self._client_active > 0:
-                self._client_active -= 1
-            if self._client_active == 0:
-                self._client_cond.notify_all()
+            if client is None:
+                client = self._http_client
+            if client is not None:
+                if client is self._http_client:
+                    if self._client_active > 0:
+                        self._client_active -= 1
+                else:
+                    active = self._retired_clients.get(client)
+                    if active is not None:
+                        if active <= 1:
+                            del self._retired_clients[client]
+                            to_close = client
+                            self._retired_closing += 1
+                        else:
+                            self._retired_clients[client] = active - 1
+            self._client_cond.notify_all()
+        if to_close is not None:
+            try:
+                self._close_client_quietly(to_close)
+            finally:
+                with self._client_cond:
+                    self._retired_closing -= 1
+                    self._client_cond.notify_all()
+
+    @staticmethod
+    def _close_client_quietly(client: httpx.Client | None) -> None:
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    def _reset_client(self, client: httpx.Client | None) -> None:
+        """Отцепить общий клиент после транспортного сбоя.
+
+        Сбрасываем только если переданный client всё ещё текущий: старый
+        упавший запрос не должен сбрасывать уже созданный новый клиент.
+        Отцепленный клиент закроется после завершения всех своих активных
+        запросов.
+        """
+        if client is None:
+            return
+        to_close: httpx.Client | None = None
+        with self._client_cond:
+            if client is not self._http_client:
+                return
+            self._http_client = None
+            active = self._client_active
+            self._client_active = 0
+            if active > 0:
+                self._retired_clients[client] = active
+            else:
+                to_close = client
+                self._retired_closing += 1
+            self._client_cond.notify_all()
+        if to_close is not None:
+            try:
+                self._close_client_quietly(to_close)
+            finally:
+                with self._client_cond:
+                    self._retired_closing -= 1
+                    self._client_cond.notify_all()
 
     def close(self) -> None:
         """Закрыть общий HTTP-клиент, дождавшись активных запросов."""
@@ -260,15 +322,16 @@ class CloudProvider:
             while self._closing:
                 self._client_cond.wait()
             self._closing = True
-            while self._client_active > 0:
+            while (
+                self._client_active > 0
+                or self._retired_clients
+                or self._retired_closing > 0
+            ):
                 self._client_cond.wait()
             client = self._http_client
             self._http_client = None
         try:
-            if client is not None:
-                client.close()
-        except Exception:
-            pass
+            self._close_client_quietly(client)
         finally:
             with self._client_cond:
                 self._closing = False
@@ -331,14 +394,18 @@ class CloudProvider:
                     headers=headers_map,
                 )
         except httpx.TimeoutException:
+            self._reset_client(client)
             return HttpResult(error=f"{self.display_name} не ответил вовремя")
+        except httpx.TransportError as exc:
+            self._reset_client(client)
+            return HttpResult(error=f"{self.display_name} недоступен: {self._scrub(str(exc))[:160]}")
         except httpx.HTTPError as exc:
             return HttpResult(error=f"{self.display_name} недоступен: {self._scrub(str(exc))[:160]}")
         except Exception as exc:  # noqa: BLE001
             return HttpResult(error=f"{self.display_name}: запрос не удался: {self._scrub(str(exc))[:160]}")
         finally:
             if client is not None:
-                self._release_client()
+                self._release_client(client)
 
     # ------------------------------------------------------------------ статистика
 

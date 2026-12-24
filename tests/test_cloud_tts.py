@@ -59,6 +59,21 @@ def make_transport(handler):
     return httpx.MockTransport(handler)
 
 
+def track_created_clients(
+    provider, monkeypatch: pytest.MonkeyPatch
+) -> list[httpx.Client]:
+    created: list[httpx.Client] = []
+    original_new = provider._new_client
+
+    def make_client():
+        client = original_new()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(provider, "_new_client", make_client)
+    return created
+
+
 def enabled(**extra) -> ProviderSettings:
     data = {"enabled": True, "api_key": "sk-test-secret-123"}
     data.update(extra)
@@ -168,6 +183,130 @@ def test_cloud_provider_close_waits_for_parallel_health_and_synthesis(
     assert results["synth"]
     assert close_done.is_set()
     assert created[0].is_closed
+
+
+@pytest.mark.parametrize(
+    "error_cls",
+    [httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadTimeout],
+)
+def test_cloud_provider_resets_client_after_transport_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_cls: type[httpx.HTTPError],
+) -> None:
+    state = {"calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise error_cls("connection broke")
+        return httpx.Response(200, json={"ok": True})
+
+    provider = OpenAIProvider(tmp_path, make_transport(handler))
+    created = track_created_clients(provider, monkeypatch)
+
+    failed = provider._request("GET", "https://example.com/1", headers={})
+    assert failed.error
+    assert len(created) == 1
+    assert created[0].is_closed
+
+    second = provider._request("GET", "https://example.com/2", headers={})
+    third = provider._request("GET", "https://example.com/3", headers={})
+    assert second.status == 200 and third.status == 200
+    assert len(created) == 2
+    assert not created[1].is_closed
+
+    provider.close()
+    assert created[1].is_closed
+
+
+def test_cloud_provider_keeps_client_on_http_errors_and_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tts_app.tts.providers.base as base_module
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/big":
+            return httpx.Response(200, content=b"x" * 64)
+        if request.url.path == "/429":
+            return httpx.Response(429, json={"message": "slow down"})
+        if request.url.path == "/500":
+            return httpx.Response(500, json={"message": "boom"})
+        return httpx.Response(200, content=b"ok")
+
+    provider = OpenAIProvider(tmp_path, make_transport(handler))
+    created = track_created_clients(provider, monkeypatch)
+
+    assert provider._request("GET", "https://example.com/429", headers={}).status == 429
+    assert provider._request("GET", "https://example.com/500", headers={}).status == 500
+    assert provider._request("GET", "https://example.com/ok", headers={}).status == 200
+    assert len(created) == 1 and not created[0].is_closed
+
+    monkeypatch.setattr(base_module, "MAX_AUDIO_BYTES", 16)
+    big = provider._request("GET", "https://example.com/big", headers={})
+    assert big.status == 200 and big.error and "слишком большой" in big.error
+    assert len(created) == 1 and not created[0].is_closed
+
+    assert provider._request("GET", "https://example.com/ok", headers={}).status == 200
+    assert len(created) == 1
+    provider.close()
+    assert created[0].is_closed
+
+
+def test_cloud_provider_reset_waits_for_parallel_request_and_ignores_stale_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/slow":
+            slow_started.set()
+            assert release_slow.wait(2.0)
+            raise httpx.ConnectError("old request failed")
+        if request.url.path == "/fail":
+            raise httpx.ConnectError("reset shared client")
+        return httpx.Response(200, content=b"ok")
+
+    provider = OpenAIProvider(tmp_path, make_transport(handler))
+    created = track_created_clients(provider, monkeypatch)
+    results: dict[str, object] = {}
+
+    def run_slow() -> None:
+        results["slow"] = provider._request(
+            "GET", "https://example.com/slow", headers={}
+        )
+
+    slow_thread = threading.Thread(target=run_slow)
+    slow_thread.start()
+    assert slow_started.wait(2.0)
+    assert len(created) == 1
+
+    failed = provider._request("GET", "https://example.com/fail", headers={})
+    assert failed.error
+    assert len(created) == 1
+    assert not created[0].is_closed
+
+    fresh = provider._request("GET", "https://example.com/ok", headers={})
+    assert fresh.status == 200
+    assert len(created) == 2
+    assert not created[0].is_closed
+    assert not created[1].is_closed
+
+    release_slow.set()
+    slow_thread.join(2.0)
+    assert not slow_thread.is_alive()
+    slow_result = results["slow"]
+    assert getattr(slow_result, "error", None)
+    assert created[0].is_closed
+    assert not created[1].is_closed
+
+    again = provider._request("GET", "https://example.com/ok", headers={})
+    assert again.status == 200
+    assert len(created) == 2
+
+    provider.close()
+    assert created[1].is_closed
 
 
 def test_registry_close_closes_all_cloud_providers(
@@ -306,6 +445,137 @@ def test_fish_reuses_http_client_and_logs_timings(
     assert created[0].is_closed
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    ["stall", "stream_break", "first_chunk_timeout", "header_timeout", "header_transport"],
+)
+def test_fish_resets_client_on_stream_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    pcm = make_pcm(0.2)
+    state = {"calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            if scenario == "stall":
+                return httpx.Response(200, stream=_SlowStream())
+            if scenario == "stream_break":
+                return httpx.Response(200, stream=_BrokenStream())
+            if scenario == "first_chunk_timeout":
+                return httpx.Response(200, stream=_DelayedFirstChunkStream())
+            if scenario == "header_timeout":
+                raise httpx.ReadTimeout("slow headers")
+            raise httpx.ConnectError("connect failed")
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(
+        tmp_path,
+        make_transport(handler),
+        first_chunk_timeout=0.05 if scenario == "first_chunk_timeout" else 0.5,
+        stall_timeout=0.05 if scenario == "stall" else 0.5,
+        total_timeout=1.0,
+    )
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    created = track_created_clients(provider, monkeypatch)
+
+    with pytest.raises(ProviderError):
+        list(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert len(created) == 1
+    assert created[0].is_closed
+
+    out = b"".join(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert out
+    assert len(created) == 2
+    assert not created[1].is_closed
+    provider.close()
+    assert created[1].is_closed
+
+
+@pytest.mark.parametrize("status", [429, 500])
+def test_fish_http_errors_keep_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    pcm = make_pcm(0.2)
+    state = {"calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return httpx.Response(status, json={"message": "server error"})
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    created = track_created_clients(provider, monkeypatch)
+
+    with pytest.raises(ProviderError):
+        list(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert len(created) == 1 and not created[0].is_closed
+
+    out = b"".join(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert out
+    assert len(created) == 1
+    provider.close()
+    assert created[0].is_closed
+
+
+def test_fish_stop_event_keeps_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pcm = make_pcm(0.2)
+    provider = FishProvider(
+        tmp_path, make_transport(lambda request: httpx.Response(200, content=pcm))
+    )
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    created = track_created_clients(provider, monkeypatch)
+
+    stop_event = threading.Event()
+    stop_event.set()
+    assert list(provider.synthesize("Привет", FISH_ID, stop_event)) == []
+    assert len(created) == 1 and not created[0].is_closed
+
+    out = b"".join(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert out
+    assert len(created) == 1
+    provider.close()
+    assert created[0].is_closed
+
+
+def test_fish_oversized_response_keeps_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tts_app.tts.providers.fish as fish_module
+
+    pcm = make_pcm(0.2)
+    state = {"calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return httpx.Response(200, content=b"\x00\x00" * 5001)
+        return httpx.Response(200, content=pcm)
+
+    provider = FishProvider(tmp_path, make_transport(handler))
+    provider.configure(enabled())
+    provider.add_voice("Вася", FISH_ID)
+    created = track_created_clients(provider, monkeypatch)
+    monkeypatch.setattr(fish_module, "MAX_AUDIO_BYTES", 10_000)
+
+    with pytest.raises(ProviderError, match="слишком большой"):
+        list(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert len(created) == 1 and not created[0].is_closed
+
+    out = b"".join(provider.synthesize("Привет", FISH_ID, threading.Event()))
+    assert out
+    assert len(created) == 1
+    provider.close()
+    assert created[0].is_closed
+
+
 def test_fish_cache_params_track_voice_settings(tmp_path: Path) -> None:
     provider = FishProvider(tmp_path)
     provider.configure(enabled())
@@ -369,6 +639,12 @@ class _TrickleStream(httpx.SyncByteStream):
         for _ in range(10):
             time.sleep(0.02)
             yield b"\x00\x00" * 200
+
+
+class _BrokenStream(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b"\x00\x00" * 200
+        raise httpx.RemoteProtocolError("peer closed connection")
 
 
 def test_fish_first_chunk_timeout(tmp_path: Path) -> None:

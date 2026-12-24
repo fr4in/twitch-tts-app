@@ -539,6 +539,7 @@ class FishProvider(CloudProvider):
                     now = time.monotonic()
                     if now >= deadline:
                         response.close()
+                        self._reset_client(client)
                         raise self.note_failure(
                             f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
                             "запрос прерван"
@@ -555,6 +556,7 @@ class FishProvider(CloudProvider):
                         now = time.monotonic()
                         if now >= deadline:
                             response.close()
+                            self._reset_client(client)
                             raise self.note_failure(
                                 f"Fish Audio превысил общий лимит {self.total_timeout:g} с — "
                                 "запрос прерван"
@@ -562,6 +564,7 @@ class FishProvider(CloudProvider):
                         if now < wait_until:
                             continue
                         response.close()
+                        self._reset_client(client)
                         if got_any:
                             message = (
                                 "Fish Audio замолчал после "
@@ -589,6 +592,7 @@ class FishProvider(CloudProvider):
                         stream_ms = (time.perf_counter() - started) * 1000.0
                         break
                     else:
+                        self._reset_client(client)
                         if isinstance(payload, httpx.TimeoutException):
                             raise self.note_failure(
                                 "Fish Audio замолчал, не прислав остаток фразы"
@@ -599,14 +603,18 @@ class FishProvider(CloudProvider):
         except ProviderError:
             raise
         except httpx.TimeoutException:
+            self._reset_client(client)
             raise self.note_failure("Fish Audio не ответил вовремя") from None
+        except httpx.TransportError as exc:
+            self._reset_client(client)
+            raise self.note_failure(f"Fish Audio недоступен: {self._scrub(str(exc))[:160]}") from None
         except httpx.HTTPError as exc:
             raise self.note_failure(f"Fish Audio недоступен: {self._scrub(str(exc))[:160]}") from None
         finally:
             if reader_thread is not None and reader_thread.is_alive():
                 reader_thread.join(timeout=0.1)
             if client is not None:
-                self._release_client()
+                self._release_client(client)
         if stop_event.is_set():
             return None
         try:

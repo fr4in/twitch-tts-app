@@ -1,8 +1,8 @@
 {
-  "version": "0.11.1",
-  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.11.1/TwitchTTS-v0.11.1-win64.zip",
-  "sha256": "c8771bff236953e43b8b878982290917ee79b26fea70ffe2cd660e08ae2a7e6b",
-  "size": 124247561,
-  "notes_ru": "• Channel Points: исправлена ложная ошибка «Токен Twitch недействителен» и лишние обновления токена, когда вход выполнен под другим аккаунтом, а не под аккаунтом канала\n• При несовпадении аккаунта показывается понятное предупреждение с логином входа и выбранным каналом; токен и чат продолжают работать\n• EventSub-подписка на награды не создаётся под чужим аккаунтом; добавлен регрессионный тест",
-  "notes_en": "• Channel Points: fixed the false \"Twitch token is invalid\" error and unnecessary token refreshes when signed in to a different account than the channel owner\n• A clear warning now shows the signed-in login and selected channel on mismatch; the token and chat keep working\n• The Channel Points EventSub subscription is not created under another account; added a regression test"
+  "version": "0.11.2",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.11.2/TwitchTTS-v0.11.2-win64.zip",
+  "sha256": "466bea63d698a1290c5dec9ebfc19d3f800163ec1c62fbb83f40a566846ad655",
+  "size": 124246706,
+  "notes_ru": "• Channel Points: один ввод текста в награде больше не создаёт две записи — chat-дубль награды (channel_points_custom_reward_id) игнорируется, обрабатывается только редимп\n• Повторы для наград: два отдельных тумблера в секции наград с теми же названиями, что в чате — «Пропускать повторы слов, смайлов и фраз» и «Пропускать одинаковые сообщения подряд» (по умолчанию включены)\n• Выключенный тумблер разрешает такие повторы в наградах и не засчитывает их в состояние повторов чата; лимиты и окно берутся из фильтров чата\n• В секции наград добавлена пометка: у наград, созданных в приложении, пропуск отменяет заявку с возвратом баллов; у ручных наград авто-возврата нет",
+  "notes_en": "• Channel Points: a single reward text input no longer creates two queue entries — the reward chat echo (channel_points_custom_reward_id) is ignored and only the redemption event is processed\n• Reward repeats: two separate toggles in the rewards section using the same names as chat filters — \"Skip repeated words, emotes and phrases\" and \"Skip identical consecutive messages\" (enabled by default)\n• A disabled toggle allows such repeats in rewards and does not record them in the chat repeat state; limits and window come from chat filters\n• The rewards section now notes that skipped app-managed rewards are canceled with point refunds, while manually created rewards have no auto-refund"
 }

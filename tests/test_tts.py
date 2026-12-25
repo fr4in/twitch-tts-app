@@ -153,6 +153,61 @@ def test_play_pcm_closes_stream_when_start_fails(monkeypatch) -> None:
     assert closed == [True]
 
 
+def test_scale_pcm16_gain() -> None:
+    from tts_app.tts.audio import scale_pcm16
+
+    raw = np.array([1000, -1000, 32767, -32768], dtype="<i2").tobytes()
+    assert scale_pcm16(raw, 1.0) == raw
+    assert scale_pcm16(raw, 2.0) == raw
+    assert scale_pcm16(raw, 0.0) == b"\x00" * len(raw)
+    assert scale_pcm16(raw, -0.5) == b"\x00" * len(raw)
+    half = np.frombuffer(scale_pcm16(raw, 0.5), dtype="<i2").tolist()
+    assert half == [500, -500, 16384, -16384]
+
+
+def test_play_pcm_applies_gain_per_chunk(monkeypatch) -> None:
+    from tts_app.tts import audio
+
+    written: list[list[int]] = []
+
+    class FakeStream:
+        def start(self) -> None:
+            pass
+
+        def write(self, data) -> None:
+            written.append(np.asarray(data).tolist())
+
+        def stop(self) -> None:
+            pass
+
+        def abort(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakeSd:
+        @staticmethod
+        def OutputStream(**kwargs):
+            return FakeStream()
+
+    monkeypatch.setattr(audio, "_sounddevice", lambda: FakeSd)
+    monkeypatch.setattr(audio, "resolve_output_device", lambda name: None)
+    frames = audio.CHUNK_FRAMES + 8
+    raw = np.full(frames, 1000, dtype="<i2").tobytes()
+    levels = iter([1.0, 0.0])
+    result = audio.play_pcm(
+        raw,
+        OUTPUT_RATE,
+        threading.Event(),
+        gain_getter=lambda: next(levels),
+    )
+    assert result is True
+    assert len(written) == 2
+    assert written[0][0] == 1000
+    assert all(value == 0 for value in written[1])
+
+
 def test_play_pcm_ignores_whitespace_device_name(monkeypatch) -> None:
     from tts_app.tts import audio
 

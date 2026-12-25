@@ -22,12 +22,19 @@ export default defineConfig(({ mode }) => {
       outDir: demo ? 'dist-demo' : '../tts_app/web_dist',
       emptyOutDir: true,
       target: 'es2022',
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL('./index.html', import.meta.url)),
+          dock: fileURLToPath(new URL('./dock.html', import.meta.url)),
+        },
+      },
     },
     server: {
       port: 5173,
       proxy: {
         '/api': 'http://127.0.0.1:52741',
         '/overlay': 'http://127.0.0.1:52741',
+        '^/dock$': 'http://127.0.0.1:52741',
       },
     },
   }

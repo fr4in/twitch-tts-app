@@ -37,6 +37,10 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
         status = client.get("/api/status").json()
         assert status["channel"] == "testchan"
         assert status["bot_state"] == "stopped"
+        assert status["overlay_url"] == "http://127.0.0.1:52741/overlay"
+        assert status["dock_url"] == "http://127.0.0.1:52741/dock"
+        assert status["audio"]["volume"] == 100
+        assert status["audio"]["muted"] is False
 
         cfg = client.get("/api/config").json()
         assert cfg["version"] == 2
@@ -51,6 +55,13 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
         assert data["audio"]["output"] == "overlay"
         assert data["cooldown"]["all"] == 3
         assert data["cooldown"]["whitelist"] == 5
+
+        moved = client.patch("/api/config", json={"server_port": 53001})
+        assert moved.status_code == 200
+        moved_status = client.get("/api/status").json()
+        assert moved_status["overlay_url"] == "http://127.0.0.1:53001/overlay"
+        assert moved_status["dock_url"] == "http://127.0.0.1:53001/dock"
+        assert client.patch("/api/config", json={"server_port": 52741}).status_code == 200
 
         bad = client.patch("/api/config", json={"server_port": 700000})
         assert bad.status_code == 422
@@ -105,6 +116,29 @@ def test_api_status_config_users_and_voices(tmp_path: Path) -> None:
         start = client.post("/api/bot/start")
         assert start.status_code == 400  # не заданы данные приложения Twitch
         assert start.json()["detail"]
+
+
+def test_audio_state_endpoint_does_not_stop_bot_and_publishes_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    svc = make_service(tmp_path)
+    stopped: list[str] = []
+
+    async def fail_stop() -> None:
+        stopped.append("stop")
+
+    monkeypatch.setattr(svc, "stop_bot", fail_stop)
+    with make_client(svc) as client:
+        response = client.post("/api/audio/state", json={"volume": 25, "muted": True})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["audio"]["volume"] == 25
+        assert data["audio"]["muted"] is True
+        assert data["dock_url"].endswith("/dock")
+        assert stopped == []
+        assert client.post("/api/audio/state", json={"volume": -1}).status_code == 422
+        assert client.post("/api/audio/state", json={"volume": 101}).status_code == 422
+        assert svc.audio_state() == {"volume": 25, "muted": True}
 
 
 @requires_models

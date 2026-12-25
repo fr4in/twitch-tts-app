@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import asdict, dataclass
+from typing import Any, Callable
 
 import numpy as np
 
@@ -80,6 +82,28 @@ def resolve_output_device(device_name: str | None) -> int | None:
     return None
 
 
+def _clamp_gain(value: Any) -> float:
+    try:
+        gain = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(gain):
+        return 1.0
+    return max(0.0, min(1.0, gain))
+
+
+def scale_pcm16(pcm: bytes, gain: float) -> bytes:
+    """Масштабировать PCM 16 бит: 0.0 — тишина, 1.0 — без изменений."""
+    level = _clamp_gain(gain)
+    if not pcm or level >= 0.9999:
+        return pcm
+    if level <= 0.0:
+        return b"\x00" * len(pcm)
+    samples = np.frombuffer(pcm, dtype="<i2")
+    scaled = np.rint(samples.astype(np.float64) * level)
+    return np.clip(scaled, -32768, 32767).astype("<i2").tobytes()
+
+
 def play_pcm(
     pcm: bytes,
     sample_rate: int,
@@ -87,6 +111,7 @@ def play_pcm(
     device_name: str | None = None,
     on_error=None,
     on_started=None,
+    gain_getter: Callable[[], float] | None = None,
 ) -> bool:
     """Проиграть PCM 16 бит моно. True — доиграло до конца, False — прервано."""
     sd = _sounddevice()
@@ -119,7 +144,19 @@ def play_pcm(
             if stop_event.is_set():
                 interrupted = True
                 break
-            stream.write(samples[start:start + CHUNK_FRAMES])
+            chunk = samples[start:start + CHUNK_FRAMES]
+            if gain_getter is not None:
+                try:
+                    level = _clamp_gain(gain_getter())
+                except Exception:
+                    level = 1.0
+                if level <= 0.0:
+                    chunk = np.zeros(len(chunk), dtype="<i2")
+                elif level < 0.9999:
+                    chunk = np.clip(
+                        np.rint(chunk.astype(np.float64) * level), -32768, 32767
+                    ).astype("<i2")
+            stream.write(chunk)
     finally:
         try:
             if started_stream:

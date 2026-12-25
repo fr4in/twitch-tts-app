@@ -435,6 +435,8 @@ const stats = {
 }
 
 let botRunning = false
+let audioVolume = 100
+let audioMuted = false
 let logs: LogItem[] = []
 let jobs: Job[] = []
 
@@ -588,13 +590,20 @@ function buildStatus(): Status {
     bot_state: botRunning ? 'connected' : 'stopped',
     bot_message: botRunning ? `Чат #${config.channel} подключён (демо)` : 'Бот остановлен',
     channel: config.channel,
+    overlay_url: `http://127.0.0.1:${config.server_port}/overlay`,
+    dock_url: `http://127.0.0.1:${config.server_port}/dock`,
     auth: {
       authorized: auth.tokens.authorized,
       login: auth.tokens.login,
       flow_state: auth.flow.state,
       flow_message: auth.flow.message,
     },
-    audio: { output: config.audio.output, device: config.audio.device },
+    audio: {
+      output: config.audio.output,
+      device: config.audio.device,
+      volume: audioVolume,
+      muted: audioMuted,
+    },
     queue: {
       generation: active.filter((job) => job.status === 'queued' || job.status === 'synthesizing').length,
       playback: active.filter((job) => job.status === 'ready' || job.status === 'playing').length,
@@ -1087,6 +1096,21 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
     if (pathname === '/api/skip') {
       skipDemo()
       return reply({ ok: true })
+    }
+    if (pathname === '/api/audio/state') {
+      if (body?.volume !== undefined && body?.volume !== null) {
+        const volume = Number(body.volume)
+        if (!Number.isInteger(volume) || volume < 0 || volume > 100) {
+          return Promise.reject(new Error('Громкость должна быть целым числом от 0 до 100.'))
+        }
+        audioVolume = volume
+      }
+      if (body?.muted !== undefined && body?.muted !== null) {
+        audioMuted = Boolean(body.muted)
+      }
+      const status = buildStatus()
+      emit('status', status)
+      return reply(status)
     }
     if (pathname === '/api/channel_points/rewards' && body) {
       if (!auth.tokens.scopes.includes('channel:manage:redemptions')) {

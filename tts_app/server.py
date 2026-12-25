@@ -163,6 +163,11 @@ class OverlayStartedBody(BaseModel):
     job_id: str = Field(min_length=1, max_length=128)
 
 
+class AudioStateBody(BaseModel):
+    volume: int | None = Field(default=None, ge=0, le=100)
+    muted: bool | None = None
+
+
 class ProviderPatchBody(BaseModel):
     enabled: bool | None = None
     api_key: str | None = None
@@ -304,6 +309,10 @@ def create_app(service: TTSService | None = None) -> FastAPI:
     async def api_skip() -> dict[str, Any]:
         svc.skip()
         return {"ok": True}
+
+    @app.post("/api/audio/state")
+    async def api_audio_state(body: AudioStateBody) -> dict[str, Any]:
+        return svc.set_audio_state(volume=body.volume, muted=body.muted)
 
     @app.get("/api/logs")
     async def api_logs(limit: int = 300) -> dict[str, Any]:
@@ -679,6 +688,30 @@ def create_app(service: TTSService | None = None) -> FastAPI:
 
     # ---------------------------------------------------------------- overlay
 
+    @app.get("/dock")
+    async def dock_page() -> Response:
+        dock_file = paths.WEB_DIST_DIR / "dock.html"
+        if dock_file.is_file():
+            return _with_session_cookie(
+                FileResponse(
+                    dock_file,
+                    media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-store, max-age=0"},
+                )
+            )
+        return _with_session_cookie(
+            HTMLResponse(
+                "<!doctype html><html lang='ru'><meta charset='utf-8'>"
+                "<title>Twitch TTS — док-панель</title>"
+                "<body style='font:15px system-ui;background:#0e0e10;color:#efeff1;padding:1.5rem'>"
+                "<h1>Док-панель ещё не собрана</h1>"
+                "<p>Выполните <code>npm install &amp;&amp; npm run build</code> в папке "
+                "<code>frontend</code> (или запустите <code>build.ps1</code>).</p></body></html>",
+                status_code=200,
+                headers={"Cache-Control": "no-store, max-age=0"},
+            )
+        )
+
     @app.get("/overlay")
     async def overlay_page() -> Response:
         overlay_file = paths.OVERLAY_FILE
@@ -693,6 +726,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
         async def generator():
             try:
                 yield "retry: 1500\n\n"
+                yield _sse("overlay_volume", svc.audio_state())
                 while True:
                     if await request.is_disconnected():
                         break
@@ -701,7 +735,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
                         continue
-                    if event["type"] not in ("overlay_play", "overlay_skip"):
+                    if event["type"] not in ("overlay_play", "overlay_skip", "overlay_volume"):
                         continue
                     yield _sse(event["type"], event["data"])
             except asyncio.CancelledError:

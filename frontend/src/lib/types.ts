@@ -142,13 +142,15 @@ export interface Status {
   bot_state: string
   bot_message: string
   channel: string
+  overlay_url: string
+  dock_url: string
   auth: {
     authorized: boolean
     login: string
     flow_state: string
     flow_message: string
   }
-  audio: { output: string; device: string | null }
+  audio: { output: string; device: string | null; volume: number; muted: boolean }
   queue: {
     generation: number
     playback: number

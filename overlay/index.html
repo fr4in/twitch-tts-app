@@ -19,6 +19,29 @@
   let playing = false;
   const queue = [];
   let gestureArmed = false;
+  let outputVolume = 1;     // 0..1
+  let outputMuted = false;
+
+  function clampVolume(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 1;
+    return Math.max(0, Math.min(1, num));
+  }
+
+  function applyOutputLevel(data) {
+    if (data && typeof data === "object") {
+      const percent = Number(data.volume);
+      if (Number.isFinite(percent)) outputVolume = clampVolume(percent / 100);
+      if (typeof data.muted === "boolean") outputMuted = data.muted;
+    }
+    const level = clampVolume(outputMuted ? 0 : outputVolume);
+    if (current && current.player) {
+      try {
+        current.player.volume = level;
+      } catch (e) { /* недопустимое значение не должно ломать очередь */ }
+    }
+    return level;
+  }
 
   function isAllowedAudioUrl(url) {
     return typeof url === "string" && url.startsWith(AUDIO_URL_PREFIX);
@@ -96,6 +119,9 @@
     const player = new Audio();
     player.preload = "auto";
     player.src = item.url;
+    try {
+      player.volume = Math.max(0, Math.min(1, outputMuted ? 0 : outputVolume));
+    } catch (e) { /* оставляем громкость по умолчанию */ }
     playing = true;
     current = { player, id: item.id, reportedStarted: false };
 
@@ -145,10 +171,19 @@
     try {
       const data = JSON.parse(event.data);
       if (!data || !isAllowedAudioUrl(data.url)) return;
+      applyOutputLevel(data);
       queue.push({ id: data.id || "", url: data.url });
       playNext();
     } catch (e) {
       console.error("[overlay] bad play event", e);
+    }
+  });
+
+  events.addEventListener("overlay_volume", (event) => {
+    try {
+      applyOutputLevel(JSON.parse(event.data));
+    } catch (e) {
+      console.error("[overlay] bad volume event", e);
     }
   });
 

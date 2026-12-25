@@ -362,6 +362,9 @@ class TtsPipeline:
         self._synthesis_error_times: deque[float] = deque()
         self._emergency_stop_scheduled = False
         self._next_local_idle_check = 0.0
+        self._audio_lock = threading.Lock()
+        self._audio_volume = 100
+        self._audio_muted = False
 
     @property
     def _fast_chat_skips(self) -> int:
@@ -1339,6 +1342,28 @@ class TtsPipeline:
     def get_overlay_audio(self, job_id: str) -> bytes | None:
         return self.state.get_overlay_audio(job_id)
 
+    # ------------------------------------------------------------------ audio control
+
+    def audio_state(self) -> dict[str, Any]:
+        with self._audio_lock:
+            return {"volume": self._audio_volume, "muted": self._audio_muted}
+
+    def set_audio_state(
+        self, *, volume: int | None = None, muted: bool | None = None
+    ) -> dict[str, Any]:
+        with self._audio_lock:
+            if volume is not None:
+                self._audio_volume = max(0, min(100, int(volume)))
+            if muted is not None:
+                self._audio_muted = bool(muted)
+            return {"volume": self._audio_volume, "muted": self._audio_muted}
+
+    def playback_gain(self) -> float:
+        with self._audio_lock:
+            if self._audio_muted:
+                return 0.0
+            return self._audio_volume / 100.0
+
     def _job_public(self, job_id: str) -> dict[str, Any] | None:
         return self.state.job_public(job_id)
 
@@ -1397,7 +1422,11 @@ class TtsPipeline:
                 self.state.current_play_job = job_id
                 self._publish(
                     "overlay_play",
-                    {"id": job_id, "url": f"/api/overlay/audio/{job_id}"},
+                    {
+                        "id": job_id,
+                        "url": f"/api/overlay/audio/{job_id}",
+                        **self.audio_state(),
+                    },
                 )
                 if timings:
                     self._announce_latency(job_entry, engine, timings)
@@ -1426,6 +1455,7 @@ class TtsPipeline:
                     cfg.audio.device,
                     on_error=lambda message: self.log.warning("[звук] %s", message),
                     on_started=on_started,
+                    gain_getter=self.playback_gain,
                 )
                 if finished and not cancel.is_set():
                     self.stats["spoken"] += 1

@@ -140,6 +140,7 @@
   }
   let saving = $state(false)
   let copied = $state(false)
+  let copiedDock = $state(false)
   let showSecret = $state(false)
   let advancedOpen = $state(false)
   let clearClientSecret = $state(false)
@@ -347,6 +348,18 @@
       await navigator.clipboard.writeText(`http://127.0.0.1:${port}/overlay`)
       copied = true
       window.setTimeout(() => (copied = false), 1800)
+    } catch {
+      app.toast('Не удалось скопировать адрес', 'error')
+    }
+  }
+
+  async function copyDockUrl(): Promise<void> {
+    const url =
+      app.status?.dock_url || `http://127.0.0.1:${draft.server_port || 52741}/dock`
+    try {
+      await navigator.clipboard.writeText(url)
+      copiedDock = true
+      window.setTimeout(() => (copiedDock = false), 1800)
     } catch {
       app.toast('Не удалось скопировать адрес', 'error')
     }
@@ -903,6 +916,21 @@
           </p>
         </div>
       {/if}
+
+      <div class="mt-4 border-t border-white/[0.06] pt-3.5">
+        <p class="label mb-1.5 block">Док-панель OBS</p>
+        <div class="flex gap-2">
+          <code class="mono flex-1 truncate rounded-xl border border-white/10 bg-[#0d0d12] px-3 py-2.5 text-[12.5px] text-zinc-300">
+            {app.status?.dock_url || `http://127.0.0.1:${draft.server_port || 52741}/dock`}
+          </code>
+          <button type="button" class="btn btn-outline" onclick={copyDockUrl}>
+            {#if copiedDock}<Check size={15} /> Скопировано{:else}<Copy size={15} /> Копировать{/if}
+          </button>
+        </div>
+        <p class="mt-1.5 text-[11.5px] text-zinc-500">
+          OBS → Док-панели → Пользовательские док-панели браузера
+        </p>
+      </div>
     </section>
 
     <!-- Обработка звука -->

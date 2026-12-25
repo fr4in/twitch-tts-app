@@ -90,6 +90,12 @@
         target="_blank"
         rel="noreferrer"
       >Скачать версию для Windows</a>
+      <a
+        class="font-medium underline decoration-[#c4a7ff]/50 underline-offset-2 hover:text-white"
+        href="#dock"
+        target="_blank"
+        rel="noreferrer"
+      >Док-панель OBS (демо)</a>
     </div>
   {/if}
   <div class="flex min-h-0 flex-1">

@@ -224,6 +224,48 @@ def test_local_api_requires_cookie_or_header_and_hides_secret(tmp_path: Path) ->
         assert started.status_code == 422
 
 
+def test_dock_route_and_audio_state_under_local_guard(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    app = create_app(svc)
+    with TestClient(app) as client:
+        # GET /dock, как и /overlay, отдаёт страницу, ставит HttpOnly cookie и не кэшируется.
+        page = client.get("/dock")
+        assert page.status_code == 200
+        assert page.headers.get("cache-control") == "no-store, max-age=0"
+        assert "tts_session" in client.cookies
+        csp = page.headers.get("content-security-policy", "")
+        assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+        assert page.headers.get("x-frame-options") == "DENY"
+
+        # С полученной cookie действие со звуком доступно.
+        changed = client.post("/api/audio/state", json={"volume": 40, "muted": True})
+        assert changed.status_code == 200
+        assert changed.json()["audio"]["volume"] == 40
+        assert changed.json()["audio"]["muted"] is True
+
+    with TestClient(app) as anon:
+        # Без токена/куки POST /api/audio/state закрыт local_guard.
+        assert anon.post("/api/audio/state", json={"muted": True}).status_code == 401
+        assert anon.post("/api/audio/state", json={"volume": 50}).status_code == 401
+
+        # С токеном доступно, диапазон громкости валидируется.
+        ok = anon.post(
+            "/api/audio/state",
+            json={"volume": 35, "muted": False},
+            headers={"X-TTS-Token": svc.api_token},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["audio"]["volume"] == 35
+        assert ok.json()["audio"]["muted"] is False
+        bad = anon.post(
+            "/api/audio/state",
+            json={"volume": 101},
+            headers={"X-TTS-Token": svc.api_token},
+        )
+        assert bad.status_code == 422
+    svc.users.close()
+
+
 def test_api_config_validation_does_not_echo_invalid_input(tmp_path: Path) -> None:
     svc = _make_service(tmp_path)
     secret = "cs-very-secret-input-123"

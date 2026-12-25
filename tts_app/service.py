@@ -684,6 +684,25 @@ class TTSService:
     def overlay_played(self, job_id: str) -> None:
         self._pipeline.overlay_played(job_id)
 
+    # ------------------------------------------------------------------ audio control
+
+    def audio_state(self) -> dict[str, Any]:
+        return self._pipeline.audio_state()
+
+    def set_audio_state(
+        self, *, volume: int | None = None, muted: bool | None = None
+    ) -> dict[str, Any]:
+        before = self._pipeline.audio_state()
+        after = self._pipeline.set_audio_state(volume=volume, muted=muted)
+        if after["muted"] != before["muted"]:
+            self.log.info("[звук] мут %s", "включён" if after["muted"] else "выключен")
+        if after["volume"] != before["volume"]:
+            self.log.info("[звук] громкость %d%%", after["volume"])
+        if after != before:
+            self._publish("overlay_volume", after)
+            self.publish_status()
+        return self.get_status()
+
     # ------------------------------------------------------------------ voice test
 
     def synthesize_test(self, voice: str, text: str, *, bypass_processing: bool = False) -> bytes:
@@ -726,19 +745,27 @@ class TTSService:
         active = [job for job in jobs if job["status"] in ACTIVE_STATUSES]
         current = next((job for job in active if job["status"] == "playing"), None)
         queue_info = self._pipeline.queue_status()
+        audio_state = self._pipeline.audio_state()
         return {
             "version": __version__,
             "running": self._bot_running(),
             "bot_state": self.bot_state,
             "bot_message": self.bot_message,
             "channel": cfg.channel,
+            "overlay_url": f"http://127.0.0.1:{cfg.server_port}/overlay",
+            "dock_url": f"http://127.0.0.1:{cfg.server_port}/dock",
             "auth": {
                 "authorized": auth["tokens"]["authorized"],
                 "login": auth["tokens"]["login"],
                 "flow_state": auth["flow"]["state"],
                 "flow_message": auth["flow"]["message"],
             },
-            "audio": {"output": cfg.audio.output, "device": cfg.audio.device},
+            "audio": {
+                "output": cfg.audio.output,
+                "device": cfg.audio.device,
+                "volume": audio_state["volume"],
+                "muted": audio_state["muted"],
+            },
             "queue": {
                 "generation": self.gen_queue.qsize(),
                 "playback": self.play_queue.qsize(),

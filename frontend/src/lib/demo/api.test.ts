@@ -20,6 +20,24 @@ describe('demo api', () => {
     expect(status.channel).toBe('demo_channel')
     expect(status.running).toBe(false)
     expect(status.auth.authorized).toBe(true)
+    expect(status.overlay_url).toBe('http://127.0.0.1:52741/overlay')
+    expect(status.dock_url).toBe('http://127.0.0.1:52741/dock')
+
+    const audio = await api<Status>('/api/audio/state', {
+      method: 'POST',
+      body: JSON.stringify({ volume: 65, muted: true }),
+    })
+    expect(audio.audio.volume).toBe(65)
+    expect(audio.audio.muted).toBe(true)
+    await expect(
+      api('/api/audio/state', { method: 'POST', body: JSON.stringify({ volume: 101 }) }),
+    ).rejects.toThrow('Громкость')
+    const audioReset = await api<Status>('/api/audio/state', {
+      method: 'POST',
+      body: JSON.stringify({ volume: 100, muted: false }),
+    })
+    expect(audioReset.audio.volume).toBe(100)
+    expect(audioReset.audio.muted).toBe(false)
 
     const auth = await api<AuthStatus>('/api/auth/status')
     expect(auth.tokens.required_scopes).toEqual(['user:read:chat', 'chat:read'])

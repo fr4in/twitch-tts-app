@@ -90,6 +90,7 @@
         target="_blank"
         rel="noreferrer"
       >Скачать версию для Windows</a>
+      <span class="text-[#c4a7ff]/50" aria-hidden="true">·</span>
       <a
         class="font-medium underline decoration-[#c4a7ff]/50 underline-offset-2 hover:text-white"
         href="#dock"

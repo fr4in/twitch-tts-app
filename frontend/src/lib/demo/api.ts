@@ -469,8 +469,8 @@ function seedDemoData(): void {
       display_name: 'StreamFan',
       level: 'all',
       voice: 'fish_nyusha',
-      text: 'привет как дела',
-      speak_text: 'привет как дела',
+      text: 'привет, как дела у чата?',
+      speak_text: 'привет, как дела у чата?',
       text_segments: [],
       status: 'done',
       error: null,
@@ -529,8 +529,8 @@ function seedDemoData(): void {
       display_name: 'StreamFan',
       level: 'all',
       voice: 'fish_nyusha',
-      text: 'спасибо за баллы',
-      speak_text: 'спасибо за баллы',
+      text: 'Передай привет Васе, он на втором мониторе смотрит',
+      speak_text: 'Передай привет Васе, он на втором мониторе смотрит',
       text_segments: [],
       status: 'done',
       error: null,
@@ -664,7 +664,7 @@ interface DemoMessage {
 }
 
 const DEMO_MESSAGES: DemoMessage[] = [
-  { nick: 'streamfan', level: 'all', text: 'как дела у чата?', voice: 'fish_nyusha' },
+  { nick: 'streamfan', level: 'all', text: 'Ку, только зашёл, что тут сегодня проходим?', voice: 'fish_nyusha' },
   {
     nick: 'viewer',
     level: 'whitelist',
@@ -679,7 +679,7 @@ const DEMO_MESSAGES: DemoMessage[] = [
   {
     nick: 'moderator_ru',
     level: 'mod',
-    text: 'всем привет, это демо Twitch TTS',
+    text: 'так, чат, без спойлеров — я ещё не смотрел',
     voice: 'fish_zolik',
   },
   {
@@ -689,14 +689,20 @@ const DEMO_MESSAGES: DemoMessage[] = [
     skipReason: 'Только смайлы',
     segments: [{ text: 'Kappa', spoken: false }],
   },
-  { nick: 'guest_1337', level: 'all', text: 'рыбный момент', voice: 'f1' },
+  { nick: 'guest_1337', level: 'all', text: 'О, вот это сейчас красиво было', voice: 'f1' },
   {
     nick: 'subscriber_42',
     level: 'subscriber',
     text: 'привет привет привет',
     skipReason: 'Повтор слова/смайла подряд (3 раза)',
   },
-  { nick: 'night_owl', level: 'all', text: 'ночной чат на связи', voice: 'fish_nyusha' },
+  {
+    nick: 'night_owl',
+    level: 'all',
+    text: 'А громкость микрофона норм, или мне кажется тихо?',
+    voice: 'fish_nyusha',
+  },
+  { nick: 'streamfan', level: 'all', text: 'гг вп, в этот раз без шансов', voice: 'fish_nyusha' },
 ]
 let messageIndex = 0
 

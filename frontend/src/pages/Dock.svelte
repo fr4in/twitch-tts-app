@@ -95,7 +95,7 @@
         onclick={() => dock.toggleMute()}
         disabled={disconnected}
         title={muted ? 'Включить звук' : 'Выключить звук'}
-        aria-label={muted ? 'Включить звук' : 'Выключить звук'}
+        aria-label="Без звука"
       >
         {#if muted}
           <VolumeX size={15} />
@@ -591,7 +591,7 @@
   }
 
   .queue-scroll {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-height: 0;
     overflow-x: hidden;
     overflow-y: auto;
@@ -656,7 +656,8 @@
   @media (min-height: 320.02px) {
     .queue-full {
       display: flex;
-      flex: 1 1 auto;
+      flex: 0 1 auto;
+      min-height: 0;
       margin-top: 2px;
       overflow: hidden;
     }
@@ -664,6 +665,7 @@
     .history {
       display: flex;
       flex: 0 0 auto;
+      min-height: 0;
       margin-top: 2px;
       padding-top: 4px;
       border-top: 1px solid var(--dock-line);

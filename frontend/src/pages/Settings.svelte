@@ -907,7 +907,7 @@
             <code class="mono flex-1 truncate rounded-xl border border-white/10 bg-[#0d0d12] px-3 py-2.5 text-[12.5px] text-zinc-300">
               http://127.0.0.1:{draft.server_port}/overlay
             </code>
-            <button type="button" class="btn btn-outline" onclick={copyOverlayUrl}>
+            <button type="button" class="btn btn-outline min-w-[8.75rem] shrink-0 justify-center whitespace-nowrap" onclick={copyOverlayUrl}>
               {#if copied}<Check size={15} /> Скопировано{:else}<Copy size={15} /> Копировать{/if}
             </button>
           </div>
@@ -923,7 +923,7 @@
           <code class="mono flex-1 truncate rounded-xl border border-white/10 bg-[#0d0d12] px-3 py-2.5 text-[12.5px] text-zinc-300">
             {app.status?.dock_url || `http://127.0.0.1:${draft.server_port || 52741}/dock`}
           </code>
-          <button type="button" class="btn btn-outline" onclick={copyDockUrl}>
+          <button type="button" class="btn btn-outline min-w-[8.75rem] shrink-0 justify-center whitespace-nowrap" onclick={copyDockUrl}>
             {#if copiedDock}<Check size={15} /> Скопировано{:else}<Copy size={15} /> Копировать{/if}
           </button>
         </div>

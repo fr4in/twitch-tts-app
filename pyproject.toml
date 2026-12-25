@@ -1,6 +1,6 @@
 [project]
 name = "twitch-tts"
-version = "0.11.2"
+version = "0.12.0"
 description = "Локальная озвучка Twitch-чата: EventSub + Supertonic 3 / Piper (ONNX) + веб-панель"
 requires-python = ">=3.12"
 

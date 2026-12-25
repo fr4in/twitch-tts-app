@@ -1,8 +1,8 @@
 {
-  "version": "0.11.2",
-  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.11.2/TwitchTTS-v0.11.2-win64.zip",
-  "sha256": "466bea63d698a1290c5dec9ebfc19d3f800163ec1c62fbb83f40a566846ad655",
-  "size": 124246706,
-  "notes_ru": "• Channel Points: один ввод текста в награде больше не создаёт две записи — chat-дубль награды (channel_points_custom_reward_id) игнорируется, обрабатывается только редимп\n• Повторы для наград: два отдельных тумблера в секции наград с теми же названиями, что в чате — «Пропускать повторы слов, смайлов и фраз» и «Пропускать одинаковые сообщения подряд» (по умолчанию включены)\n• Выключенный тумблер разрешает такие повторы в наградах и не засчитывает их в состояние повторов чата; лимиты и окно берутся из фильтров чата\n• В секции наград добавлена пометка: у наград, созданных в приложении, пропуск отменяет заявку с возвратом баллов; у ручных наград авто-возврата нет",
-  "notes_en": "• Channel Points: a single reward text input no longer creates two queue entries — the reward chat echo (channel_points_custom_reward_id) is ignored and only the redemption event is processed\n• Reward repeats: two separate toggles in the rewards section using the same names as chat filters — \"Skip repeated words, emotes and phrases\" and \"Skip identical consecutive messages\" (enabled by default)\n• A disabled toggle allows such repeats in rewards and does not record them in the chat repeat state; limits and window come from chat filters\n• The rewards section now notes that skipped app-managed rewards are canceled with point refunds, while manually created rewards have no auto-refund"
+  "version": "0.12.0",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.12.0/TwitchTTS-v0.12.0-win64.zip",
+  "sha256": "434725ce17764297cc37e73af0dc527f697ce7b616f4e3a6cf7b3bdd5f33f1c3",
+  "size": 124262208,
+  "notes_ru": "• Адаптивная док-панель OBS (/dock): компактный, средний и расширенный режимы по высоте, очередь, история, громкость и мут без остановки бота, автопереподключение\n• В настройках появился блок «Док-панель OBS» с готовым URL и копированием\n• Стабильнее соединение с Fish Audio: общий HTTP-клиент и сброс пула после сетевых ошибок\n• Мелкие улучшения демо-режима и интерфейса",
+  "notes_en": "• Adaptive OBS dock panel (/dock): compact, medium and expanded height modes, queue, history, volume and mute without stopping the bot, auto-reconnect\n• Settings now include an OBS dock panel block with the ready URL and copy button\n• More reliable Fish Audio connection: shared HTTP client and pool reset after transport failures\n• Minor demo mode and UI polish"
 }

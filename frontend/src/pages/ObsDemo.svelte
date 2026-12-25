@@ -9,9 +9,9 @@
     Eye,
     EyeOff,
     Globe,
+    LayoutGrid,
     Lock,
     Monitor,
-    MoreVertical,
     Music,
     Plus,
     Settings,
@@ -54,39 +54,51 @@
   }
 
   const DOCK_FRAME_URL = `${import.meta.env.BASE_URL}dock.html`
+  const PREVIEW_URL = `${import.meta.env.BASE_URL}obs-preview.jpg`
   const HINT = 'Перетащите заголовок Twitch TTS, чтобы прикрепить к краю или открепить как окно'
+  const TITLE = 'OBS 33.0.3 - Профиль: Стрим - Сцена: Основная'
+
+  const menuItems = [
+    'Файл (F)',
+    'Правка (E)',
+    'Вид (V)',
+    'Док-панели (D)',
+    'Профиль (P)',
+    'Коллекция сцен (S)',
+    'Сервис (T)',
+    'Справка (H)',
+  ]
 
   const scenes = ['Основная', 'Начало стрима', 'Общение', 'Пауза', 'Конец стрима']
 
   const sources = [
-    { name: 'Вебкамера', icon: Camera, selected: true, hidden: false },
-    { name: 'Захват игры', icon: Monitor, selected: false, hidden: false },
+    { name: 'Вебкамера', icon: Camera, selected: false, hidden: false },
+    { name: 'Захват игры', icon: Monitor, selected: true, hidden: false },
     { name: 'Оверлей TTS (Browser)', icon: Globe, selected: false, hidden: false },
     { name: 'Алерты', icon: Bell, selected: false, hidden: true },
     { name: 'Фоновая музыка', icon: Music, selected: false, hidden: false },
   ]
 
   const audioChannels = [
-    { name: 'Устройство вывода', db: '-4.2 dB', level: 66, peak: 70, fader: 64 },
-    { name: 'Микрофон/Aux', db: '-2.0 dB', level: 80, peak: 84, fader: 72 },
-    { name: 'Браузер (TTS)', db: '0.0 dB', level: 92, peak: 95, fader: 80 },
+    { name: 'Микр/доп', badge: 'Активен', db: '-2.0 dB', level: 74, peak: 81, knob: 0.12 },
+    { name: 'Браузер', badge: 'Активен', db: '0.0 dB', level: 90, peak: 95, knob: 0 },
+    { name: 'Устройство вывода', badge: 'Общий', db: '-4.2 dB', level: 66, peak: 73, knob: 0.24 },
   ]
+
+  const dbScale = ['0', '-6', '-12', '-18', '-24', '-30', '-36', '-42', '-48', '-54', '-60']
 
   const controls = [
-    'Начать трансляцию',
-    'Начать запись',
-    'Запустить виртуальную камеру',
-    'Режим студии',
-    'Настройки',
-    'Выход',
+    { label: 'Начать трансляцию', gear: false },
+    { label: 'Начать запись', gear: false },
+    { label: 'Запуск виртуальной камеры', gear: true },
+    { label: 'Режим студии', gear: false },
+    { label: 'Настройки', gear: false },
   ]
-
-  const audioScale = ['-60', '-50', '-40', '-30', '-20', '-10', '0']
 
   let mode = $state<Mode>('attached')
   let slot = $state<DockSlot>('right')
   let lastSlot = $state<DockSlot>('right')
-  let sideWidth = $state(300)
+  let sideWidth = $state(316)
   let stripHeight = $state(180)
   let floatBox = $state<Box>({ top: 110, left: 520, width: 320, height: 320 })
 
@@ -95,14 +107,25 @@
   let activeZone = $state<DockSlot | null>(null)
   let dragBox = $state<Box | null>(null)
   let layoutTick = $state(0)
-  let dockRect = $state<Box>({ top: 52, left: 820, width: 300, height: 500 })
+  let dockRect = $state<Box>({ top: 50, left: 1124, width: 316, height: 500 })
+  let previewAvailable = $state(true)
 
   let windowEl = $state<HTMLDivElement | null>(null)
   let workspaceEl = $state<HTMLDivElement | null>(null)
   let mainRowEl = $state<HTMLDivElement | null>(null)
   let bottomRowEl = $state<HTMLDivElement | null>(null)
+  let iframeEl = $state<HTMLIFrameElement | null>(null)
 
   let session: PointerSession | null = null
+
+  function injectDockDemoCss(): void {
+    const doc = iframeEl?.contentDocument
+    if (!doc || !doc.head || doc.querySelector('style[data-obs-demo-fix]')) return
+    const style = doc.createElement('style')
+    style.setAttribute('data-obs-demo-fix', '')
+    style.textContent = '.dock .job-nick { flex-shrink: 0; }'
+    doc.head.appendChild(style)
+  }
 
   function slotBox(target: DockSlot): Box | null {
     if (!windowEl || !workspaceEl || !mainRowEl || !bottomRowEl) return null
@@ -187,9 +210,11 @@
       }
     }
     window.addEventListener('resize', bump)
+    const injectTimer = window.setTimeout(injectDockDemoCss, 350)
     return () => {
       observer?.disconnect()
       window.removeEventListener('resize', bump)
+      window.clearTimeout(injectTimer)
     }
   })
 
@@ -373,9 +398,9 @@
 </script>
 
 <div class="obs-window" bind:this={windowEl}>
-  <div class="obs-titlebar">OBS 31.1.2 — Профиль: Стрим — Сцена: Основная</div>
+  <div class="obs-titlebar">{TITLE}</div>
   <div class="obs-menubar" aria-hidden="true">
-    {#each ['Файл', 'Правка', 'Вид', 'Док-панели', 'Профиль', 'Коллекция сцен', 'Инструменты', 'Справка'] as item}
+    {#each menuItems as item}
       <span>{item}</span>
     {/each}
   </div>
@@ -390,196 +415,48 @@
         <div class="dock-placeholder slot-left" style={`width:${sideWidth}px`}></div>
       {/if}
 
-      <div class="left-docks">
-        <section class="obs-panel scenes-panel">
-          <div class="panel-title">
-            <span>Сцены</span>
-            <span class="panel-title-icons" aria-hidden="true">
-              <ExternalLink size={11} />
-              <X size={12} />
-            </span>
-          </div>
-          <ul class="obs-list scenes-list">
-            {#each scenes as scene, index}
-              <li class={{ selected: index === 0 }}>{scene}</li>
-            {/each}
-          </ul>
-          <div class="panel-toolbar" aria-hidden="true">
-            <Plus size={13} />
-            <Trash2 size={12} />
-            <span class="toolbar-sep"></span>
-            <ChevronUp size={13} />
-            <ChevronDown size={13} />
-          </div>
-        </section>
-
-        <section class="obs-panel sources-panel">
-          <div class="panel-title">
-            <span>Источники</span>
-            <span class="panel-title-icons" aria-hidden="true">
-              <ExternalLink size={11} />
-              <X size={12} />
-            </span>
-          </div>
-          <ul class="obs-list sources-list">
-            {#each sources as source}
-              <li class={{ selected: source.selected, dimmed: source.hidden }}>
-                <span class="source-kind" aria-hidden="true"><source.icon size={13} /></span>
-                <span class="source-name">{source.name}</span>
-                <span class="source-flags" aria-hidden="true">
-                  {#if source.hidden}
-                    <EyeOff size={12} />
-                  {:else}
-                    <Eye size={12} />
-                  {/if}
-                  <Lock size={11} />
-                </span>
-              </li>
-            {/each}
-          </ul>
-          <div class="panel-toolbar" aria-hidden="true">
-            <Plus size={13} />
-            <Trash2 size={12} />
-            <Settings size={12} />
-            <span class="toolbar-sep"></span>
-            <ChevronUp size={13} />
-            <ChevronDown size={13} />
-          </div>
-        </section>
-      </div>
-
       <div class="center-stage">
         <div class="preview-wrap">
           <div class="preview-canvas">
-            <svg class="scene-art" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-              <defs>
-                <linearGradient id="obs-sky" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#080e20" />
-                  <stop offset="0.5" stop-color="#1a2450" />
-                  <stop offset="1" stop-color="#3c2858" />
-                </linearGradient>
-                <linearGradient id="obs-ground" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#19172b" />
-                  <stop offset="1" stop-color="#0c0c15" />
-                </linearGradient>
-                <linearGradient id="obs-crystal" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#b8f6ff" />
-                  <stop offset="0.55" stop-color="#5fc7ff" />
-                  <stop offset="1" stop-color="#7c5cff" />
-                </linearGradient>
-                <linearGradient id="obs-path" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0" stop-color="#2b2c48" />
-                  <stop offset="1" stop-color="#141522" />
-                </linearGradient>
-                <radialGradient id="obs-glow" cx="0.5" cy="0.5" r="0.5">
-                  <stop offset="0" stop-color="#7de3ff" stop-opacity="0.65" />
-                  <stop offset="0.5" stop-color="#7c5cff" stop-opacity="0.22" />
-                  <stop offset="1" stop-color="#7c5cff" stop-opacity="0" />
-                </radialGradient>
-                <radialGradient id="obs-moon" cx="0.38" cy="0.35" r="0.7">
-                  <stop offset="0" stop-color="#f2e9ff" />
-                  <stop offset="0.65" stop-color="#b9a5e8" />
-                  <stop offset="1" stop-color="#6d5aa8" />
-                </radialGradient>
-              </defs>
-              <rect width="640" height="360" fill="url(#obs-sky)" />
-              <g fill="#cfe2ff">
-                <circle cx="58" cy="42" r="1.2" opacity="0.8" />
-                <circle cx="112" cy="72" r="1" opacity="0.55" />
-                <circle cx="210" cy="36" r="1.4" opacity="0.7" />
-                <circle cx="318" cy="58" r="0.9" opacity="0.5" />
-                <circle cx="412" cy="28" r="1.1" opacity="0.65" />
-                <circle cx="548" cy="62" r="1.3" opacity="0.7" />
-                <circle cx="590" cy="26" r="0.9" opacity="0.5" />
-                <circle cx="164" cy="110" r="0.8" opacity="0.45" />
-              </g>
-              <circle cx="486" cy="88" r="58" fill="url(#obs-glow)" opacity="0.5" />
-              <circle cx="486" cy="88" r="36" fill="url(#obs-moon)" />
-              <circle cx="474" cy="78" r="7" fill="#8b76bf" opacity="0.45" />
-              <circle cx="499" cy="98" r="5" fill="#8b76bf" opacity="0.4" />
-              <path d="M0 230 L74 150 L132 196 L210 118 L282 190 L338 152 L408 214 L470 168 L548 212 L640 154 L640 360 L0 360 Z" fill="#171a38" />
-              <path d="M0 256 L88 204 L146 228 L226 172 L298 226 L374 196 L438 238 L512 202 L590 236 L640 212 L640 360 L0 360 Z" fill="#14152c" />
-              <g fill="#0f1022">
-                <rect x="46" y="214" width="18" height="52" />
-                <rect x="54" y="204" width="4" height="12" />
-                <rect x="74" y="230" width="24" height="36" />
-                <rect x="84" y="220" width="4" height="12" />
-                <rect x="530" y="224" width="20" height="46" />
-                <rect x="558" y="236" width="14" height="34" />
-                <rect x="566" y="226" width="3" height="12" />
-              </g>
-              <g fill="#ffcf7a" opacity="0.7">
-                <rect x="52" y="226" width="3" height="4" />
-                <rect x="60" y="238" width="3" height="4" />
-                <rect x="82" y="240" width="3" height="4" />
-                <rect x="538" y="234" width="3" height="4" />
-                <rect x="564" y="244" width="3" height="4" />
-              </g>
-              <circle cx="320" cy="206" r="108" fill="url(#obs-glow)" opacity="0.65" />
-              <path d="M304 238 L320 150 L336 238 L320 252 Z" fill="url(#obs-crystal)" />
-              <path d="M320 150 L326 214 L320 252 L314 214 Z" fill="#e8fbff" opacity="0.55" />
-              <path d="M286 242 L320 218 L354 242 L334 250 L306 250 Z" fill="#11122a" />
-              <path d="M232 360 L300 262 L340 262 L430 360 Z" fill="url(#obs-path)" />
-              <path d="M300 262 L340 262 L430 360 L388 360 Z" fill="#1e2038" opacity="0.8" />
-              <g>
-                <ellipse cx="286" cy="318" rx="26" ry="7" fill="#070912" opacity="0.65" />
-                <path d="M276 318 L279 284 L292 280 L299 290 L296 318 Z" fill="#0b0d18" />
-                <circle cx="288" cy="275" r="6.5" fill="#111524" />
-                <path d="M282 276 Q288 270 294 276 L295 281 L281 281 Z" fill="#1d2440" />
-                <rect x="299" y="286" width="4" height="20" rx="1.5" fill="#5fc7ff" opacity="0.8" />
-              </g>
-              <g fill="#8fe6ff" opacity="0.75">
-                <rect x="250" y="236" width="3" height="3" />
-                <rect x="392" y="222" width="3" height="3" />
-                <rect x="368" y="252" width="2" height="2" />
-                <rect x="268" y="206" width="2" height="2" />
-              </g>
-            </svg>
-
-            <div class="hud hud-left" aria-hidden="true">
-              <div class="hud-name">HP 100</div>
-              <div class="hud-bar hp"><span></span></div>
-              <div class="hud-bar mana"><span></span></div>
+            <div class="preview-image">
+              {#if previewAvailable}
+                <img
+                  src={PREVIEW_URL}
+                  alt=""
+                  draggable="false"
+                  onerror={() => (previewAvailable = false)}
+                />
+              {/if}
             </div>
-            <div class="hud hud-right" aria-hidden="true">
-              <span class="hud-chip"></span>
-              <span class="hud-chip alt"></span>
-              <span class="hud-chip"></span>
-            </div>
-            <div class="hud-abilities" aria-hidden="true">
-              <span></span>
-              <span></span>
-              <span></span>
-              <span></span>
-            </div>
-
-            <div class="webcam-source">
-              <span class="webcam-label">Вебкамера</span>
-              <div class="webcam-feed">
-                <svg viewBox="0 0 120 90" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="obs-room" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0" stop-color="#2c3142" />
-                      <stop offset="1" stop-color="#171a24" />
-                    </linearGradient>
-                  </defs>
-                  <rect width="120" height="90" fill="url(#obs-room)" />
-                  <rect x="8" y="10" width="22" height="28" fill="#3b4562" opacity="0.7" />
-                  <rect x="86" y="16" width="26" height="8" rx="2" fill="#252a38" />
-                  <rect x="80" y="56" width="36" height="34" rx="3" fill="#202431" />
-                  <circle cx="60" cy="43" r="16" fill="#3d3440" />
-                  <path d="M26 90 Q28 62 60 60 Q92 62 94 90 Z" fill="#374258" />
-                  <path d="M44 58 Q60 68 76 58 L78 72 Q60 80 42 72 Z" fill="#4a6a8f" opacity="0.8" />
-                </svg>
-              </div>
-              <span class="sel-handle tl" aria-hidden="true"></span>
-              <span class="sel-handle tr" aria-hidden="true"></span>
-              <span class="sel-handle bl" aria-hidden="true"></span>
-              <span class="sel-handle br" aria-hidden="true"></span>
-            </div>
+            <span class="sel-handle tl" aria-hidden="true"></span>
+            <span class="sel-handle tr" aria-hidden="true"></span>
+            <span class="sel-handle bl" aria-hidden="true"></span>
+            <span class="sel-handle br" aria-hidden="true"></span>
+            <span class="sel-handle mt" aria-hidden="true"></span>
+            <span class="sel-handle mb" aria-hidden="true"></span>
+            <span class="sel-handle ml" aria-hidden="true"></span>
+            <span class="sel-handle mr" aria-hidden="true"></span>
           </div>
         </div>
-        <div class="obs-hint">{HINT}</div>
+
+        <div class="preview-zoom-bar" aria-hidden="true">
+          <span class="zoom-controls">
+            <span class="zoom-btn">-</span>
+            <span class="zoom-value">100%</span>
+            <span class="zoom-btn">+</span>
+          </span>
+          <span class="zoom-select">
+            <span>По размеру окна</span>
+            <ChevronDown size={11} />
+          </span>
+        </div>
+        <div class="preview-source-bar" aria-hidden="true">
+          <span class="source-bar-label">Захват игры</span>
+          <span class="source-bar-actions">
+            <span class="bar-btn">Свойства</span>
+            <span class="bar-btn">Фильтры</span>
+          </span>
+        </div>
       </div>
 
       {#if mode === 'attached' && slot === 'right' && !(interaction === 'drag' && dragMoved)}
@@ -592,42 +469,112 @@
     {/if}
 
     <div class="bottom-docks" bind:this={bottomRowEl}>
-      <section class="obs-panel mixer-panel">
+      <section class="obs-panel scenes-panel">
         <div class="panel-title">
-          <span>Микшер аудио</span>
+          <span>Сцены</span>
           <span class="panel-title-icons" aria-hidden="true">
             <ExternalLink size={11} />
             <X size={12} />
           </span>
         </div>
-        <div class="mixer-body">
+        <ul class="obs-list scenes-list">
+          {#each scenes as scene, index}
+            <li class={{ selected: index === 0 }}>{scene}</li>
+          {/each}
+        </ul>
+        <div class="panel-toolbar" aria-hidden="true">
+          <Plus size={13} />
+          <Trash2 size={12} />
+          <span class="toolbar-sep"></span>
+          <ChevronUp size={13} />
+          <ChevronDown size={13} />
+        </div>
+      </section>
+
+      <section class="obs-panel sources-panel">
+        <div class="panel-title">
+          <span>Источники</span>
+          <span class="panel-title-icons" aria-hidden="true">
+            <ExternalLink size={11} />
+            <X size={12} />
+          </span>
+        </div>
+        <ul class="obs-list sources-list">
+          {#each sources as source}
+            <li class={{ selected: source.selected, dimmed: source.hidden }}>
+              <span class="source-kind" aria-hidden="true"><source.icon size={13} /></span>
+              <span class="source-name">{source.name}</span>
+              <span class="source-flags" aria-hidden="true">
+                {#if source.hidden}
+                  <EyeOff size={12} />
+                {:else}
+                  <Eye size={12} />
+                {/if}
+                <Lock size={11} />
+              </span>
+            </li>
+          {/each}
+        </ul>
+        <div class="panel-toolbar" aria-hidden="true">
+          <Plus size={13} />
+          <Trash2 size={12} />
+          <Settings size={12} />
+          <span class="toolbar-sep"></span>
+          <ChevronUp size={13} />
+          <ChevronDown size={13} />
+        </div>
+      </section>
+
+      <section class="obs-panel mixer-panel">
+        <div class="panel-title">
+          <span>Микшер звука</span>
+          <span class="panel-title-icons" aria-hidden="true">
+            <ExternalLink size={11} />
+            <X size={12} />
+          </span>
+        </div>
+        <div class="mixer-channels">
           {#each audioChannels as channel}
-            <div class="audio-channel">
-              <div class="channel-head">
-                <span class="channel-name">{channel.name}</span>
-                <span class="channel-db">{channel.db}</span>
-              </div>
-              <div class="vu-row">
-                <div class="vu-meter">
-                  <span class="vu-unfilled" style={`width:${100 - channel.level}%`}></span>
-                  <span class="vu-peak" style={`left:${channel.peak}%`}></span>
+            <div class="mixer-channel" style={`--knob:${channel.knob}`}>
+              <div class="mixer-head">
+                <span class={{ 'mixer-badge': true, master: channel.badge === 'Общий' }}>
+                  {channel.badge}
+                </span>
+                <div class="mixer-name-row">
+                  <span class="mixer-name">{channel.name}</span>
+                  <span class="mixer-db">{channel.db}</span>
                 </div>
               </div>
-              <div class="vu-scale" aria-hidden="true">
-                {#each audioScale as mark}
-                  <span>{mark}</span>
-                {/each}
-              </div>
-              <div class="channel-controls" aria-hidden="true">
-                <div class="fader-track">
-                  <div class="fader-fill" style={`width:${channel.fader}%`}></div>
-                  <span class="fader-thumb" style={`left:${channel.fader}%`}></span>
+              <div class="mixer-meter-row">
+                <div class="vu-v-meter" aria-hidden="true">
+                  <span class="vu-v-unfilled" style={`height:${100 - channel.level}%`}></span>
+                  <span class="vu-v-peak" style={`bottom:${channel.peak}%`}></span>
                 </div>
+                <div class="v-slider" aria-hidden="true">
+                  <div class="v-track"></div>
+                  <div class="v-fill"></div>
+                  <span class="v-thumb"></span>
+                </div>
+                <div class="v-scale" aria-hidden="true">
+                  {#each dbScale as mark}
+                    <span>{mark}</span>
+                  {/each}
+                </div>
+              </div>
+              <div class="channel-footer" aria-hidden="true">
                 <Volume2 size={12} />
-                <MoreVertical size={12} />
+                <X size={11} />
               </div>
             </div>
           {/each}
+        </div>
+        <div class="panel-toolbar mixer-toolbar" aria-hidden="true">
+          <span class="mixer-hidden">Скрыто: 0</span>
+          <span class="mixer-toolbar-actions">
+            <LayoutGrid size={12} />
+            <Settings size={12} />
+            <span class="mixer-options">Опции <ChevronDown size={10} /></span>
+          </span>
         </div>
       </section>
 
@@ -669,8 +616,15 @@
           </span>
         </div>
         <div class="controls-body" aria-hidden="true">
-          {#each controls as label}
-            <div class="control-button">{label}</div>
+          {#each controls as control}
+            {#if control.gear}
+              <div class="control-row">
+                <div class="control-button">{control.label}</div>
+                <div class="control-gear"><Settings size={12} /></div>
+              </div>
+            {:else}
+              <div class="control-button">{control.label}</div>
+            {/if}
           {/each}
         </div>
       </section>
@@ -699,10 +653,20 @@
   </div>
 
   <div class="statusbar">
-    <span>LIVE: 00:00:00</span>
-    <span>REC: 00:00:00</span>
-    <span>CPU: 2.4%, 60.00 fps</span>
-    <span class="network"><span class="net-dot" aria-hidden="true"></span>0 kb/s</span>
+    <span class="status-hint" title={HINT}>{HINT}</span>
+    <div class="status-right">
+      <span class="signal-icon" aria-hidden="true">
+        <i></i><i></i><i></i><i></i>
+      </span>
+      <span class="status-item">
+        <span class="status-dot" aria-hidden="true"></span>00:00:00
+      </span>
+      <span class="status-item">
+        <span class="status-dot" aria-hidden="true"></span>00:00:00
+      </span>
+      <span>CPU: 3.6%</span>
+      <span>60.00 / 60.00 FPS</span>
+    </div>
   </div>
 
   <div
@@ -717,9 +681,8 @@
   >
     <div
       class="live-title"
-      role="button"
-      tabindex="0"
-      aria-label="Twitch TTS — перетащить док-панель, двойной клик открепляет или возвращает в док"
+      role="group"
+      aria-label="Заголовок док-панели Twitch TTS"
       title="Перетащите, чтобы прикрепить к краю. Двойной клик — открепить или вернуть в док"
       onpointerdown={onTitlePointerDown}
       onpointermove={onTitlePointerMove}
@@ -728,13 +691,31 @@
       ondblclick={toggleFloat}
     >
       <span class="live-title-text">Twitch TTS</span>
-      <span class="live-title-note">{mode === 'floating' ? 'плавающее окно' : 'док OBS'}</span>
+      <span class="dock-title-actions">
+        <button
+          type="button"
+          class="dock-title-icon dock-detach-btn"
+          aria-label={mode === 'floating' ? 'Вернуть в док' : 'Открепить'}
+          title={mode === 'floating' ? 'Вернуть в док' : 'Открепить'}
+          onpointerdown={(event) => event.stopPropagation()}
+          onclick={(event) => {
+            event.stopPropagation()
+            toggleFloat()
+          }}
+          ondblclick={(event) => event.stopPropagation()}
+        >
+          <ExternalLink size={11} />
+        </button>
+        <span class="dock-title-icon" aria-hidden="true"><X size={12} /></span>
+      </span>
     </div>
     <div class="dock-frame-wrap">
       <iframe
+        bind:this={iframeEl}
         class="dock-frame"
         src={DOCK_FRAME_URL}
         title="Twitch TTS — док-панель"
+        onload={injectDockDemoCss}
         style={`pointer-events:${interaction ? 'none' : 'auto'}`}
       ></iframe>
     </div>
@@ -807,7 +788,7 @@
     flex: 0 0 24px;
     height: 24px;
     padding: 0 8px;
-    gap: 2px;
+    gap: 1px;
     background: #1f2026;
     border-bottom: 1px solid #16171b;
     color: #c2c5ce;
@@ -817,7 +798,7 @@
   }
 
   .obs-menubar span {
-    padding: 2px 7px;
+    padding: 2px 6px;
     border-radius: 2px;
   }
 
@@ -859,13 +840,210 @@
     border-bottom: 1px solid #1d1e24;
   }
 
-  .left-docks {
+  .center-stage {
+    position: relative;
     display: flex;
     flex-direction: column;
-    flex: 0 0 196px;
-    width: 196px;
+    flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
-    border-right: 1px solid #1d1e24;
+    overflow: hidden;
+    background: #17181d;
+  }
+
+  .preview-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    padding: 14px;
+    overflow: hidden;
+    background: #17181d;
+    container-type: size;
+  }
+
+  .preview-canvas {
+    position: relative;
+    width: min(100cqw, calc(100cqh * 16 / 9));
+    max-width: 100%;
+    max-height: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000000;
+    box-shadow:
+      0 0 0 2px #ff3b30,
+      0 5px 22px rgba(0, 0, 0, 0.45);
+  }
+
+  .preview-image {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000000;
+  }
+
+  .preview-image img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+  }
+
+  .sel-handle {
+    position: absolute;
+    z-index: 3;
+    width: 7px;
+    height: 7px;
+    background: #ff3b30;
+    border: 1px solid #ffd6d3;
+    box-sizing: border-box;
+  }
+
+  .sel-handle.tl {
+    top: -4px;
+    left: -4px;
+  }
+
+  .sel-handle.tr {
+    top: -4px;
+    right: -4px;
+  }
+
+  .sel-handle.bl {
+    bottom: -4px;
+    left: -4px;
+  }
+
+  .sel-handle.br {
+    right: -4px;
+    bottom: -4px;
+  }
+
+  .sel-handle.mt {
+    top: -4px;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+
+  .sel-handle.mb {
+    bottom: -4px;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+
+  .sel-handle.ml {
+    top: 50%;
+    left: -4px;
+    transform: translateY(-50%);
+  }
+
+  .sel-handle.mr {
+    top: 50%;
+    right: -4px;
+    transform: translateY(-50%);
+  }
+
+  .preview-zoom-bar,
+  .preview-source-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex: 0 0 24px;
+    height: 24px;
+    padding: 0 10px;
+    border-top: 1px solid #121318;
+    background: #23242b;
+    color: #b6bac4;
+    font-size: 10.5px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .preview-source-bar {
+    background: #1f2026;
+  }
+
+  .zoom-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 2px;
+    color: #aeb2bc;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .zoom-value {
+    min-width: 34px;
+    text-align: center;
+    color: #d5d8e0;
+  }
+
+  .zoom-select {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 18px;
+    padding: 0 6px 0 8px;
+    border: 1px solid #15161b;
+    border-radius: 2px;
+    background: #2c2f38;
+    color: #d5d8e0;
+    font-size: 10.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .source-bar-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #aeb2bc;
+  }
+
+  .source-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+  }
+
+  .bar-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    padding: 0 8px;
+    border: 1px solid #15161b;
+    border-radius: 2px;
+    background: #2c2f38;
+    color: #c7cad3;
+    font-size: 10.5px;
+  }
+
+  .bottom-docks {
+    display: flex;
+    flex: 0 0 240px;
+    height: 240px;
+    min-width: 0;
+    min-height: 0;
+    border-top: 1px solid #1d1e24;
     background: #1f2026;
   }
 
@@ -875,21 +1053,36 @@
     min-width: 0;
     min-height: 0;
     background: #1f2026;
-    border-bottom: 1px solid #1d1e24;
+    border-right: 1px solid #1d1e24;
   }
 
   .obs-panel:last-child {
-    border-bottom: 0;
+    border-right: 0;
   }
 
   .scenes-panel {
-    flex: 0 1 43%;
-    min-height: 0;
+    flex: 0 0 160px;
+    width: 160px;
   }
 
   .sources-panel {
-    flex: 1 1 57%;
-    min-height: 0;
+    flex: 0 0 206px;
+    width: 206px;
+  }
+
+  .mixer-panel {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .transitions-panel {
+    flex: 0 0 196px;
+    width: 196px;
+  }
+
+  .controls-panel {
+    flex: 0 0 242px;
+    width: 242px;
   }
 
   .panel-title {
@@ -927,14 +1120,46 @@
     flex: 1 1 auto;
     min-height: 0;
     margin: 0;
-    padding: 2px 0;
+    padding: 0;
     list-style: none;
     overflow: hidden;
   }
 
-  .obs-list li {
+  .scenes-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px 6px;
+  }
+
+  .scenes-list li {
     display: flex;
     align-items: center;
+    flex: 0 0 23px;
+    height: 23px;
+    padding: 0 9px;
+    border-radius: 4px;
+    background: #2c2f3a;
+    color: #e0e3eb;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .scenes-list li.selected {
+    background: #2852c8;
+    color: #ffffff;
+  }
+
+  .sources-list {
+    padding: 2px 0;
+  }
+
+  .sources-list li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     height: 23px;
     padding: 0 8px;
     color: #d3d5db;
@@ -942,17 +1167,9 @@
     white-space: nowrap;
   }
 
-  .obs-list li.selected {
-    background: #3c4a6b;
-    color: #f1f4fb;
-  }
-
-  .scenes-list li {
-    padding-left: 12px;
-  }
-
-  .sources-list li {
-    gap: 6px;
+  .sources-list li.selected {
+    background: #2852c8;
+    color: #ffffff;
   }
 
   .sources-list li.dimmed {
@@ -967,7 +1184,7 @@
   }
 
   .sources-list li.selected .source-kind {
-    color: #d7e2fb;
+    color: #eef3ff;
   }
 
   .source-name {
@@ -985,6 +1202,10 @@
     color: #a5a9b3;
   }
 
+  .sources-list li.selected .source-flags {
+    color: #e6ecfb;
+  }
+
   .panel-toolbar {
     display: flex;
     align-items: center;
@@ -995,6 +1216,8 @@
     border-top: 1px solid #1d1e24;
     background: #23252b;
     color: #b7bac3;
+    white-space: nowrap;
+    overflow: hidden;
   }
 
   .toolbar-sep {
@@ -1004,291 +1227,95 @@
     margin: 0 1px;
   }
 
-  .center-stage {
-    position: relative;
+  .mixer-channels {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .mixer-channel {
     display: flex;
     flex-direction: column;
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-width: 0;
     min-height: 0;
-    overflow: hidden;
-    background: #17181d;
+    padding: 5px 8px 3px;
+    border-right: 1px solid rgba(255, 255, 255, 0.06);
   }
 
-  .preview-wrap {
-    position: relative;
+  .mixer-channel:last-child {
+    border-right: 0;
+  }
+
+  .mixer-head {
     display: flex;
-    align-items: center;
-    justify-content: center;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 0;
-    padding: 14px;
-    overflow: hidden;
-    background: #17181d;
-    container-type: size;
-  }
-
-  .preview-canvas {
-    position: relative;
-    width: min(100cqw, calc(100cqh * 16 / 9));
-    max-width: 100%;
-    max-height: 100%;
-    aspect-ratio: 16 / 9;
-    overflow: hidden;
-    border: 1px solid #101116;
-    background: #0a1024;
-    box-shadow: 0 5px 22px rgba(0, 0, 0, 0.42);
-  }
-
-  .scene-art {
-    display: block;
-    width: 100%;
-    height: 100%;
-  }
-
-  .hud {
-    position: absolute;
-    display: flex;
-    pointer-events: none;
-  }
-
-  .hud-left {
-    top: 3.2%;
-    left: 2.4%;
     flex-direction: column;
     gap: 3px;
-    width: 25%;
+    flex: 0 0 auto;
+    min-width: 0;
   }
 
-  .hud-name {
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    color: rgba(238, 244, 255, 0.86);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
-  }
-
-  .hud-bar {
-    height: 5px;
-    border: 1px solid rgba(10, 12, 20, 0.75);
-    background: rgba(8, 10, 18, 0.65);
-    overflow: hidden;
-  }
-
-  .hud-bar span {
-    display: block;
-    height: 100%;
-  }
-
-  .hud-bar.hp span {
-    width: 82%;
-    background: linear-gradient(90deg, #48d17c, #9be56b);
-  }
-
-  .hud-bar.mana span {
-    width: 61%;
-    background: linear-gradient(90deg, #4ea9ff, #8bd8ff);
-  }
-
-  .hud-right {
-    top: 3.2%;
-    right: 2.4%;
-    gap: 4px;
-  }
-
-  .hud-chip {
-    width: 14px;
+  .mixer-badge {
+    align-self: flex-start;
     height: 14px;
-    transform: rotate(45deg);
-    border: 1px solid rgba(204, 224, 255, 0.5);
-    background: rgba(18, 24, 44, 0.6);
-  }
-
-  .hud-chip.alt {
-    background: rgba(95, 199, 255, 0.35);
-  }
-
-  .hud-abilities {
-    position: absolute;
-    left: 50%;
-    bottom: 4%;
-    display: flex;
-    gap: 5px;
-    transform: translateX(-50%);
-  }
-
-  .hud-abilities span {
-    width: 22px;
-    height: 22px;
-    border: 1px solid rgba(188, 207, 255, 0.35);
-    background: rgba(12, 16, 32, 0.62);
-    box-shadow: inset 0 0 0 2px rgba(8, 10, 20, 0.45);
-  }
-
-  .hud-abilities span:nth-child(2) {
-    border-color: rgba(124, 92, 255, 0.65);
-    background: rgba(80, 68, 160, 0.45);
-  }
-
-  .webcam-source {
-    position: absolute;
-    right: 4.4%;
-    bottom: 8%;
-    width: 23%;
-    aspect-ratio: 4 / 3;
-    border: 2px solid #ff3b30;
-    background: #141620;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
-  }
-
-  .webcam-label {
-    position: absolute;
-    left: -2px;
-    bottom: calc(100% + 3px);
-    padding: 1px 5px;
-    background: rgba(16, 18, 26, 0.78);
-    color: #e9edf7;
-    font-size: 9.5px;
-    line-height: 1.25;
-    white-space: nowrap;
-  }
-
-  .webcam-feed {
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-  }
-
-  .webcam-feed svg {
-    display: block;
-    width: 100%;
-    height: 100%;
-  }
-
-  .sel-handle {
-    position: absolute;
-    width: 7px;
-    height: 7px;
-    background: #ff3b30;
-    border: 1px solid #ffd6d3;
-    box-sizing: border-box;
-  }
-
-  .sel-handle.tl {
-    top: -4px;
-    left: -4px;
-  }
-
-  .sel-handle.tr {
-    top: -4px;
-    right: -4px;
-  }
-
-  .sel-handle.bl {
-    bottom: -4px;
-    left: -4px;
-  }
-
-  .sel-handle.br {
-    bottom: -4px;
-    right: -4px;
-  }
-
-  .obs-hint {
-    position: absolute;
-    top: 6px;
-    left: 50%;
-    z-index: 15;
-    max-width: calc(100% - 24px);
-    padding: 3px 10px;
-    transform: translateX(-50%);
-    border: 1px solid rgba(60, 63, 69, 0.85);
+    padding: 0 5px;
     border-radius: 3px;
-    background: rgba(20, 21, 26, 0.82);
-    color: #aeb2bd;
-    font-size: 11px;
+    background: rgba(40, 82, 200, 0.28);
+    color: #aebff2;
+    font-size: 9px;
+    line-height: 14px;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
   }
 
-  .bottom-docks {
-    display: flex;
-    flex: 0 0 224px;
-    height: 224px;
-    min-height: 0;
-    border-top: 1px solid #1d1e24;
-    background: #1f2026;
+  .mixer-badge.master {
+    background: #2c2f38;
+    color: #b3b7c2;
   }
 
-  .mixer-panel {
-    flex: 1 1 auto;
-    border-right: 1px solid #1d1e24;
-    border-bottom: 0;
-  }
-
-  .mixer-body {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    flex: 1 1 auto;
-    min-height: 0;
-    padding: 4px 9px 5px;
-    overflow: hidden;
-  }
-
-  .audio-channel {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-height: 0;
-    padding-bottom: 4px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  }
-
-  .audio-channel:last-child {
-    border-bottom: 0;
-    padding-bottom: 0;
-  }
-
-  .channel-head {
+  .mixer-name-row {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
-    height: 15px;
+    gap: 6px;
+    min-width: 0;
   }
 
-  .channel-name {
+  .mixer-name {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: #d7d9df;
-    font-size: 11.5px;
+    color: #e0e2e9;
+    font-size: 11px;
+    font-weight: 500;
   }
 
-  .channel-db {
+  .mixer-db {
     flex: 0 0 auto;
     color: #aeb2bc;
-    font-size: 10.5px;
+    font-size: 10px;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
-  .vu-row {
+  .mixer-meter-row {
     display: flex;
-    align-items: center;
+    align-items: stretch;
+    gap: 7px;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 5px 0 4px;
   }
 
-  .vu-meter {
+  .vu-v-meter {
     position: relative;
-    width: 100%;
-    height: 8px;
+    flex: 0 0 12px;
+    width: 12px;
     border: 1px solid #17181d;
     background: linear-gradient(
-      to right,
+      to top,
       #3fb950 0%,
       #3fb950 52%,
       #d6b23a 70%,
@@ -1298,85 +1325,118 @@
     overflow: hidden;
   }
 
-  .vu-unfilled {
+  .vu-v-unfilled {
     position: absolute;
     top: 0;
     right: 0;
-    bottom: 0;
+    left: 0;
     background: #15161b;
   }
 
-  .vu-peak {
+  .vu-v-peak {
     position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    margin-left: -1px;
+    right: 0;
+    left: 0;
+    height: 2px;
     background: #f2f4f8;
     opacity: 0.85;
   }
 
-  .vu-scale {
-    display: flex;
-    justify-content: space-between;
-    color: #7f838e;
-    font-size: 8.5px;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .channel-controls {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    height: 15px;
-    color: #aeb2bc;
-  }
-
-  .fader-track {
+  .v-slider {
     position: relative;
-    flex: 1 1 auto;
-    height: 4px;
-    margin-right: 2px;
+    flex: 0 0 14px;
+    width: 14px;
+  }
+
+  .v-track {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    left: 50%;
+    width: 3px;
+    transform: translateX(-50%);
     border-radius: 2px;
     background: #353841;
   }
 
-  .fader-fill {
-    height: 100%;
+  .v-fill {
+    position: absolute;
+    bottom: 6px;
+    left: 50%;
+    width: 3px;
+    height: calc((100% - 12px) * (1 - var(--knob)));
+    transform: translateX(-50%);
     border-radius: 2px;
     background: #2864b8;
   }
 
-  .fader-thumb {
+  .v-thumb {
     position: absolute;
-    top: 50%;
-    width: 8px;
-    height: 8px;
+    top: calc(6px + (100% - 12px) * var(--knob));
+    left: 50%;
+    width: 11px;
+    height: 11px;
     transform: translate(-50%, -50%);
-    border-radius: 50%;
-    background: #6aa8ef;
-    box-shadow: 0 0 0 1px #1d1e24;
+    border: 1px solid #1d1e24;
+    border-radius: 3px;
+    background: #4f8ee6;
   }
 
-  .transitions-panel {
-    flex: 0 0 196px;
-    width: 196px;
-    border-right: 1px solid #1d1e24;
-    border-bottom: 0;
+  .v-scale {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex: 0 0 auto;
+    color: #8b8f9a;
+    font-size: 8px;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
-  .transitions-panel .panel-title {
-    font-size: 11px;
+  .channel-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex: 0 0 16px;
+    height: 16px;
+    color: #aeb2bc;
+  }
+
+  .mixer-toolbar {
+    justify-content: space-between;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+
+  .mixer-hidden {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #b6bac4;
+  }
+
+  .mixer-toolbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+    color: #b7bac3;
+  }
+
+  .mixer-options {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: #c7cad3;
   }
 
   .transitions-body {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    flex: 1 1 auto;
-    min-height: 0;
-    padding: 8px;
+    flex: 0 0 auto;
+    padding: 8px 8px 6px;
   }
 
   .select-mock,
@@ -1407,28 +1467,37 @@
     color: #b8bcc6;
   }
 
-  .controls-panel {
-    flex: 0 0 198px;
-    width: 198px;
-    border-bottom: 0;
-  }
-
   .controls-body {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     flex: 1 1 auto;
     min-height: 0;
-    padding: 7px 8px;
+    padding: 8px;
     overflow: hidden;
+  }
+
+  .control-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 25px;
+    height: 25px;
+    min-width: 0;
+  }
+
+  .control-row .control-button {
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .control-button {
     display: flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 24px;
-    height: 24px;
+    flex: 0 0 25px;
+    height: 25px;
+    padding: 0 8px;
     border: 1px solid #1d1e24;
     border-radius: 2px;
     background: #353841;
@@ -1439,13 +1508,26 @@
     text-overflow: ellipsis;
   }
 
+  .control-gear {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 26px;
+    width: 26px;
+    height: 25px;
+    border: 1px solid #1d1e24;
+    border-radius: 2px;
+    background: #353841;
+    color: #d7dae2;
+  }
+
   .statusbar {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
+    justify-content: space-between;
     gap: 14px;
-    flex: 0 0 22px;
-    height: 22px;
+    flex: 0 0 24px;
+    height: 24px;
     padding: 0 10px;
     border-top: 1px solid #16171b;
     background: #1b1c22;
@@ -1456,18 +1538,63 @@
     overflow: hidden;
   }
 
-  .network {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
+  .status-hint {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #9ba0ab;
   }
 
-  .net-dot {
+  .status-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .signal-icon {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 1.5px;
+    height: 10px;
+  }
+
+  .signal-icon i {
+    display: block;
+    width: 2px;
+    border-radius: 1px;
+    background: #b7bbc5;
+  }
+
+  .signal-icon i:nth-child(1) {
+    height: 3px;
+  }
+
+  .signal-icon i:nth-child(2) {
+    height: 5px;
+  }
+
+  .signal-icon i:nth-child(3) {
+    height: 7px;
+  }
+
+  .signal-icon i:nth-child(4) {
+    height: 9px;
+  }
+
+  .status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .status-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #3fb950;
-    box-shadow: 0 0 4px rgba(63, 185, 80, 0.5);
+    background: #e5534b;
   }
 
   .drop-zones {
@@ -1503,8 +1630,8 @@
 
   .zone-top {
     top: 0;
-    left: 0;
     right: 0;
+    left: 0;
   }
 
   .zone-bottom {
@@ -1543,10 +1670,10 @@
     gap: 8px;
     flex: 0 0 24px;
     height: 24px;
-    padding: 0 6px 0 8px;
+    padding: 0 5px 0 8px;
     background: #2e3038;
     border-bottom: 1px solid #1d1e24;
-    color: #e2e4ea;
+    color: #dcdee5;
     font-size: 11.5px;
     font-weight: 500;
     white-space: nowrap;
@@ -1564,11 +1691,36 @@
     text-overflow: ellipsis;
   }
 
-  .live-title-note {
+  .dock-title-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     flex: 0 0 auto;
-    color: #8f94a1;
-    font-size: 10px;
-    font-weight: 400;
+    color: #a9adb7;
+  }
+
+  .dock-title-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 14px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    line-height: 0;
+  }
+
+  .dock-detach-btn {
+    cursor: pointer;
+    border-radius: 2px;
+  }
+
+  .dock-detach-btn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.09);
   }
 
   .dock-frame-wrap {
@@ -1649,5 +1801,22 @@
       rgba(190, 197, 214, 0.55) 66% 73%,
       transparent 73%
     );
+  }
+
+  @media (max-width: 1180px) {
+    .scenes-panel {
+      flex-basis: 130px;
+      width: 130px;
+    }
+
+    .sources-panel {
+      flex-basis: 194px;
+      width: 194px;
+    }
+
+    .controls-panel {
+      flex-basis: 224px;
+      width: 224px;
+    }
   }
 </style>

@@ -8,6 +8,7 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [tailwindcss(), svelte()],
     base: demo ? '/twitch-tts-app/' : '/',
+    publicDir: demo ? 'demo-public' : false,
     resolve: demo
       ? {
           alias: [

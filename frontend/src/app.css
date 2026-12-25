@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@source not "./pages/ObsDemo.svelte";
+@source not "./pages/DockDemo.svelte";
 
 :root {
   color-scheme: dark;

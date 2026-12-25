@@ -6,8 +6,8 @@ const target = document.getElementById('app')
 const demo = import.meta.env.MODE === 'demo'
 if (target) {
   if (demo && window.location.hash === '#dock') {
-    // Живая демка док-панели: отдельный лёгкий экран без сайдбара и баннера.
-    void import('./dock')
+    // Живая демка док-панели: интерактивное окно OBS с перетаскиваемым доком.
+    void import('./obsDemo')
   } else {
     mount(App, { target })
   }

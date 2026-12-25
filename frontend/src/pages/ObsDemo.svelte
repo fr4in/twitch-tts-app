@@ -13,6 +13,7 @@
     Lock,
     Monitor,
     Music,
+    Pin,
     Plus,
     Settings,
     Trash2,
@@ -97,9 +98,17 @@
   ]
 
   const audioChannels = [
-    { name: 'Микр/доп', badge: 'Активен', db: '-2.0 dB', level: 74, peak: 81, knob: 0.12 },
-    { name: 'Браузер', badge: 'Активен', db: '0.0 dB', level: 90, peak: 95, knob: 0 },
-    { name: 'Устройство вывода', badge: 'Общий', db: '-4.2 dB', level: 66, peak: 73, knob: 0.24 },
+    { name: 'Микр/доп', short: 'Микр/доп', badge: 'Активен', db: '-2.0 dB', level: 74, peak: 81, knob: 0.12 },
+    { name: 'Браузер', short: 'Браузер', badge: 'Активен', db: '0.0 dB', level: 90, peak: 95, knob: 0 },
+    {
+      name: 'Устройство вывода',
+      short: 'Звук ПК',
+      badge: 'Общий',
+      db: '-4.2 dB',
+      level: 66,
+      peak: 73,
+      knob: 0.24,
+    },
   ]
 
   const dbScale = ['0', '-6', '-12', '-18', '-24', '-30', '-36', '-42', '-48', '-54', '-60']
@@ -793,7 +802,10 @@
                   {channel.badge}
                 </span>
                 <div class="mixer-name-row">
-                  <span class="mixer-name">{channel.name}</span>
+                  <span class="mixer-name">
+                    <span class="mixer-name-long">{channel.name}</span>
+                    <span class="mixer-name-short">{channel.short}</span>
+                  </span>
                   <span class="mixer-db">{channel.db}</span>
                 </div>
               </div>
@@ -953,8 +965,8 @@
         <button
           type="button"
           class="dock-title-icon dock-detach-btn"
-          aria-label={mode === 'floating' ? 'Вернуть в док' : 'Открепить'}
-          title={mode === 'floating' ? 'Вернуть в док' : 'Открепить'}
+          aria-label={mode === 'floating' ? 'Прикрепить' : 'Открепить'}
+          title={mode === 'floating' ? 'Прикрепить' : 'Открепить'}
           onpointerdown={(event) => event.stopPropagation()}
           onclick={(event) => {
             event.stopPropagation()
@@ -962,7 +974,11 @@
           }}
           ondblclick={(event) => event.stopPropagation()}
         >
-          <ExternalLink size={11} />
+          {#if mode === 'floating'}
+            <Pin size={11} />
+          {:else}
+            <ExternalLink size={11} />
+          {/if}
         </button>
         <button
           type="button"
@@ -1618,6 +1634,32 @@
     }
   }
 
+  @container (max-width: 84px) {
+    .mixer-meter-row {
+      gap: 4px;
+    }
+
+    .v-scale {
+      display: none;
+    }
+
+    .mixer-name-long {
+      display: none;
+    }
+
+    .mixer-name-short {
+      display: inline;
+    }
+
+    .mixer-name {
+      font-size: 10px;
+    }
+
+    .mixer-db {
+      font-size: 9px;
+    }
+  }
+
   .mixer-channel:last-child {
     border-right: 0;
   }
@@ -1663,6 +1705,10 @@
     color: #e0e2e9;
     font-size: 11px;
     font-weight: 500;
+  }
+
+  .mixer-name-short {
+    display: none;
   }
 
   .mixer-db {
@@ -2252,6 +2298,44 @@
   .fh-se:hover,
   .fh-se:active {
     background: rgba(59, 130, 246, 0.5);
+  }
+
+  @container (max-width: 145px) {
+    .mixer-name-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+    }
+
+    .mixer-db {
+      font-size: 9.5px;
+    }
+  }
+
+  @container (max-width: 84px) {
+    .mixer-meter-row {
+      gap: 4px;
+    }
+
+    .v-scale {
+      display: none;
+    }
+
+    .mixer-name-long {
+      display: none;
+    }
+
+    .mixer-name-short {
+      display: inline;
+    }
+
+    .mixer-name {
+      font-size: 10px;
+    }
+
+    .mixer-db {
+      font-size: 9px;
+    }
   }
 
   @media (max-width: 1180px) {

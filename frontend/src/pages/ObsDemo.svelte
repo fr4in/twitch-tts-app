@@ -21,24 +21,28 @@
   } from '@lucide/svelte'
   import {
     clamp,
+    clampBottomRowWidth,
     clampFloatingBox,
-    detectZone,
+    detectDockZone,
     FLOAT_MAX_H,
     FLOAT_MAX_W,
     FLOAT_MIN_H,
     FLOAT_MIN_W,
-    SIDE_MAX,
+    maxSideWidth,
+    maxStripHeight,
+    normalizeGrabX,
+    resizeFloatingBox,
     SIDE_MIN,
-    STRIP_MAX,
     STRIP_MIN,
     ZONE_SIDE,
     ZONE_STRIP,
     type Box,
     type DockSlot,
+    type DockZoneMap,
   } from '../lib/obsDemo'
 
   type Mode = 'attached' | 'floating'
-  type InteractionKind = 'drag' | 'resize-side' | 'resize-strip' | 'resize-float'
+  type InteractionKind = 'drag' | 'resize-side' | 'resize-strip' | 'resize-inline' | 'resize-float'
 
   interface PointerSession {
     kind: InteractionKind
@@ -51,7 +55,20 @@
     height: number
     startSize: number
     startBox: Box | null
+    dirH: -1 | 0 | 1
+    dirV: -1 | 0 | 1
   }
+
+  const floatHandles: { name: string; h: -1 | 0 | 1; v: -1 | 0 | 1 }[] = [
+    { name: 'n', h: 0, v: -1 },
+    { name: 's', h: 0, v: 1 },
+    { name: 'w', h: -1, v: 0 },
+    { name: 'e', h: 1, v: 0 },
+    { name: 'nw', h: -1, v: -1 },
+    { name: 'ne', h: 1, v: -1 },
+    { name: 'sw', h: -1, v: 1 },
+    { name: 'se', h: 1, v: 1 },
+  ]
 
   const DOCK_FRAME_URL = `${import.meta.env.BASE_URL}dock.html`
   const PREVIEW_URL = `${import.meta.env.BASE_URL}obs-preview.jpg`
@@ -100,7 +117,10 @@
   let lastSlot = $state<DockSlot>('right')
   let sideWidth = $state(316)
   let stripHeight = $state(180)
+  let bottomRowWidth = $state(300)
   let floatBox = $state<Box>({ top: 110, left: 520, width: 320, height: 320 })
+  let visible = $state(true)
+  let menuOpen = $state(false)
 
   let interaction = $state<InteractionKind | null>(null)
   let dragMoved = $state(false)
@@ -109,14 +129,17 @@
   let layoutTick = $state(0)
   let dockRect = $state<Box>({ top: 50, left: 1124, width: 316, height: 500 })
   let previewAvailable = $state(true)
+  let zoneRects = $state<DockZoneMap | null>(null)
 
   let windowEl = $state<HTMLDivElement | null>(null)
   let workspaceEl = $state<HTMLDivElement | null>(null)
   let mainRowEl = $state<HTMLDivElement | null>(null)
   let bottomRowEl = $state<HTMLDivElement | null>(null)
+  let controlsPanelEl = $state<HTMLElement | null>(null)
   let iframeEl = $state<HTMLIFrameElement | null>(null)
 
   let session: PointerSession | null = null
+  let captureEl: HTMLElement | null = null
 
   function injectDockDemoCss(): void {
     const doc = iframeEl?.contentDocument
@@ -127,14 +150,33 @@
     doc.head.appendChild(style)
   }
 
+  const sideMax = $derived.by(() => {
+    void layoutTick
+    const width = mainRowEl?.getBoundingClientRect().width ?? 0
+    return width > 0 ? maxSideWidth(width) : 460
+  })
+
+  const stripMax = $derived.by(() => {
+    void layoutTick
+    const ws = workspaceEl?.getBoundingClientRect()
+    const bottom = bottomRowEl?.getBoundingClientRect()
+    if (!ws || !bottom) return 460
+    return maxStripHeight(ws.height, bottom.height)
+  })
+
+  const effectiveSideWidth = $derived(clamp(sideWidth, SIDE_MIN, sideMax))
+  const effectiveStripHeight = $derived(clamp(stripHeight, STRIP_MIN, stripMax))
+  const effectiveBottomRowWidth = $derived(clampBottomRowWidth(bottomRowWidth))
+
   function slotBox(target: DockSlot): Box | null {
+    void layoutTick
     if (!windowEl || !workspaceEl || !mainRowEl || !bottomRowEl) return null
     const win = windowEl.getBoundingClientRect()
     const ws = workspaceEl.getBoundingClientRect()
     const main = mainRowEl.getBoundingClientRect()
     const bottom = bottomRowEl.getBoundingClientRect()
     if (target === 'left' || target === 'right') {
-      const width = clamp(sideWidth, SIDE_MIN, SIDE_MAX)
+      const width = effectiveSideWidth
       return {
         top: main.top - win.top,
         left: (target === 'left' ? main.left : main.right - width) - win.left,
@@ -142,7 +184,18 @@
         height: main.height,
       }
     }
-    const height = clamp(stripHeight, STRIP_MIN, STRIP_MAX)
+    if (target === 'bottom-row') {
+      if (!controlsPanelEl) return null
+      const controls = controlsPanelEl.getBoundingClientRect()
+      const width = effectiveBottomRowWidth
+      return {
+        top: bottom.top - win.top + bottomRowEl.clientTop,
+        left: controls.left - win.left - width,
+        width,
+        height: bottomRowEl.clientHeight,
+      }
+    }
+    const height = effectiveStripHeight
     if (target === 'top') {
       return { top: ws.top - win.top, left: ws.left - win.left, width: ws.width, height }
     }
@@ -154,13 +207,65 @@
     }
   }
 
+  function computeZoneRectsLocal(): DockZoneMap | null {
+    if (!workspaceEl || !mainRowEl || !bottomRowEl || !controlsPanelEl) return null
+    void layoutTick
+    const ws = workspaceEl.getBoundingClientRect()
+    const main = mainRowEl.getBoundingClientRect()
+    const bottom = bottomRowEl.getBoundingClientRect()
+    const controls = controlsPanelEl.getBoundingClientRect()
+    const width = effectiveBottomRowWidth
+    return {
+      left: {
+        left: main.left - ws.left,
+        top: main.top - ws.top,
+        width: ZONE_SIDE,
+        height: main.height,
+      },
+      right: {
+        left: main.right - ws.left - ZONE_SIDE,
+        top: main.top - ws.top,
+        width: ZONE_SIDE,
+        height: main.height,
+      },
+      top: { left: 0, top: 0, width: ws.width, height: ZONE_STRIP },
+      bottom: {
+        left: main.left - ws.left,
+        top: main.bottom - ws.top - ZONE_STRIP,
+        width: main.width,
+        height: ZONE_STRIP,
+      },
+      'bottom-row': {
+        left: controls.left - ws.left - width,
+        top: bottom.top - ws.top + bottomRowEl.clientTop,
+        width,
+        height: bottomRowEl.clientHeight,
+      },
+    }
+  }
+
+  function zonesEqual(a: DockZoneMap | null, b: DockZoneMap | null): boolean {
+    if (!a || !b) return a === b
+    return (Object.keys(a) as DockSlot[]).every((key) => {
+      const x = a[key]
+      const y = b[key]
+      return x.left === y.left && x.top === y.top && x.width === y.width && x.height === y.height
+    })
+  }
+
+  const zoneList = $derived.by(() => {
+    const zones = zoneRects
+    if (!zones) return []
+    return (Object.keys(zones) as DockSlot[]).map((zoneSlot) => ({
+      slot: zoneSlot,
+      rect: zones[zoneSlot],
+    }))
+  })
+
   function computeDockBox(): Box | null {
-    if (interaction === 'drag' && dragMoved) {
-      if (activeZone) return slotBox(activeZone)
-      if (dragBox && windowEl) {
-        const win = windowEl.getBoundingClientRect()
-        return clampFloatingBox(dragBox, { width: win.width, height: win.height })
-      }
+    if (interaction === 'drag' && dragMoved && dragBox && windowEl) {
+      const win = windowEl.getBoundingClientRect()
+      return clampFloatingBox(dragBox, { width: win.width, height: win.height })
     }
     if (mode === 'floating') {
       if (!windowEl) return null
@@ -170,17 +275,24 @@
     return slotBox(slot)
   }
 
+  const snapPreviewBox = $derived(
+    interaction === 'drag' && dragMoved && activeZone ? slotBox(activeZone) : null,
+  )
+
   function refreshDockBox(): void {
     const next = computeDockBox()
-    if (!next) return
-    if (
-      Math.abs(next.top - dockRect.top) > 0.5 ||
-      Math.abs(next.left - dockRect.left) > 0.5 ||
-      Math.abs(next.width - dockRect.width) > 0.5 ||
-      Math.abs(next.height - dockRect.height) > 0.5
-    ) {
-      dockRect = next
+    if (next) {
+      if (
+        Math.abs(next.top - dockRect.top) > 0.5 ||
+        Math.abs(next.left - dockRect.left) > 0.5 ||
+        Math.abs(next.width - dockRect.width) > 0.5 ||
+        Math.abs(next.height - dockRect.height) > 0.5
+      ) {
+        dockRect = next
+      }
     }
+    const nextZones = computeZoneRectsLocal()
+    if (!zonesEqual(zoneRects, nextZones)) zoneRects = nextZones
   }
 
   $effect(() => {
@@ -188,12 +300,15 @@
     void slot
     void sideWidth
     void stripHeight
+    void bottomRowWidth
     void floatBox
     void interaction
     void dragMoved
     void activeZone
     void dragBox
     void layoutTick
+    void visible
+    void controlsPanelEl
     refreshDockBox()
   })
 
@@ -202,18 +317,21 @@
     const bump = () => {
       layoutTick += 1
     }
+    const onBlur = () => cancelInteraction()
     const observer =
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => bump()) : null
     if (observer) {
-      for (const el of [windowEl, workspaceEl, mainRowEl, bottomRowEl]) {
+      for (const el of [windowEl, workspaceEl, mainRowEl, bottomRowEl, controlsPanelEl]) {
         if (el) observer.observe(el)
       }
     }
     window.addEventListener('resize', bump)
+    window.addEventListener('blur', onBlur)
     const injectTimer = window.setTimeout(injectDockDemoCss, 350)
     return () => {
       observer?.disconnect()
       window.removeEventListener('resize', bump)
+      window.removeEventListener('blur', onBlur)
       window.clearTimeout(injectTimer)
     }
   })
@@ -240,29 +358,106 @@
   }
 
   function toggleFloat(): void {
-    if (interaction) return
+    if (!visible || interaction) return
     if (mode === 'floating') attach(lastSlot)
     else detachToFloat()
   }
 
+  function closeDock(): void {
+    cancelInteraction()
+    visible = false
+    menuOpen = false
+  }
+
+  function toggleDockVisibility(): void {
+    menuOpen = false
+    if (visible) {
+      closeDock()
+      return
+    }
+    visible = true
+  }
+
+  function resetLayout(): void {
+    cancelInteraction()
+    menuOpen = false
+    visible = true
+    mode = 'attached'
+    slot = 'right'
+    lastSlot = 'right'
+    sideWidth = 316
+    stripHeight = 180
+    bottomRowWidth = 300
+    floatBox = { top: 110, left: 520, width: 320, height: 320 }
+  }
+
+  function onWindowKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Escape') return
+    if (session) {
+      event.preventDefault()
+      cancelInteraction()
+    } else if (menuOpen) {
+      menuOpen = false
+    }
+  }
+
+  function onWindowClick(event: MouseEvent): void {
+    if (!menuOpen) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest?.('.menubar-menu')) return
+    menuOpen = false
+  }
+
+  function cancelInteraction(): void {
+    if (!session) return
+    const current = session
+    session = null
+    interaction = null
+    dragMoved = false
+    activeZone = null
+    dragBox = null
+    if (current.kind === 'resize-side') sideWidth = current.startSize
+    else if (current.kind === 'resize-strip') stripHeight = current.startSize
+    else if (current.kind === 'resize-inline') bottomRowWidth = current.startSize
+    else if (current.kind === 'resize-float' && current.startBox) floatBox = current.startBox
+    const el = captureEl
+    captureEl = null
+    if (el?.hasPointerCapture?.(current.pointerId)) {
+      try {
+        el.releasePointerCapture(current.pointerId)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function onLostPointerCapture(event: PointerEvent): void {
+    if (session && event.pointerId === session.pointerId) cancelInteraction()
+  }
+
   function onTitlePointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || !windowEl) return
+    if (event.button !== 0 || !windowEl || !visible) return
     const win = windowEl.getBoundingClientRect()
     const target = event.currentTarget as HTMLElement
     target.setPointerCapture?.(event.pointerId)
+    captureEl = target
     const localX = event.clientX - win.left
     const localY = event.clientY - win.top
+    const nextWidth = clamp(dockRect.width, FLOAT_MIN_W, FLOAT_MAX_W)
+    const nextHeight = clamp(dockRect.height, FLOAT_MIN_H, FLOAT_MAX_H)
     session = {
       kind: 'drag',
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      grabX: localX - dockRect.left,
-      grabY: localY - dockRect.top,
-      width: clamp(dockRect.width, FLOAT_MIN_W, FLOAT_MAX_W),
-      height: clamp(dockRect.height, FLOAT_MIN_H, FLOAT_MAX_H),
+      grabX: normalizeGrabX(localX - dockRect.left, dockRect.width, nextWidth),
+      grabY: clamp(localY - dockRect.top, 0, Math.max(0, nextHeight - 1)),
+      width: nextWidth,
+      height: nextHeight,
       startSize: 0,
       startBox: null,
+      dirH: 0,
+      dirV: 0,
     }
     interaction = 'drag'
     dragMoved = false
@@ -279,16 +474,11 @@
     if (!windowEl || !workspaceEl) return
     const win = windowEl.getBoundingClientRect()
     const ws = workspaceEl.getBoundingClientRect()
-    const zone = detectZone(
-      { left: ws.left, top: ws.top, width: ws.width, height: ws.height },
-      event.clientX,
-      event.clientY,
-    )
+    const zones = computeZoneRectsLocal()
+    const zone = zones
+      ? detectDockZone(zones, event.clientX - ws.left, event.clientY - ws.top)
+      : null
     activeZone = zone
-    if (zone) {
-      dragBox = null
-      return
-    }
     dragBox = {
       top: event.clientY - win.top - session.grabY,
       left: event.clientX - win.left - session.grabX,
@@ -300,36 +490,48 @@
   function finishPointer(event: PointerEvent): void {
     if (!session || session.pointerId !== event.pointerId) return
     const current = session
-    const el = event.currentTarget as HTMLElement | null
-    if (el?.hasPointerCapture?.(current.pointerId)) {
-      el.releasePointerCapture(current.pointerId)
-    }
-    if (current.kind === 'drag' && dragMoved) {
-      if (windowEl) {
-        const win = windowEl.getBoundingClientRect()
-        const bounds = { width: win.width, height: win.height }
-        if (activeZone) {
-          attach(activeZone)
-        } else if (dragBox) {
-          mode = 'floating'
-          floatBox = clampFloatingBox(dragBox, bounds)
-        }
-      }
-    }
+    const moved = current.kind === 'drag' && dragMoved
+    const zone = activeZone
+    const droppedBox = dragBox
+    const el = ((event.currentTarget as HTMLElement | null) ?? captureEl) as HTMLElement | null
     session = null
+    captureEl = null
     interaction = null
     dragMoved = false
     activeZone = null
     dragBox = null
+    if (el?.hasPointerCapture?.(current.pointerId)) {
+      try {
+        el.releasePointerCapture(current.pointerId)
+      } catch {
+        /* ignore */
+      }
+    }
+    if (current.kind === 'drag' && moved && windowEl) {
+      const win = windowEl.getBoundingClientRect()
+      if (zone) {
+        attach(zone)
+      } else if (droppedBox) {
+        mode = 'floating'
+        floatBox = clampFloatingBox(droppedBox, { width: win.width, height: win.height })
+      }
+    }
   }
 
   function onSplitterPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return
     const target = event.currentTarget as HTMLElement
     target.setPointerCapture?.(event.pointerId)
+    captureEl = target
+    const isInline = slot === 'bottom-row'
     const side = slot === 'left' || slot === 'right'
+    const kind: InteractionKind = isInline
+      ? 'resize-inline'
+      : side
+        ? 'resize-side'
+        : 'resize-strip'
     session = {
-      kind: side ? 'resize-side' : 'resize-strip',
+      kind,
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
@@ -337,18 +539,21 @@
       grabY: 0,
       width: 0,
       height: 0,
-      startSize: side ? sideWidth : stripHeight,
+      startSize: isInline ? bottomRowWidth : side ? sideWidth : stripHeight,
       startBox: null,
+      dirH: 0,
+      dirV: 0,
     }
-    interaction = side ? 'resize-side' : 'resize-strip'
+    interaction = kind
     event.preventDefault()
     event.stopPropagation()
   }
 
-  function onFloatHandlePointerDown(event: PointerEvent): void {
+  function onFloatHandlePointerDown(event: PointerEvent, h: -1 | 0 | 1, v: -1 | 0 | 1): void {
     if (event.button !== 0) return
     const target = event.currentTarget as HTMLElement
     target.setPointerCapture?.(event.pointerId)
+    captureEl = target
     session = {
       kind: 'resize-float',
       pointerId: event.pointerId,
@@ -360,6 +565,8 @@
       height: 0,
       startSize: 0,
       startBox: { ...floatBox },
+      dirH: h,
+      dirV: v,
     }
     interaction = 'resize-float'
     event.preventDefault()
@@ -371,48 +578,93 @@
     if (session.kind === 'resize-side') {
       const dx = event.clientX - session.startX
       const next = slot === 'left' ? session.startSize + dx : session.startSize - dx
-      sideWidth = clamp(Math.round(next), SIDE_MIN, SIDE_MAX)
+      const mainW = mainRowEl?.getBoundingClientRect().width ?? 0
+      const max = mainW > 0 ? maxSideWidth(mainW) : sideMax
+      sideWidth = clamp(Math.round(next), SIDE_MIN, Math.max(SIDE_MIN, max))
+    } else if (session.kind === 'resize-inline') {
+      const dx = event.clientX - session.startX
+      const next = session.startSize - dx
+      bottomRowWidth = clampBottomRowWidth(next)
     } else if (session.kind === 'resize-strip') {
       const dy = event.clientY - session.startY
       const next = slot === 'top' ? session.startSize + dy : session.startSize - dy
-      stripHeight = clamp(Math.round(next), STRIP_MIN, STRIP_MAX)
+      const ws = workspaceEl?.getBoundingClientRect()
+      const bottom = bottomRowEl?.getBoundingClientRect()
+      const max = ws && bottom ? maxStripHeight(ws.height, bottom.height) : stripMax
+      stripHeight = clamp(Math.round(next), STRIP_MIN, Math.max(STRIP_MIN, max))
     } else if (session.kind === 'resize-float' && session.startBox && windowEl) {
       const win = windowEl.getBoundingClientRect()
-      const box = session.startBox
-      const dx = event.clientX - session.startX
-      const dy = event.clientY - session.startY
-      const maxWidth = Math.min(FLOAT_MAX_W, Math.max(FLOAT_MIN_W, win.width - box.left))
-      const maxHeight = Math.min(FLOAT_MAX_H, Math.max(FLOAT_MIN_H, win.height - box.top))
-      floatBox = {
-        top: box.top,
-        left: box.left,
-        width: clamp(Math.round(box.width + dx), FLOAT_MIN_W, maxWidth),
-        height: clamp(Math.round(box.height + dy), FLOAT_MIN_H, maxHeight),
-      }
+      floatBox = resizeFloatingBox(
+        session.startBox,
+        event.clientX - session.startX,
+        event.clientY - session.startY,
+        { h: session.dirH, v: session.dirV },
+        { width: win.width, height: win.height },
+      )
     }
   }
 
   const splitterOrientation = $derived(
-    slot === 'left' || slot === 'right' ? 'vertical' : 'horizontal',
+    slot === 'left' || slot === 'right' || slot === 'bottom-row' ? 'vertical' : 'horizontal',
   )
 </script>
 
+<svelte:window onkeydown={onWindowKeydown} onclick={onWindowClick} />
+
 <div class="obs-window" bind:this={windowEl}>
   <div class="obs-titlebar">{TITLE}</div>
-  <div class="obs-menubar" aria-hidden="true">
+  <div class="obs-menubar">
     {#each menuItems as item}
-      <span>{item}</span>
+      {#if item === 'Док-панели (D)'}
+        <span class="menubar-menu">
+          <button
+            type="button"
+            class={{ 'menubar-item': true, open: menuOpen }}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onclick={(event) => {
+              event.stopPropagation()
+              menuOpen = !menuOpen
+            }}
+          >{item}</button>
+          {#if menuOpen}
+            <div
+              class="dock-menu"
+              role="menu"
+              aria-label="Док-панели"
+              tabindex="-1"
+            >
+              <button
+                type="button"
+                class="dock-menu-item"
+                role="menuitemcheckbox"
+                aria-checked={visible}
+                onclick={toggleDockVisibility}
+              >
+                <span class="menu-check" aria-hidden="true">{visible ? '✓' : ''}</span>
+                <span>Twitch TTS</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button type="button" class="dock-menu-item" role="menuitem" onclick={resetLayout}>
+                Сбросить расположение
+              </button>
+            </div>
+          {/if}
+        </span>
+      {:else}
+        <span class="menubar-item">{item}</span>
+      {/if}
     {/each}
   </div>
 
   <div class="workspace" bind:this={workspaceEl}>
-    {#if mode === 'attached' && slot === 'top' && !(interaction === 'drag' && dragMoved)}
-      <div class="dock-placeholder slot-top" style={`height:${stripHeight}px`}></div>
+    {#if visible && mode === 'attached' && slot === 'top' && !(interaction === 'drag' && dragMoved)}
+      <div class="dock-placeholder slot-top" style={`height:${effectiveStripHeight}px`}></div>
     {/if}
 
     <div class="main-row" bind:this={mainRowEl}>
-      {#if mode === 'attached' && slot === 'left' && !(interaction === 'drag' && dragMoved)}
-        <div class="dock-placeholder slot-left" style={`width:${sideWidth}px`}></div>
+      {#if visible && mode === 'attached' && slot === 'left' && !(interaction === 'drag' && dragMoved)}
+        <div class="dock-placeholder slot-left" style={`width:${effectiveSideWidth}px`}></div>
       {/if}
 
       <div class="center-stage">
@@ -459,13 +711,13 @@
         </div>
       </div>
 
-      {#if mode === 'attached' && slot === 'right' && !(interaction === 'drag' && dragMoved)}
-        <div class="dock-placeholder slot-right" style={`width:${sideWidth}px`}></div>
+      {#if visible && mode === 'attached' && slot === 'right' && !(interaction === 'drag' && dragMoved)}
+        <div class="dock-placeholder slot-right" style={`width:${effectiveSideWidth}px`}></div>
       {/if}
     </div>
 
-    {#if mode === 'attached' && slot === 'bottom' && !(interaction === 'drag' && dragMoved)}
-      <div class="dock-placeholder slot-bottom" style={`height:${stripHeight}px`}></div>
+    {#if visible && mode === 'attached' && slot === 'bottom' && !(interaction === 'drag' && dragMoved)}
+      <div class="dock-placeholder slot-bottom" style={`height:${effectiveStripHeight}px`}></div>
     {/if}
 
     <div class="bottom-docks" bind:this={bottomRowEl}>
@@ -607,7 +859,11 @@
         </div>
       </section>
 
-      <section class="obs-panel controls-panel">
+      {#if visible && mode === 'attached' && slot === 'bottom-row' && !(interaction === 'drag' && dragMoved)}
+        <div class="dock-placeholder slot-bottom-row" style={`width:${effectiveBottomRowWidth}px`}></div>
+      {/if}
+
+      <section class="obs-panel controls-panel" bind:this={controlsPanelEl}>
         <div class="panel-title">
           <span>Управление</span>
           <span class="panel-title-icons" aria-hidden="true">
@@ -630,24 +886,15 @@
       </section>
     </div>
 
-    {#if interaction === 'drag' && dragMoved}
+    {#if interaction === 'drag' && dragMoved && zoneList.length > 0}
       <div class="drop-zones" aria-hidden="true">
-        <div
-          class={{ 'drop-zone': true, 'zone-left': true, active: activeZone === 'left' }}
-          style={`width:${ZONE_SIDE}px`}
-        ></div>
-        <div
-          class={{ 'drop-zone': true, 'zone-right': true, active: activeZone === 'right' }}
-          style={`width:${ZONE_SIDE}px`}
-        ></div>
-        <div
-          class={{ 'drop-zone': true, 'zone-top': true, active: activeZone === 'top' }}
-          style={`height:${ZONE_STRIP}px`}
-        ></div>
-        <div
-          class={{ 'drop-zone': true, 'zone-bottom': true, active: activeZone === 'bottom' }}
-          style={`height:${ZONE_STRIP}px`}
-        ></div>
+        {#each zoneList as zone (zone.slot)}
+          <div
+            class={{ 'drop-zone': true, active: activeZone === zone.slot }}
+            data-slot={zone.slot}
+            style={`top:${zone.rect.top}px;left:${zone.rect.left}px;width:${zone.rect.width}px;height:${zone.rect.height}px`}
+          ></div>
+        {/each}
       </div>
     {/if}
   </div>
@@ -669,11 +916,21 @@
     </div>
   </div>
 
+  {#if snapPreviewBox}
+    <div
+      class="snap-preview"
+      aria-hidden="true"
+      style={`top:${snapPreviewBox.top}px;left:${snapPreviewBox.left}px;width:${snapPreviewBox.width}px;height:${snapPreviewBox.height}px`}
+    ></div>
+  {/if}
+
   <div
     class={{
       'dock-shell': true,
       floating: mode === 'floating',
       dragging: interaction === 'drag' && dragMoved,
+      interacting: interaction !== null,
+      'dock-hidden': !visible,
     }}
     data-mode={mode}
     data-slot={mode === 'attached' ? slot : 'floating'}
@@ -688,6 +945,7 @@
       onpointermove={onTitlePointerMove}
       onpointerup={finishPointer}
       onpointercancel={finishPointer}
+      onlostpointercapture={onLostPointerCapture}
       ondblclick={toggleFloat}
     >
       <span class="live-title-text">Twitch TTS</span>
@@ -706,7 +964,20 @@
         >
           <ExternalLink size={11} />
         </button>
-        <span class="dock-title-icon" aria-hidden="true"><X size={12} /></span>
+        <button
+          type="button"
+          class="dock-title-icon dock-close-btn"
+          aria-label="Закрыть док-панель Twitch TTS"
+          title="Закрыть"
+          onpointerdown={(event) => event.stopPropagation()}
+          onclick={(event) => {
+            event.stopPropagation()
+            closeDock()
+          }}
+          ondblclick={(event) => event.stopPropagation()}
+        >
+          <X size={12} />
+        </button>
       </span>
     </div>
     <div class="dock-frame-wrap">
@@ -730,18 +1001,22 @@
         onpointermove={onResizePointerMove}
         onpointerup={finishPointer}
         onpointercancel={finishPointer}
+        onlostpointercapture={onLostPointerCapture}
       ></div>
     {:else}
-      <div
-        class="dock-resize-handle"
-        role="separator"
-        aria-label="Изменить размер плавающего окна"
-        title="Изменить размер окна"
-        onpointerdown={onFloatHandlePointerDown}
-        onpointermove={onResizePointerMove}
-        onpointerup={finishPointer}
-        onpointercancel={finishPointer}
-      ></div>
+      {#each floatHandles as handle (handle.name)}
+        <div
+          class={`float-handle fh-${handle.name}${handle.name === 'se' ? ' dock-resize-handle' : ''}`}
+          role="separator"
+          aria-label="Изменить размер плавающего окна"
+          title="Изменить размер окна"
+          onpointerdown={(event) => onFloatHandlePointerDown(event, handle.h, handle.v)}
+          onpointermove={onResizePointerMove}
+          onpointerup={finishPointer}
+          onpointercancel={finishPointer}
+          onlostpointercapture={onLostPointerCapture}
+        ></div>
+      {/each}
     {/if}
   </div>
 </div>
@@ -783,6 +1058,8 @@
   }
 
   .obs-menubar {
+    position: relative;
+    z-index: 90;
     display: flex;
     align-items: center;
     flex: 0 0 24px;
@@ -794,12 +1071,89 @@
     color: #c2c5ce;
     font-size: 11.5px;
     white-space: nowrap;
-    overflow: hidden;
+    overflow: visible;
   }
 
-  .obs-menubar span {
+  .menubar-item {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
     padding: 2px 6px;
+    border: 0;
     border-radius: 2px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    line-height: 1;
+  }
+
+  .menubar-menu {
+    position: relative;
+    display: inline-flex;
+  }
+
+  button.menubar-item {
+    cursor: pointer;
+  }
+
+  button.menubar-item:hover,
+  button.menubar-item.open {
+    background: #3c4a6b;
+    color: #ffffff;
+  }
+
+  .dock-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 120;
+    display: flex;
+    flex-direction: column;
+    min-width: 220px;
+    padding: 5px 0;
+    border: 1px solid #15161b;
+    border-radius: 3px;
+    background: #2b2d35;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  }
+
+  .dock-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 26px;
+    padding: 0 12px;
+    border: 0;
+    background: transparent;
+    color: #dfe1e7;
+    font: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .dock-menu-item:hover {
+    background: #3c4a6b;
+    color: #ffffff;
+  }
+
+  .menu-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
+    color: #8fd0ff;
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .menu-sep {
+    height: 1px;
+    margin: 4px 8px;
+    background: #3c3f45;
   }
 
   .workspace {
@@ -829,7 +1183,8 @@
   }
 
   .dock-placeholder.slot-left,
-  .dock-placeholder.slot-right {
+  .dock-placeholder.slot-right,
+  .dock-placeholder.slot-bottom-row {
     border-right: 1px solid #1d1e24;
     border-left: 1px solid #1d1e24;
   }
@@ -838,6 +1193,11 @@
   .dock-placeholder.slot-bottom {
     border-top: 1px solid #1d1e24;
     border-bottom: 1px solid #1d1e24;
+  }
+
+  .dock-placeholder.slot-bottom-row {
+    align-self: stretch;
+    height: auto;
   }
 
   .center-stage {
@@ -1243,6 +1603,19 @@
     min-height: 0;
     padding: 5px 8px 3px;
     border-right: 1px solid rgba(255, 255, 255, 0.06);
+    container-type: inline-size;
+  }
+
+  @container (max-width: 145px) {
+    .mixer-name-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+    }
+
+    .mixer-db {
+      font-size: 9.5px;
+    }
   }
 
   .mixer-channel:last-child {
@@ -1600,7 +1973,7 @@
   .drop-zones {
     position: absolute;
     inset: 0;
-    z-index: 80;
+    z-index: 50;
     pointer-events: none;
   }
 
@@ -1616,33 +1989,20 @@
     background: rgba(59, 130, 246, 0.22);
   }
 
-  .zone-left {
-    top: 0;
-    bottom: 0;
-    left: 0;
-  }
-
-  .zone-right {
-    top: 0;
-    right: 0;
-    bottom: 0;
-  }
-
-  .zone-top {
-    top: 0;
-    right: 0;
-    left: 0;
-  }
-
-  .zone-bottom {
-    right: 0;
-    bottom: 0;
-    left: 0;
+  .snap-preview {
+    position: absolute;
+    z-index: 55;
+    box-sizing: border-box;
+    border: 2px solid #3b82f6;
+    border-radius: 2px;
+    background: rgba(59, 130, 246, 0.18);
+    box-shadow: inset 0 0 0 1px rgba(147, 197, 253, 0.35);
+    pointer-events: none;
   }
 
   .dock-shell {
     position: absolute;
-    z-index: 50;
+    z-index: 60;
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -1650,10 +2010,23 @@
     overflow: hidden;
     border: 1px solid #1d1e24;
     background: #1f2026;
+    transition:
+      top 160ms ease,
+      left 160ms ease,
+      width 160ms ease,
+      height 160ms ease;
+  }
+
+  .dock-shell.interacting {
+    transition: none;
+  }
+
+  .dock-shell.dock-hidden {
+    display: none;
   }
 
   .dock-shell.floating {
-    z-index: 60;
+    z-index: 70;
     border-color: #3c3f45;
     box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
   }
@@ -1718,7 +2091,13 @@
     border-radius: 2px;
   }
 
-  .dock-detach-btn:hover {
+  .dock-close-btn {
+    cursor: pointer;
+    border-radius: 2px;
+  }
+
+  .dock-detach-btn:hover,
+  .dock-close-btn:hover {
     color: #ffffff;
     background: rgba(255, 255, 255, 0.09);
   }
@@ -1753,7 +2132,8 @@
   }
 
   .splitter-left,
-  .splitter-right {
+  .splitter-right,
+  .splitter-bottom-row {
     top: 0;
     bottom: 0;
     width: 5px;
@@ -1764,7 +2144,8 @@
     right: 0;
   }
 
-  .splitter-right {
+  .splitter-right,
+  .splitter-bottom-row {
     left: 0;
   }
 
@@ -1784,15 +2165,80 @@
     top: 0;
   }
 
-  .dock-resize-handle {
+  .float-handle {
     position: absolute;
+    z-index: 6;
+    touch-action: none;
+    background: transparent;
+  }
+
+  .float-handle:hover,
+  .float-handle:active {
+    background: rgba(59, 130, 246, 0.5);
+  }
+
+  .fh-n,
+  .fh-s {
+    right: 12px;
+    left: 12px;
+    height: 6px;
+    cursor: ns-resize;
+  }
+
+  .fh-n {
+    top: 0;
+  }
+
+  .fh-s {
+    bottom: 0;
+  }
+
+  .fh-w,
+  .fh-e {
+    top: 12px;
+    bottom: 12px;
+    width: 6px;
+    cursor: ew-resize;
+  }
+
+  .fh-w {
+    left: 0;
+  }
+
+  .fh-e {
+    right: 0;
+  }
+
+  .fh-nw,
+  .fh-ne,
+  .fh-sw,
+  .fh-se {
+    width: 12px;
+    height: 12px;
+  }
+
+  .fh-nw {
+    top: 0;
+    left: 0;
+    cursor: nwse-resize;
+  }
+
+  .fh-ne {
+    top: 0;
+    right: 0;
+    cursor: nesw-resize;
+  }
+
+  .fh-sw {
+    bottom: 0;
+    left: 0;
+    cursor: nesw-resize;
+  }
+
+  .fh-se {
     right: 0;
     bottom: 0;
-    z-index: 4;
-    width: 16px;
-    height: 16px;
     cursor: nwse-resize;
-    touch-action: none;
     background: linear-gradient(
       135deg,
       transparent 0 46%,
@@ -1801,6 +2247,11 @@
       rgba(190, 197, 214, 0.55) 66% 73%,
       transparent 73%
     );
+  }
+
+  .fh-se:hover,
+  .fh-se:active {
+    background: rgba(59, 130, 246, 0.5);
   }
 
   @media (max-width: 1180px) {

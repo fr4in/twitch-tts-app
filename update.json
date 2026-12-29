@@ -1,8 +1,8 @@
 {
-  "version": "0.12.0",
-  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.12.0/TwitchTTS-v0.12.0-win64.zip",
-  "sha256": "434725ce17764297cc37e73af0dc527f697ce7b616f4e3a6cf7b3bdd5f33f1c3",
-  "size": 124262208,
-  "notes_ru": "• Адаптивная док-панель OBS (/dock): компактный, средний и расширенный режимы по высоте, очередь, история, громкость и мут без остановки бота, автопереподключение\n• В настройках появился блок «Док-панель OBS» с готовым URL и копированием\n• Стабильнее соединение с Fish Audio: общий HTTP-клиент и сброс пула после сетевых ошибок\n• Мелкие улучшения демо-режима и интерфейса",
-  "notes_en": "• Adaptive OBS dock panel (/dock): compact, medium and expanded height modes, queue, history, volume and mute without stopping the bot, auto-reconnect\n• Settings now include an OBS dock panel block with the ready URL and copy button\n• More reliable Fish Audio connection: shared HTTP client and pool reset after transport failures\n• Minor demo mode and UI polish"
+  "version": "0.12.1",
+  "url": "https://github.com/fr4in/twitch-tts-app/releases/download/v0.12.1/TwitchTTS-v0.12.1-win64.zip",
+  "sha256": "a3d5dd945d0547bce7e56ca4138a2dd3947124b3703daa09d4f5aa9e3d4f29de",
+  "size": 124258597,
+  "notes_ru": "• Внутренние улучшения",
+  "notes_en": "• Internal improvements"
 }

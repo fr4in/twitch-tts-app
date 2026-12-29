@@ -3,11 +3,6 @@
 Вход устроен без Redirect URL и локального callback-сервера: приложение
 запрашивает код устройства, показывает пользователю код и ссылку
 ``twitch.tv/activate`` и опрашивает токен-эндпоинт до подтверждения.
-
-Поддерживаются оба типа приложений Twitch:
-- публичный клиент (Client ID без Client Secret) — режим по умолчанию;
-- конфиденциальный клиент (Client ID + Client Secret) — если секрет задан,
-  он передаётся при обмене device_code и обновлении refresh-токена.
 """
 
 from __future__ import annotations
@@ -57,7 +52,6 @@ DEVICE_IDLE_STATUS: dict[str, Any] = {
     "user_code": "",
     "verification_uri": "",
     "login": "",
-    "mode": "public",
 }
 
 log = logging.getLogger("tts_app")
@@ -138,10 +132,7 @@ def _parse_token_error(response: httpx.Response) -> tuple[str, str]:
 
 
 def _is_client_config_error(code: str) -> bool:
-    return any(
-        token in code
-        for token in ("invalid_client", "invalid client", "client secret", "client_secret", "client_id")
-    )
+    return any(token in code for token in ("invalid_client", "invalid client", "client_id"))
 
 
 def _is_auth_refresh_error(code: str) -> bool:
@@ -257,6 +248,18 @@ class TokenStore:
         except FileNotFoundError:
             pass
 
+    def discard_foreign(self, expected_client_id: str) -> bool:
+        """Удалить токены, выданные не приложению проекта."""
+        expected = str(expected_client_id or "").strip()
+        if not expected:
+            return False
+        data = self.load()
+        stored = str(data.get("client_id") or "").strip()
+        if data and stored != expected:
+            self.clear()
+            return True
+        return False
+
     def info(self, expected_client_id: str | None = None) -> dict[str, Any]:
         data = self.load()
         scopes = [str(scope) for scope in (data.get("scopes") or []) if str(scope)]
@@ -266,8 +269,6 @@ class TokenStore:
         stored_client_id = str(data.get("client_id") or "").strip()
         expected = str(expected_client_id or "").strip()
         client_ok = not expected or stored_client_id == expected
-        client_mismatch = bool(expected and stored_client_id and stored_client_id != expected)
-        client_missing = bool(expected and not stored_client_id)
         scope_groups: dict[str, dict[str, Any]] = {}
         for name, group_scopes in SCOPE_GROUPS.items():
             missing = [scope for scope in group_scopes if scope not in scopes_set]
@@ -292,9 +293,6 @@ class TokenStore:
             "expires_at": data.get("expires_at"),
             "refresh_issued_at": data.get("refresh_issued_at"),
             "has_tokens": bool(has_access or has_refresh),
-            "client_bound": bool(stored_client_id),
-            "client_mismatch": client_mismatch,
-            "client_missing": client_missing,
         }
 
 
@@ -303,14 +301,12 @@ class TokenManager:
         self,
         store: TokenStore,
         client_id: str,
-        client_secret: str = "",
         timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
         lock: asyncio.Lock | None = None,
     ):
         self.store = store
         self.client_id = (client_id or "").strip()
-        self.client_secret = (client_secret or "").strip()
         self.timeout = timeout
         self.transport = transport
         # Общий lock для всех TokenManager одного сервиса (бот + фоновое продление):
@@ -332,10 +328,7 @@ class TokenManager:
             raise AuthError("Не задан Client ID приложения Twitch в настройках.")
 
     def _token_form(self) -> dict[str, str]:
-        form = {"client_id": self.client_id}
-        if self.client_secret:
-            form["client_secret"] = self.client_secret
-        return form
+        return {"client_id": self.client_id}
 
     async def _validate(self, access_token: str) -> dict[str, Any]:
         return await _request_token_validation(self._make_client, access_token)
@@ -366,11 +359,9 @@ class TokenManager:
         if response.status_code >= 400:
             code, detail = _parse_token_error(response)
             if _is_client_config_error(code):
-                # Ошибка Client ID/Secret не означает, что refresh-токен пользователя
+                # Ошибка Client ID не означает, что refresh-токен пользователя
                 # испорчен: не стираем сохранённую авторизацию.
-                raise AuthError(
-                    "Twitch отклонил Client ID или Client Secret — проверьте настройки приложения."
-                )
+                raise AuthError("Twitch отклонил Client ID приложения — проверьте настройки.")
             if response.status_code == 401 or _is_auth_refresh_error(code):
                 # Refresh-токен истёк (у публичного клиента — 30 дней без
                 # использования), отозван или больше не принимается — очищаем,
@@ -515,7 +506,6 @@ class DeviceCodeFlow:
         self,
         store: TokenStore,
         client_id: str,
-        client_secret: str = "",
         on_finished: Callable[[dict[str, Any]], Any] | None = None,
         log_fn: Callable[[str], None] | None = None,
         timeout: float = 15.0,
@@ -524,7 +514,6 @@ class DeviceCodeFlow:
     ):
         self.store = store
         self.client_id = (client_id or "").strip()
-        self.client_secret = (client_secret or "").strip()
         self.on_finished = on_finished
         self._log = log_fn or (lambda message: log.info("[oauth] %s", message))
         self.timeout = timeout
@@ -532,8 +521,7 @@ class DeviceCodeFlow:
         self.groups = normalize_scope_groups(groups)
         self.scopes = requested_scopes(self.groups)
         self.scopes_value = " ".join(self.scopes)
-        self.mode = "confidential" if self.client_secret else "public"
-        self.status: dict[str, Any] = dict(DEVICE_IDLE_STATUS, mode=self.mode)
+        self.status: dict[str, Any] = dict(DEVICE_IDLE_STATUS)
         self._poll_task: asyncio.Task | None = None
         self._device_code = ""
         self._interval = DEVICE_DEFAULT_INTERVAL
@@ -548,10 +536,7 @@ class DeviceCodeFlow:
         return httpx.AsyncClient(timeout=self.timeout)
 
     def _token_form(self) -> dict[str, str]:
-        form = {"client_id": self.client_id}
-        if self.client_secret:
-            form["client_secret"] = self.client_secret
-        return form
+        return {"client_id": self.client_id}
 
     def status_dict(self) -> dict[str, Any]:
         return dict(self.status)
@@ -603,7 +588,6 @@ class DeviceCodeFlow:
             "user_code": user_code,
             "verification_uri": verification_uri,
             "login": "",
-            "mode": self.mode,
         }
         self._poll_task = asyncio.create_task(self._poll(), name="twitch-device-poll")
         return self.status_dict()
@@ -639,7 +623,7 @@ class DeviceCodeFlow:
 
     async def stop(self) -> None:
         if not self._finished:
-            self.status = dict(DEVICE_IDLE_STATUS, mode=self.mode)
+            self.status = dict(DEVICE_IDLE_STATUS)
         self._finished = True
         self._device_code = ""
         await self._stop_task()
@@ -797,5 +781,5 @@ class DeviceCodeFlow:
                 "updated_at": now,
             }
         )
-        self._log(f"авторизация пройдена: {login or '?'} ({self.mode})")
+        self._log(f"авторизация пройдена: {login or '?'}")
         await self._finish(state="done", message="Авторизация пройдена.", login=login)

@@ -70,9 +70,6 @@ const initialConfig: Config = {
   supertonic_speed: 0.9,
   supertonic_speeds: {},
   server_port: 52741,
-  twitch_client_id: 'demo_client',
-  twitch_client_secret: '',
-  twitch_client_secret_set: false,
   auto_start: false,
   allow_roles: { all: true, subscriber: false, vip: true, mod: true },
   cooldown: { all: 15, subscriber: 10, vip: 8, mod: 0, broadcaster: 0, whitelist: 5 },
@@ -203,9 +200,6 @@ function demoAuth(authorized = true, channelPointsGranted = demoChannelPointsGra
       extra_scopes: [],
       expires_at: authorized ? nowSec() + 30 * 86400 : null,
       has_tokens: authorized,
-      client_bound: true,
-      client_mismatch: false,
-      client_missing: false,
     },
     flow: {
       state: 'idle',
@@ -213,12 +207,7 @@ function demoAuth(authorized = true, channelPointsGranted = demoChannelPointsGra
       user_code: '',
       verification_uri: '',
       login: '',
-      mode: 'public',
     },
-    client_id: 'demo_client',
-    default_client_id: 'demo_client',
-    client_mode: 'public',
-    client_configured: true,
   }
 }
 

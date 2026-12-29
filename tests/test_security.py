@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tts_app.config import Config, ConfigStore, public_config_dict
+from tts_app.config import Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.secrets import (
     decrypt_secret,
@@ -120,22 +120,33 @@ def test_cloud_store_encrypts_keys_and_migrates_plaintext(tmp_path: Path) -> Non
         assert "sk-legacy-999" not in path.read_text(encoding="utf-8")
 
 
-def test_config_secret_encrypted_and_hidden_from_public_dict(tmp_path: Path) -> None:
+def test_config_ignores_and_drops_unknown_fields(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
-    store = ConfigStore(path)
-    store.update({"twitch_client_id": "cid", "twitch_client_secret": "cs-secret-xyz"})
-    raw = path.read_text(encoding="utf-8")
-    assert "cs-secret-xyz" not in raw
-    cfg = store.get()
-    assert cfg.twitch_client_secret == "cs-secret-xyz"
-
-    public = public_config_dict(cfg)
-    assert public["twitch_client_secret"] == ""
-    assert public["twitch_client_secret_set"] is True
-    assert "cs-secret-xyz" not in json.dumps(public)
-
-    # Повторная загрузка расшифровывает секрет.
-    assert ConfigStore(path).get().twitch_client_secret == "cs-secret-xyz"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "channel": "test",
+                "twitch_client_id": "cid",
+                "twitch_client_secret": "dpapi:legacy-blob",
+                "twitch_client_secret_clear": True,
+                "legacy_flag": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = ConfigStore(path).get()
+    assert cfg.channel == "test"
+    assert not hasattr(cfg, "twitch_client_id")
+    assert not hasattr(cfg, "twitch_client_secret")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    for key in (
+        "twitch_client_id",
+        "twitch_client_secret",
+        "twitch_client_secret_clear",
+        "legacy_flag",
+    ):
+        assert key not in raw
 
 
 def test_api_token_persisted_and_readable(tmp_path: Path) -> None:
@@ -151,7 +162,7 @@ def test_api_token_persisted_and_readable(tmp_path: Path) -> None:
 
 def _make_service(tmp_path: Path) -> TTSService:
     store = ConfigStore(tmp_path / "config.json")
-    store.save(Config(auto_start=False, channel="testchan", twitch_client_id="cid", twitch_client_secret="cs-secret-xyz"))
+    store.save(Config(auto_start=False, channel="testchan"))
     return TTSService(
         config_path=tmp_path / "config.json",
         db_path=tmp_path / "tts.db",
@@ -192,24 +203,18 @@ def test_local_api_requires_cookie_or_header_and_hides_secret(tmp_path: Path) ->
         status = client.get("/api/status")
         assert status.status_code == 200 and status.json()["channel"] == "testchan"
 
-        # Секрет Twitch не возвращается, но сохраняется, если поле пустое.
+        # Конфиг отдаётся без устаревших полей приложения Twitch.
         cfg = client.get("/api/config").json()
-        assert cfg["twitch_client_secret"] == ""
-        assert cfg["twitch_client_secret_set"] is True
-        assert "cs-secret-xyz" not in json.dumps(cfg)
+        for key in ("twitch_client_id", "twitch_client_secret", "twitch_client_secret_set"):
+            assert key not in cfg
         patched = client.patch(
             "/api/config",
-            json={"command": "!say", "twitch_client_secret": "", "twitch_client_secret_set": True},
+            json={"command": "!say", "twitch_client_id": "ignored", "twitch_client_secret": "ignored"},
         )
         assert patched.status_code == 200
         assert patched.json()["command"] == "!say"
-        assert svc.store.get().twitch_client_secret == "cs-secret-xyz"
-
-        # Новый секрет заменяет старый и тоже не возвращается.
-        patched2 = client.patch("/api/config", json={"twitch_client_secret": "new-secret-777"})
-        assert patched2.status_code == 200
-        assert "new-secret-777" not in patched2.text
-        assert svc.store.get().twitch_client_secret == "new-secret-777"
+        assert "ignored" not in patched.text
+        assert svc.store.get().command == "!say"
 
         # Заголовок X-TTS-Token тоже принимается.
         assert client.get("/api/status", headers={"X-TTS-Token": svc.api_token}).status_code == 200
@@ -305,7 +310,6 @@ def test_api_auth_start_does_not_open_unsafe_verification_uri(tmp_path: Path, mo
             "user_code": "ABCD-EFGH",
             "verification_uri": "javascript:alert(1)",
             "login": "",
-            "mode": "public",
         }
 
     monkeypatch.setattr(svc, "start_auth", fake_start_auth)
@@ -322,7 +326,6 @@ def test_api_auth_start_does_not_open_unsafe_verification_uri(tmp_path: Path, mo
             "user_code": "ABCD-EFGH",
             "verification_uri": "https://www.twitch.tv/activate",
             "login": "",
-            "mode": "public",
         }
 
     monkeypatch.setattr(svc, "start_auth", fake_safe_auth)

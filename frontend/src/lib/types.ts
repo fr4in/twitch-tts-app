@@ -39,9 +39,6 @@ export interface Config {
   supertonic_speed: number
   supertonic_speeds: Record<string, number>
   server_port: number
-  twitch_client_id: string
-  twitch_client_secret: string
-  twitch_client_secret_set?: boolean
   auto_start: boolean
   allow_roles: AllowRoles
   cooldown: Record<Level, number>
@@ -342,7 +339,6 @@ export interface AuthFlow {
   user_code: string
   verification_uri: string
   login: string
-  mode: 'public' | 'confidential' | string
 }
 
 export interface AuthScopeGroup {
@@ -364,15 +360,8 @@ export interface AuthStatus {
     expires_at: number | null
     refresh_issued_at?: number | null
     has_tokens?: boolean
-    client_bound?: boolean
-    client_mismatch?: boolean
-    client_missing?: boolean
   }
   flow: AuthFlow
-  client_id: string
-  default_client_id: string
-  client_mode: 'public' | 'confidential' | string
-  client_configured: boolean
 }
 
 export interface ChannelPointReward {

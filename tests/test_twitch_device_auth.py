@@ -12,7 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tts_app.config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore, public_config_dict
+from tts_app.config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.server import create_app
 from tts_app.service import REFRESH_KEEPALIVE_AGE, TTSService
@@ -168,25 +168,35 @@ def test_device_flow_rejects_unsafe_verification_uri(tmp_path: Path, uri: str) -
         asyncio.run(flow2.start())
 
 
-def test_default_config_uses_public_client_and_has_no_oauth_port(tmp_path: Path) -> None:
+def test_default_config_has_no_oauth_port_and_ignores_legacy_client_fields(tmp_path: Path) -> None:
     cfg = Config()
-    assert cfg.twitch_client_id == DEFAULT_TWITCH_CLIENT_ID == "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"
-    assert cfg.twitch_client_secret == ""
+    assert DEFAULT_TWITCH_CLIENT_ID == "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"
+    assert not hasattr(cfg, "twitch_client_id")
+    assert not hasattr(cfg, "twitch_client_secret")
     assert not hasattr(cfg, "oauth_port")
     assert cfg.version == 2
 
-    # Пустой Client ID из старого config.json заменяется публичным приложением проекта.
     path = tmp_path / "config.json"
     path.write_text(
-        json.dumps({"version": 2, "channel": "test", "oauth_port": 3001, "twitch_client_id": ""}),
+        json.dumps(
+            {
+                "version": 2,
+                "channel": "test",
+                "oauth_port": 3001,
+                "twitch_client_id": "custom-cid",
+                "twitch_client_secret": "legacy-blob",
+            }
+        ),
         encoding="utf-8",
     )
     loaded = ConfigStore(path).get()
-    assert loaded.twitch_client_id == DEFAULT_TWITCH_CLIENT_ID
+    assert loaded.channel == "test"
     assert not hasattr(loaded, "oauth_port")
-    public = public_config_dict(loaded)
-    assert "oauth_port" not in public
-    assert public["twitch_client_id"] == DEFAULT_TWITCH_CLIENT_ID
+    assert not hasattr(loaded, "twitch_client_id")
+    assert not hasattr(loaded, "twitch_client_secret")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("oauth_port", "twitch_client_id", "twitch_client_secret"):
+        assert key not in saved
 
 
 def test_device_flow_public_success_requests_and_token_storage(tmp_path: Path) -> None:
@@ -203,7 +213,6 @@ def test_device_flow_public_success_requests_and_token_storage(tmp_path: Path) -
     flow = DeviceCodeFlow(
         store,
         "public-cid",
-        "",
         on_finished=finished.append,
         transport=fake.transport(),
     )
@@ -213,7 +222,6 @@ def test_device_flow_public_success_requests_and_token_storage(tmp_path: Path) -
         assert status["state"] == "waiting"
         assert status["user_code"] == "ABCD-EFGH"
         assert status["verification_uri"].startswith("https://www.twitch.tv/activate")
-        assert status["mode"] == "public"
         assert store.info("public-cid")["authorized"] is False
 
         final = await _wait_finished(flow)
@@ -234,15 +242,12 @@ def test_device_flow_public_success_requests_and_token_storage(tmp_path: Path) -
         assert form["client_id"] == "public-cid"
         assert form["device_code"] == "device-secret-code"
         assert form["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
-        assert "client_secret" not in form
     validate = [item for item in fake.requests if item["path"] == "/oauth2/validate"]
     assert validate and validate[0]["authorization"] == "OAuth access-ok"
 
     info = store.info("public-cid")
     assert info["authorized"] is True
     assert info["login"] == "tester"
-    assert info["client_bound"] is True
-    assert info["client_mismatch"] is False
     loaded = store.load()
     assert loaded["client_id"] == "public-cid"
     assert loaded["refresh_token"] == "refresh-ok"
@@ -253,7 +258,6 @@ def test_device_flow_public_success_requests_and_token_storage(tmp_path: Path) -
     # Токен привязан к Client ID: для другого приложения он не считается авторизацией.
     other = store.info("another-client")
     assert other["authorized"] is False
-    assert other["client_mismatch"] is True
 
 
 def test_device_flow_slow_down_increases_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,7 +271,7 @@ def test_device_flow_slow_down_increases_interval(tmp_path: Path, monkeypatch: p
         interval=0.005,
     )
     store = TokenStore(tmp_path / "tokens.json")
-    flow = DeviceCodeFlow(store, "cid", "", transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -277,39 +281,6 @@ def test_device_flow_slow_down_increases_interval(tmp_path: Path, monkeypatch: p
 
     asyncio.run(scenario())
     assert fake.token_calls == 3
-
-
-def test_device_flow_confidential_uses_secret_and_never_leaks_it(tmp_path: Path) -> None:
-    secret = "conf-secret-very-private"
-    fake = FakeTwitch(
-        client_id="conf-cid",
-        token_responses=[_ok_token()],
-    )
-    store = TokenStore(tmp_path / "tokens.json")
-    logs: list[str] = []
-    flow = DeviceCodeFlow(
-        store,
-        "conf-cid",
-        secret,
-        log_fn=logs.append,
-        transport=fake.transport(),
-    )
-
-    async def scenario() -> None:
-        status = await flow.start()
-        assert status["mode"] == "confidential"
-        assert secret not in json.dumps(status)
-        final = await _wait_finished(flow)
-        assert final["state"] == "done"
-        assert secret not in json.dumps(final)
-
-    asyncio.run(scenario())
-    # На /oauth2/device секрет не нужен; на обмене кода — обязателен.
-    assert "client_secret" not in fake.forms("/oauth2/device")[0]
-    token_forms = fake.forms("/oauth2/token")
-    assert token_forms and all(form.get("client_secret") == secret for form in token_forms)
-    assert all(secret not in line for line in logs)
-    assert store.info("conf-cid")["authorized"] is True
 
 
 @pytest.mark.parametrize(
@@ -328,7 +299,7 @@ def test_device_flow_terminal_errors_clear_code_and_save_nothing(
     fake = FakeTwitch(token_responses=[(400, error_payload)])
     store = TokenStore(tmp_path / "tokens.json")
     finished: list[dict[str, Any]] = []
-    flow = DeviceCodeFlow(store, "cid", "", on_finished=finished.append, transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", on_finished=finished.append, transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -351,7 +322,7 @@ def test_device_flow_expires_by_timeout(tmp_path: Path) -> None:
     )
     transport = fake.transport()
     store = TokenStore(tmp_path / "tokens.json")
-    flow = DeviceCodeFlow(store, "cid", "", transport=transport)
+    flow = DeviceCodeFlow(store, "cid", transport=transport)
 
     async def scenario() -> None:
         await flow.start()
@@ -373,7 +344,7 @@ def test_device_flow_cancel_stops_polling(tmp_path: Path) -> None:
     )
     store = TokenStore(tmp_path / "tokens.json")
     finished: list[dict[str, Any]] = []
-    flow = DeviceCodeFlow(store, "cid", "", on_finished=finished.append, transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", on_finished=finished.append, transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -408,7 +379,7 @@ def test_device_flow_rejects_wrong_validation(tmp_path: Path, validate_patch: di
     base.update(validate_patch)
     fake = FakeTwitch(token_responses=[_ok_token()], validate_response=base)
     store = TokenStore(tmp_path / "tokens.json")
-    flow = DeviceCodeFlow(store, "cid", "", transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -423,7 +394,7 @@ def test_device_flow_rejects_wrong_validation(tmp_path: Path, validate_patch: di
 def test_device_flow_requires_refresh_token(tmp_path: Path) -> None:
     fake = FakeTwitch(token_responses=[(200, {"access_token": "access-only", "expires_in": 3600})])
     store = TokenStore(tmp_path / "tokens.json")
-    flow = DeviceCodeFlow(store, "cid", "", transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -445,7 +416,7 @@ def test_device_flow_retries_transient_network_error(tmp_path: Path) -> None:
     )
     store = TokenStore(tmp_path / "tokens.json")
     logs: list[str] = []
-    flow = DeviceCodeFlow(store, "cid", "", log_fn=logs.append, transport=fake.transport())
+    flow = DeviceCodeFlow(store, "cid", log_fn=logs.append, transport=fake.transport())
 
     async def scenario() -> None:
         await flow.start()
@@ -458,8 +429,7 @@ def test_device_flow_retries_transient_network_error(tmp_path: Path) -> None:
     assert store.info("cid")["authorized"] is True
 
 
-def test_device_flow_start_errors_do_not_echo_secret(tmp_path: Path) -> None:
-    secret = "secret-should-not-appear"
+def test_device_flow_start_error_keeps_idle_state(tmp_path: Path) -> None:
     fake = FakeTwitch(client_id="cid")
     fake.device_response = None
     original = fake.handler
@@ -472,7 +442,6 @@ def test_device_flow_start_errors_do_not_echo_secret(tmp_path: Path) -> None:
     flow = DeviceCodeFlow(
         TokenStore(tmp_path / "tokens.json"),
         "cid",
-        secret,
         transport=httpx.MockTransport(handler),
     )
 
@@ -480,13 +449,12 @@ def test_device_flow_start_errors_do_not_echo_secret(tmp_path: Path) -> None:
         with pytest.raises(AuthError) as exc:
             await flow.start()
         assert "invalid client" in str(exc.value)
-        assert secret not in str(exc.value)
         assert flow.status_dict()["state"] == "idle"
 
     asyncio.run(scenario())
 
 
-def test_token_manager_refresh_public_and_confidential_rotation(tmp_path: Path) -> None:
+def test_token_manager_refresh_rotates_refresh_token(tmp_path: Path) -> None:
     store = TokenStore(tmp_path / "tokens.json")
     store.save(
         {
@@ -503,42 +471,19 @@ def test_token_manager_refresh_public_and_confidential_rotation(tmp_path: Path) 
             _ok_token("new-access-1", "new-refresh-1"),
         ],
     )
-    public = TokenManager(store, "cid", "", transport=fake.transport())
+    manager = TokenManager(store, "cid", transport=fake.transport())
 
-    async def scenario_public() -> None:
-        updated = await public.force_refresh()
+    async def scenario() -> None:
+        updated = await manager.force_refresh()
         assert updated["refresh_token"] == "new-refresh-1"
         assert updated["client_id"] == "cid"
 
-    asyncio.run(scenario_public())
+    asyncio.run(scenario())
     forms = fake.forms("/oauth2/token")
     assert forms[0]["grant_type"] == "refresh_token"
     assert forms[0]["refresh_token"] == "old-refresh"
-    assert "client_secret" not in forms[0]
     assert store.load()["refresh_token"] == "new-refresh-1"
     assert store.info("cid")["authorized"] is True
-
-    # Конфиденциальный клиент передаёт секрет и сохраняет ротацию refresh-токена.
-    secret = "conf-secret-123"
-    store.save(
-        {
-            "access_token": "old-access",
-            "refresh_token": "old-refresh-2",
-            "expires_at": time.time() + 3600,
-            "client_id": "cid",
-            "scopes": REQUIRED_SCOPES,
-        }
-    )
-    fake2 = FakeTwitch(token_responses=[_ok_token("new-access-2", "new-refresh-2")])
-    confidential = TokenManager(store, "cid", secret, transport=fake2.transport())
-
-    async def scenario_confidential() -> None:
-        await confidential.force_refresh()
-
-    asyncio.run(scenario_confidential())
-    form = fake2.forms("/oauth2/token")[0]
-    assert form["client_secret"] == secret
-    assert store.load()["refresh_token"] == "new-refresh-2"
 
 
 def test_token_manager_refresh_error_and_rotation_saved_before_validate(tmp_path: Path) -> None:
@@ -553,7 +498,7 @@ def test_token_manager_refresh_error_and_rotation_saved_before_validate(tmp_path
         }
     )
     rejected = FakeTwitch(token_responses=[(400, {"status": 400, "message": "Invalid refresh token"})])
-    tm = TokenManager(store, "cid", "", transport=rejected.transport())
+    tm = TokenManager(store, "cid", transport=rejected.transport())
 
     async def scenario_rejected() -> None:
         with pytest.raises(AuthError, match="войдите с Twitch заново"):
@@ -579,7 +524,7 @@ def test_token_manager_refresh_error_and_rotation_saved_before_validate(tmp_path
             )
         raise httpx.ConnectError("network down", request=request)
 
-    tm2 = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    tm2 = TokenManager(store, "cid", transport=httpx.MockTransport(handler))
 
     async def scenario_network() -> None:
         with pytest.raises(NetworkError):
@@ -602,7 +547,7 @@ def test_token_manager_rejects_other_client_and_legacy_mismatch(tmp_path: Path) 
             "scopes": REQUIRED_SCOPES,
         }
     )
-    tm = TokenManager(store, "cid", "", transport=FakeTwitch().transport())
+    tm = TokenManager(store, "cid", transport=FakeTwitch().transport())
 
     async def scenario_stored_mismatch() -> None:
         with pytest.raises(AuthError, match="другого приложения"):
@@ -620,7 +565,7 @@ def test_token_manager_rejects_other_client_and_legacy_mismatch(tmp_path: Path) 
         }
     )
     fake_ok = FakeTwitch(client_id="cid")
-    tm_ok = TokenManager(store, "cid", "", transport=fake_ok.transport())
+    tm_ok = TokenManager(store, "cid", transport=fake_ok.transport())
 
     async def scenario_legacy_ok() -> None:
         data = await tm_ok.ensure_valid()
@@ -638,7 +583,7 @@ def test_token_manager_rejects_other_client_and_legacy_mismatch(tmp_path: Path) 
         }
     )
     fake_other = FakeTwitch(client_id="other-cid")
-    tm_other = TokenManager(store, "cid", "", transport=fake_other.transport())
+    tm_other = TokenManager(store, "cid", transport=fake_other.transport())
 
     async def scenario_legacy_other() -> None:
         with pytest.raises(AuthError, match="другого приложения"):
@@ -682,11 +627,8 @@ def test_auth_api_public_flow_cancel_and_browser_open(tmp_path: Path, monkeypatc
     with TestClient(app, headers={"X-TTS-Token": svc.api_token}) as client:
         status = client.get("/api/auth/status").json()
         assert status["tokens"]["authorized"] is False
-        assert status["client_id"] == DEFAULT_TWITCH_CLIENT_ID
-        assert status["default_client_id"] == DEFAULT_TWITCH_CLIENT_ID
-        assert status["client_mode"] == "public"
-        assert status["client_configured"] is True
         assert "redirect_uri" not in status
+        assert set(status) == {"tokens", "flow"}
 
         started = client.post("/api/auth/start")
         assert started.status_code == 200
@@ -694,7 +636,6 @@ def test_auth_api_public_flow_cancel_and_browser_open(tmp_path: Path, monkeypatc
         assert flow["state"] == "waiting"
         assert flow["user_code"] == "ABCD-EFGH"
         assert flow["verification_uri"].startswith("https://www.twitch.tv/activate")
-        assert flow["mode"] == "public"
         assert opened and opened[0] == flow["verification_uri"]
         assert fake.device_calls == 1
 
@@ -714,67 +655,65 @@ def test_auth_api_public_flow_cancel_and_browser_open(tmp_path: Path, monkeypatc
         assert data["flow"]["state"] == "done"
         assert data["tokens"]["authorized"] is True
         assert data["tokens"]["login"] == "tester"
-        assert svc.store.get().twitch_client_id == DEFAULT_TWITCH_CLIENT_ID
         assert svc.token_store.load()["client_id"] == DEFAULT_TWITCH_CLIENT_ID
     svc.users.close()
 
 
-def test_auth_api_confidential_cancel_and_config_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_auth_api_cancel_and_config_ignores_client_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeTwitch(
-        client_id="custom-cid",
+        client_id=DEFAULT_TWITCH_CLIENT_ID,
         token_responses=[(400, {"status": 400, "message": "authorization_pending"})] * 100,
         interval=0.05,
     )
-    svc = _make_service(
-        tmp_path,
-        transport=fake.transport(),
-        config=Config(auto_start=False, channel="testchan", twitch_client_id="custom-cid", twitch_client_secret="cs-secret-xyz"),
-    )
-    opened: list[str] = []
-    monkeypatch.setattr("tts_app.server.webbrowser.open", lambda url: opened.append(url) or True)
+    svc = _make_service(tmp_path, transport=fake.transport())
+    monkeypatch.setattr("tts_app.server.webbrowser.open", lambda _url: True)
     app = create_app(svc)
     with TestClient(app, headers={"X-TTS-Token": svc.api_token}) as client:
-        status = client.get("/api/auth/status").json()
-        assert status["client_mode"] == "confidential"
-        assert status["client_id"] == "custom-cid"
-        assert "cs-secret-xyz" not in json.dumps(status)
-
         started = client.post("/api/auth/start").json()
-        assert started["flow"]["mode"] == "confidential"
         assert started["flow"]["state"] == "waiting"
-        assert "cs-secret-xyz" not in json.dumps(started)
 
-        # Смена Client ID отменяет активный вход и сбрасывает его код.
-        patched = client.patch("/api/config", json={"twitch_client_id": "another-cid"})
+        patched = client.patch(
+            "/api/config",
+            json={
+                "command": "!say",
+                "twitch_client_id": "another-cid",
+                "twitch_client_secret": "ignored-secret",
+            },
+        )
         assert patched.status_code == 200
+        assert patched.json()["command"] == "!say"
+        assert "twitch_client_id" not in patched.json()
+        assert "twitch_client_secret" not in patched.json()
+        assert "ignored-secret" not in patched.text
         auth = client.get("/api/auth/status").json()
-        assert auth["flow"]["state"] == "idle"
-        assert auth["flow"]["user_code"] == ""
-        assert auth["client_id"] == "another-cid"
-        assert auth["client_mode"] == "confidential"
-        # Секрет из конфиденциального приложения не возвращается и не теряется.
-        assert patched.json()["twitch_client_secret"] == ""
-        assert patched.json()["twitch_client_secret_set"] is True
-        assert svc.store.get().twitch_client_secret == "cs-secret-xyz"
+        assert auth["flow"]["state"] == "waiting"
+        assert auth["flow"]["user_code"] == "ABCD-EFGH"
 
-        # Начинаем новый вход уже под новым приложением и отменяем его кнопкой.
-        started2 = client.post("/api/auth/start")
-        assert started2.status_code == 200
-        assert started2.json()["flow"]["state"] == "waiting"
         cancelled = client.post("/api/auth/cancel")
         assert cancelled.status_code == 200
         assert cancelled.json()["flow"]["state"] == "idle"
         assert cancelled.json()["flow"]["user_code"] == ""
+    svc.users.close()
 
-        # Явное удаление секрета возвращает публичный режим; пустой секрет без флага — сохраняет.
-        preserved = client.patch("/api/config", json={"twitch_client_secret": ""})
-        assert preserved.status_code == 200
-        assert svc.store.get().twitch_client_secret == "cs-secret-xyz"
-        cleared = client.patch("/api/config", json={"twitch_client_secret_clear": True})
-        assert cleared.status_code == 200
-        assert cleared.json()["twitch_client_secret_set"] is False
-        assert svc.store.get().twitch_client_secret == ""
-        assert client.get("/api/auth/status").json()["client_mode"] == "public"
+
+def test_service_startup_discards_tokens_from_foreign_client(tmp_path: Path) -> None:
+    tokens_path = tmp_path / "tokens.json"
+    TokenStore(tokens_path).save(
+        {
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expires_at": time.time() + 3600,
+            "login": "tester",
+            "scopes": REQUIRED_SCOPES,
+            "client_id": "foreign-cid",
+        }
+    )
+    svc = _make_service(tmp_path, transport=FakeTwitch().transport())
+    assert not tokens_path.exists()
+    status = svc.auth_status()
+    assert status["tokens"]["authorized"] is False
+    assert status["tokens"]["has_tokens"] is False
+    assert status["flow"]["state"] == "idle"
     svc.users.close()
 
 
@@ -824,11 +763,10 @@ def test_keepalive_refreshes_due_public_token_when_bot_stopped(tmp_path: Path) -
     assert forms[0]["grant_type"] == "refresh_token"
     assert forms[0]["refresh_token"] == "old-refresh"
     assert forms[0]["client_id"] == DEFAULT_TWITCH_CLIENT_ID
-    assert "client_secret" not in forms[0]
     svc.users.close()
 
 
-def test_keepalive_skips_fresh_token_and_uses_secret_for_confidential(tmp_path: Path) -> None:
+def test_keepalive_skips_fresh_token(tmp_path: Path) -> None:
     fake_fresh = FakeTwitch(client_id=DEFAULT_TWITCH_CLIENT_ID)
     svc_fresh = _make_service(tmp_path / "fresh", transport=fake_fresh.transport())
     _save_authorized_token(svc_fresh, age_seconds=3600)
@@ -839,33 +777,6 @@ def test_keepalive_skips_fresh_token_and_uses_secret_for_confidential(tmp_path: 
     assert asyncio.run(scenario_fresh()) is False
     assert fake_fresh.token_calls == 0
     svc_fresh.users.close()
-
-    secret = "conf-secret-keepalive"
-    fake_conf = FakeTwitch(client_id="custom-cid", token_responses=[_ok_token("new-access", "new-refresh")])
-    svc_conf = _make_service(
-        tmp_path / "conf",
-        transport=fake_conf.transport(),
-        config=Config(
-            auto_start=False,
-            channel="testchan",
-            twitch_client_id="custom-cid",
-            twitch_client_secret=secret,
-        ),
-    )
-    _save_authorized_token(
-        svc_conf,
-        client_id="custom-cid",
-        age_seconds=REFRESH_KEEPALIVE_AGE + 60,
-    )
-
-    async def scenario_conf() -> bool:
-        return await svc_conf.refresh_token_if_due()
-
-    assert asyncio.run(scenario_conf()) is True
-    forms = fake_conf.forms("/oauth2/token")
-    assert forms and forms[0]["client_secret"] == secret
-    assert svc_conf.token_store.load()["refresh_token"] == "new-refresh"
-    svc_conf.users.close()
 
 
 def test_keepalive_network_error_keeps_tokens_and_invalid_refresh_clears(tmp_path: Path) -> None:
@@ -927,9 +838,8 @@ def test_keepalive_does_not_run_while_awaiting_login(tmp_path: Path) -> None:
     svc.users.close()
 
 
-def test_auth_start_error_returns_400_without_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    secret = "cs-secret-should-stay-hidden"
-    fake = FakeTwitch(client_id="custom-cid")
+def test_auth_start_error_returns_400(tmp_path: Path) -> None:
+    fake = FakeTwitch(client_id=DEFAULT_TWITCH_CLIENT_ID)
     original = fake.handler
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -937,18 +847,14 @@ def test_auth_start_error_returns_400_without_secret(tmp_path: Path, monkeypatch
             return httpx.Response(400, json={"status": 400, "message": "invalid client"})
         return original(request)
 
-    svc = _make_service(
-        tmp_path,
-        transport=httpx.MockTransport(handler),
-        config=Config(auto_start=False, channel="testchan", twitch_client_id="custom-cid", twitch_client_secret=secret),
-    )
+    svc = _make_service(tmp_path, transport=httpx.MockTransport(handler))
     app = create_app(svc)
     with TestClient(app, headers={"X-TTS-Token": svc.api_token}) as client:
         response = client.post("/api/auth/start")
         assert response.status_code == 400
         detail = response.json()["detail"]
         assert "invalid client" in detail
-        assert secret not in response.text
+        assert "twitch_client_secret" not in response.text
         status = client.get("/api/auth/status").json()
         assert status["flow"]["state"] == "idle"
     svc.users.close()
@@ -975,7 +881,6 @@ def test_device_flow_requests_optional_channel_points_scope(tmp_path: Path) -> N
     flow = DeviceCodeFlow(
         store,
         "cid",
-        "",
         transport=fake.transport(),
         groups=["channel_points"],
     )
@@ -1081,7 +986,7 @@ def test_token_manager_refresh_keeps_rotated_tokens_on_transient_validate_error(
             return httpx.Response(int(mode), json={"message": "temporary"})
         return httpx.Response(404)
 
-    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    tm = TokenManager(store, "cid", transport=httpx.MockTransport(handler))
     with pytest.raises(NetworkError):
         asyncio.run(tm.force_refresh())
     saved = store.load()
@@ -1098,8 +1003,8 @@ def test_token_manager_refresh_invalid_client_keeps_tokens(tmp_path: Path) -> No
             return httpx.Response(400, json={"status": 400, "message": "invalid client"})
         return httpx.Response(404)
 
-    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
-    with pytest.raises(AuthError, match="Client ID или Client Secret"):
+    tm = TokenManager(store, "cid", transport=httpx.MockTransport(handler))
+    with pytest.raises(AuthError, match="Client ID"):
         asyncio.run(tm.force_refresh())
     saved = store.load()
     assert saved["access_token"] == "old-access"
@@ -1114,7 +1019,7 @@ def test_token_manager_refresh_unknown_4xx_keeps_tokens(tmp_path: Path) -> None:
             return httpx.Response(400, json={"status": 400, "message": "unexpected refusal"})
         return httpx.Response(404)
 
-    tm = TokenManager(store, "cid", "", transport=httpx.MockTransport(handler))
+    tm = TokenManager(store, "cid", transport=httpx.MockTransport(handler))
     with pytest.raises(AuthError, match="обновление токена"):
         asyncio.run(tm.force_refresh())
     assert store.load()["refresh_token"] == "old-refresh"

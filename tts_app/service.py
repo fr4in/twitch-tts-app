@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, paths, twitch_runner
-from .config import Config, ConfigStore, public_config_dict
+from .config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore
 from .events import EventBus
 from .hotkeys import hotkey_binding_error
 from .logging_utils import RingLogHandler, make_logger
@@ -118,6 +118,7 @@ class TTSService:
             audio_cache=self.audio_cache,
         )
         self.token_store = TokenStore(tokens_path or paths.TOKENS_FILE)
+        self.token_store.discard_foreign(DEFAULT_TWITCH_CLIENT_ID)
 
         self.stats: dict[str, Any] = {
             "accepted": 0,
@@ -500,38 +501,18 @@ class TTSService:
 
     async def apply_config(self, patch: dict[str, Any]) -> Config:
         patch = dict(patch or {})
-        clear_secret = bool(patch.pop("twitch_client_secret_clear", False))
-        patch.pop("twitch_client_secret_set", None)
-        if "twitch_client_secret" in patch:
-            patch["twitch_client_secret"] = str(patch.get("twitch_client_secret") or "").strip()
-        if clear_secret and not patch.get("twitch_client_secret"):
-            # Явное удаление сохранённого секрета (возврат к публичному клиенту).
-            patch["twitch_client_secret"] = ""
-        elif "twitch_client_secret" in patch and not patch.get("twitch_client_secret"):
-            # Пустое поле из панели означает «не менять сохранённый секрет».
-            patch.pop("twitch_client_secret", None)
         old = self.store.get()
         self._validate_hotkeys_patch(old, patch)
         new = self.store.update(patch)
         self._apply_supertonic_speeds(new)
         self._pipeline.refresh_emote_catalog_if_needed()
-        self._publish("config", public_config_dict(new))
+        self._publish("config", new.model_dump(mode="json"))
         self.log.info("[настройки] сохранены")
         for listener in list(self._config_listeners):
             try:
                 listener(old, new)
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("[настройки] обработчик не сработал: %s", exc)
-        auth_changed = (
-            old.twitch_client_id != new.twitch_client_id
-            or old.twitch_client_secret != new.twitch_client_secret
-        )
-        if auth_changed:
-            # Активный вход был привязан к старому Client ID/Secret — сбрасываем.
-            await self._cancel_oauth()
-            self._twitch.invalidate_reward_cache()
-            async with self._auth_serial_lock():
-                self.publish_auth()
         old_cp = old.channel_points
         new_cp = new.channel_points
         channel_points_changed = (
@@ -539,7 +520,7 @@ class TTSService:
             or old_cp.reward_id != new_cp.reward_id
             or old_cp.reward_title != new_cp.reward_title
         )
-        connection_changed = old.channel != new.channel or auth_changed or channel_points_changed
+        connection_changed = old.channel != new.channel or channel_points_changed
         if channel_points_changed and self._bot_running():
             self.log.info("[настройки] параметры наград Channel Points изменены — переподключаю EventSub")
         if connection_changed and self._bot_running():

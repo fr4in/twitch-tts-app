@@ -19,7 +19,6 @@ from pydantic import BaseModel, Field, ValidationError
 
 from . import __version__, paths
 from .body_limit import RequestBodyLimitMiddleware
-from .config import public_config_dict
 from .service import TTSService
 from .tts.audio import resolve_output_device
 from .tts.providers.base import ProviderError
@@ -342,7 +341,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
 
     @app.get("/api/config")
     async def api_config_get() -> dict[str, Any]:
-        return public_config_dict(svc.store.get())
+        return svc.store.get().model_dump(mode="json")
 
     @app.patch("/api/config")
     async def api_config_patch(patch: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -352,7 +351,7 @@ def create_app(service: TTSService | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=_safe_errors(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return public_config_dict(cfg)
+        return cfg.model_dump(mode="json")
 
     # ---------------------------------------------------------------- voices / audio
 

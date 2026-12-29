@@ -83,7 +83,7 @@ flowchart LR
 
 | Путь | Содержимое |
 | :--- | :--- |
-| `config.json` | Настройки; `twitch_client_secret` шифруется Windows DPAPI |
+| `config.json` | Настройки |
 | `data/api_token` | Локальный API-токен (DPAPI) |
 | `data/tokens.json` | Токены Twitch (DPAPI), при повреждении уходит в `*.broken-*` |
 | `data/cloud_tts.json` | Настройки облачных провайдеров и ключи (DPAPI), при повреждении уходит в `*.broken-*` |

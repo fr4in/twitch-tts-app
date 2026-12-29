@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from helpers import create_stub_models
 
-from tts_app.config import Config, ConfigStore
+from tts_app.config import DEFAULT_TWITCH_CLIENT_ID, Config, ConfigStore
 from tts_app.events import EventBus
 from tts_app.server import create_app
 from tts_app.service import TTSService
@@ -69,7 +69,7 @@ def _make_service(tmp_path: Path, **config_overrides: Any) -> TTSService:
 
 
 def _save_token(svc: TTSService, scopes: list[str] | None = None) -> None:
-    client_id = svc.store.get().twitch_client_id
+    client_id = DEFAULT_TWITCH_CLIENT_ID
     svc.token_store.save(
         {
             "access_token": "access",
@@ -231,7 +231,7 @@ def test_channel_points_require_broadcaster_account_without_token_refresh(
                 "user_id": "999",
                 "login": "bot_account",
                 "scopes": list(FULL_CP_SCOPES),
-                "client_id": svc.store.get().twitch_client_id,
+                "client_id": DEFAULT_TWITCH_CLIENT_ID,
             }
         )
         api = _FakeRewardsApi()
@@ -717,7 +717,7 @@ def test_list_custom_rewards_merges_manageable_and_marks_fields(
                 "user_id": "42",
                 "login": "tester",
                 "scopes": list(REQUIRED_SCOPES),
-                "client_id": svc.store.get().twitch_client_id,
+                "client_id": DEFAULT_TWITCH_CLIENT_ID,
             }
         )
         with pytest.raises(ValueError, match="Нет доступа"):
@@ -899,7 +899,6 @@ def test_channel_points_rewards_api_errors_and_validation(
                     "user_code": "ABCD-EFGH",
                     "verification_uri": "javascript:alert(1)",
                     "login": "",
-                    "mode": "public",
                 }
 
             monkeypatch.setattr(svc, "start_auth", no_auth)

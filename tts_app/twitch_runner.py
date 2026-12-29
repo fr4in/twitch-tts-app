@@ -172,10 +172,7 @@ class TwitchRunner:
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
             return
-        if not cfg.twitch_client_id:
-            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
-            return
-        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
+        if not self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)["authorized"]:
             self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
             return
         try:
@@ -235,17 +232,10 @@ class TwitchRunner:
         if not cfg.channel:
             self._set_bot_state("stopped", "Укажите канал в настройках")
             raise ValueError("Не указан канал Twitch")
-        if not cfg.twitch_client_id:
-            self._set_bot_state("unauthorized", "Не задан Client ID приложения Twitch")
-            raise ValueError("Не задан Client ID приложения Twitch")
-        tokens_info = self.token_store.info(cfg.twitch_client_id)
+        tokens_info = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         if not tokens_info["authorized"]:
             self._set_bot_state("unauthorized", "Нет авторизации Twitch — нажмите «Войти с Twitch»")
-            if tokens_info["client_mismatch"] or tokens_info["client_missing"]:
-                raise ValueError(
-                    "Сохранённый токен Twitch относится к другому приложению — войдите с Twitch заново"
-                )
-            raise ValueError("Нет авторизации Twitch")
+            raise ValueError("Нет авторизации Twitch — войдите с Twitch в панели.")
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
             self._bind_loop(self._loop)
@@ -266,14 +256,13 @@ class TwitchRunner:
     async def _run_twitch(self, cfg: Config) -> None:
         token_manager = TokenManager(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             transport=self._auth_transport,
             lock=self._auth_serial_lock(),
         )
         client = EventSubClient(
             token_manager,
-            cfg.twitch_client_id,
+            DEFAULT_TWITCH_CLIENT_ID,
             cfg.channel,
             self._on_twitch_chat_event,
             on_state=self._on_twitch_state,
@@ -461,22 +450,13 @@ class TwitchRunner:
     # ------------------------------------------------------------------ OAuth / auth
 
     def auth_status(self) -> dict[str, Any]:
-        cfg = self.store.get()
-        tokens = self.token_store.info(cfg.twitch_client_id)
-        mode = "confidential" if cfg.twitch_client_secret else "public"
+        tokens = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         flow = (
             self._oauth_flow.status_dict()
             if self._oauth_flow is not None
-            else dict(DEVICE_IDLE_STATUS, mode=mode)
+            else dict(DEVICE_IDLE_STATUS)
         )
-        return {
-            "tokens": tokens,
-            "flow": flow,
-            "client_id": cfg.twitch_client_id,
-            "default_client_id": DEFAULT_TWITCH_CLIENT_ID,
-            "client_mode": mode,
-            "client_configured": bool(cfg.twitch_client_id),
-        }
+        return {"tokens": tokens, "flow": flow}
 
     async def refresh_token_if_due(self) -> bool:
         """Фоново продлить вход, если refresh-токен давно не обновлялся.
@@ -485,20 +465,16 @@ class TwitchRunner:
         и раз в несколько часов обновляет refresh-токен публичного клиента,
         сбрасывая его 30-дневный срок.
         """
-        cfg = self.store.get()
-        if not cfg.twitch_client_id:
-            return False
         flow = self._oauth_flow
         if flow is not None and flow.status.get("state") == "waiting":
             return False
-        if not self.token_store.info(cfg.twitch_client_id)["authorized"]:
+        if not self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)["authorized"]:
             return False
         # lock передаётся в TokenManager: он же сериализует refresh бота,
-        # фоновое продление и logout/смену приложения.
+        # фоновое продление и logout.
         manager = TokenManager(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             transport=self._auth_transport,
             lock=self._auth_serial_lock(),
         )
@@ -522,8 +498,6 @@ class TwitchRunner:
 
     async def start_auth(self, groups: Iterable[str] | None = None) -> dict[str, Any]:
         cfg = self.store.get()
-        if not cfg.twitch_client_id:
-            raise ValueError("Не задан Client ID приложения Twitch в настройках.")
         if groups is None:
             requested_groups = ["channel_points"] if cfg.channel_points.enabled else []
         else:
@@ -533,16 +507,14 @@ class TwitchRunner:
         if (
             current is not None
             and current.status.get("state") == "waiting"
-            and current.client_id == cfg.twitch_client_id
-            and current.client_secret == cfg.twitch_client_secret
+            and current.client_id == DEFAULT_TWITCH_CLIENT_ID
             and list(getattr(current, "scopes", [])) == scopes
         ):
             return current.status_dict()
         await self._cancel_oauth()
         flow = DeviceCodeFlow(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             on_finished=self._on_oauth_finished,
             transport=self._auth_transport,
             groups=requested_groups,
@@ -555,8 +527,7 @@ class TwitchRunner:
                 self._oauth_flow = None
             raise
         self.log.info(
-            "[oauth] запрошен код устройства (%s%s)",
-            "конфиденциальный клиент" if cfg.twitch_client_secret else "публичный клиент",
+            "[oauth] запрошен код устройства%s",
             f", группы: {', '.join(requested_groups)}" if requested_groups else "",
         )
         self._publish_auth()
@@ -617,12 +588,11 @@ class TwitchRunner:
         has_manage = "channel:manage:redemptions" in scopes
         manager = TokenManager(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             transport=self._auth_transport,
             lock=self._auth_serial_lock(),
         )
-        api = TwitchApi(cfg.twitch_client_id)
+        api = TwitchApi(DEFAULT_TWITCH_CLIENT_ID)
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
@@ -680,12 +650,11 @@ class TwitchRunner:
             raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
         manager = TokenManager(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             transport=self._auth_transport,
             lock=self._auth_serial_lock(),
         )
-        api = TwitchApi(cfg.twitch_client_id)
+        api = TwitchApi(DEFAULT_TWITCH_CLIENT_ID)
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
@@ -725,12 +694,11 @@ class TwitchRunner:
             raise ValueError("Не указан канал Twitch — сохраните канал в настройках.")
         manager = TokenManager(
             self.token_store,
-            cfg.twitch_client_id,
-            cfg.twitch_client_secret,
+            DEFAULT_TWITCH_CLIENT_ID,
             transport=self._auth_transport,
             lock=self._auth_serial_lock(),
         )
-        api = TwitchApi(cfg.twitch_client_id)
+        api = TwitchApi(DEFAULT_TWITCH_CLIENT_ID)
         tokens = await manager.ensure_valid()
         access_token = str(tokens.get("access_token") or "")
 
@@ -768,7 +736,7 @@ class TwitchRunner:
         cfg = self.store.get()
         if not cfg.channel_points.enabled or cfg.channel_points.reward_id != target_reward:
             return False
-        scopes = self._token_scopes(cfg)
+        scopes = self._token_scopes()
         if "channel:manage:redemptions" not in scopes:
             return False
         if self._manageable_reward_ids is None:
@@ -786,12 +754,11 @@ class TwitchRunner:
         try:
             manager = TokenManager(
                 self.token_store,
-                cfg.twitch_client_id,
-                cfg.twitch_client_secret,
+                DEFAULT_TWITCH_CLIENT_ID,
                 transport=self._auth_transport,
                 lock=self._auth_serial_lock(),
             )
-            api = TwitchApi(cfg.twitch_client_id)
+            api = TwitchApi(DEFAULT_TWITCH_CLIENT_ID)
             tokens = await manager.ensure_valid()
             access_token = str(tokens.get("access_token") or "")
 
@@ -852,9 +819,8 @@ class TwitchRunner:
 
         future.add_done_callback(_done)
 
-    def _token_scopes(self, cfg: Config | None = None) -> set[str]:
-        cfg = cfg or self.store.get()
-        info = self.token_store.info(cfg.twitch_client_id)
+    def _token_scopes(self) -> set[str]:
+        info = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         if not info.get("authorized"):
             return set()
         return {str(scope) for scope in (info.get("scopes") or [])}
@@ -876,7 +842,7 @@ class TwitchRunner:
     def _channel_owner_mismatch_error(
         self, cfg: Config, token_login: str = ""
     ) -> ValueError:
-        info = self.token_store.info(cfg.twitch_client_id)
+        info = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         login = token_login or str(info.get("login") or "?")
         return ValueError(
             "Награды Channel Points доступны только под аккаунтом канала. "
@@ -891,7 +857,7 @@ class TwitchRunner:
         tokens: dict[str, Any],
         broadcaster_id: str,
     ) -> None:
-        info = self.token_store.info(cfg.twitch_client_id)
+        info = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         token_user_id = str(tokens.get("user_id") or info.get("user_id") or "").strip()
         token_login = str(tokens.get("login") or info.get("login") or "?")
         if token_user_id and broadcaster_id and token_user_id != str(broadcaster_id):
@@ -901,8 +867,7 @@ class TwitchRunner:
         self._require_channel_points_access("manage")
 
     def _require_channel_points_access(self, level: str) -> set[str]:
-        cfg = self.store.get()
-        info = self.token_store.info(cfg.twitch_client_id)
+        info = self.token_store.info(DEFAULT_TWITCH_CLIENT_ID)
         if not info.get("authorized"):
             raise ValueError("Нет авторизации Twitch — войдите с Twitch в панели.")
         scopes = {str(scope) for scope in (info.get("scopes") or [])}

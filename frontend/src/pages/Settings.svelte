@@ -48,8 +48,6 @@
     supertonic_speed: 0.9,
     supertonic_speeds: {},
     server_port: 52741,
-    twitch_client_id: 'ygcckbrf7xfdmd12gwh2uxcyrn7r1h',
-    twitch_client_secret: '',
     auto_start: true,
     allow_roles: { all: false, subscriber: false, vip: false, mod: false },
     cooldown: { all: 15, subscriber: 10, vip: 8, mod: 0, broadcaster: 0, whitelist: 5 },
@@ -141,11 +139,8 @@
   let saving = $state(false)
   let copied = $state(false)
   let copiedDock = $state(false)
-  let showSecret = $state(false)
-  let advancedOpen = $state(false)
-  let clearClientSecret = $state(false)
 
-  const dirty = $derived(JSON.stringify(draft) !== original || clearClientSecret)
+  const dirty = $derived(JSON.stringify(draft) !== original)
   const availableVoices = $derived(app.voices.filter((voice) => voice.available))
   const auth = $derived(app.auth)
   const flowWaiting = $derived(auth?.flow?.state === 'waiting')
@@ -162,11 +157,6 @@
         ? '+ награды (чтение)'
         : '',
   )
-  const defaultClientId = $derived(auth?.default_client_id || '')
-  const savedSecretExists = $derived(Boolean(draft.twitch_client_secret_set) && !clearClientSecret)
-  const effectiveMode = $derived(draft.twitch_client_secret || savedSecretExists ? 'confidential' : 'public')
-  const usingCustomApp = $derived(Boolean(defaultClientId && draft.twitch_client_id && draft.twitch_client_id !== defaultClientId))
-  const tokenNeedsRelogin = $derived(Boolean(auth?.tokens.has_tokens && (auth.tokens.client_mismatch || auth.tokens.client_missing)))
   const updateState = $derived(app.updates?.state ?? 'idle')
   const updateBusy = $derived(
     updateState === 'checking' || updateState === 'downloading' || updateState === 'installing',
@@ -200,22 +190,6 @@
   function reset(): void {
     draft = JSON.parse(original) as Config
     stopWordsInput = (draft.chat_filters?.stop_words ?? []).join('\n')
-    clearClientSecret = false
-  }
-
-  function useDefaultApp(): void {
-    if (defaultClientId) draft.twitch_client_id = defaultClientId
-    if (draft.twitch_client_secret_set) clearClientSecret = true
-    draft.twitch_client_secret = ''
-  }
-
-  function removeStoredSecret(): void {
-    if (draft.twitch_client_secret_set) clearClientSecret = true
-    draft.twitch_client_secret = ''
-  }
-
-  function undoRemoveSecret(): void {
-    clearClientSecret = false
   }
 
   function setDefaultVoiceChoice(value: string): void {
@@ -254,12 +228,8 @@
         // Карточка Channel Points сохраняется сразу, не перетираем её устаревшим draft.
         payload.channel_points = app.config.channel_points
       }
-      if (clearClientSecret && !draft.twitch_client_secret) {
-        payload.twitch_client_secret_clear = true
-      }
       const saved = await app.patchConfig(payload)
       syncDraft(saved)
-      clearClientSecret = false
       app.toast('Настройки сохранены', 'success')
       await Promise.all([app.refreshDevices(), app.refreshAuth(), app.refreshAutostart(), app.refreshStatus()])
     } catch (error) {
@@ -1071,7 +1041,6 @@
                 {#if channelPointsScopeStatus}
                   <span class="text-zinc-400"> · {channelPointsScopeStatus}</span>
                 {/if}
-                · {auth.client_mode === 'confidential' ? 'своё приложение (конфиденциальный клиент)' : 'публичное приложение'}
               </p>
               {#if extraScopes.length > 0}
                 <p class="mt-1 text-[11.5px] leading-relaxed text-amber-300/90">
@@ -1082,12 +1051,8 @@
                 </p>
               {/if}
               <p class="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
-                {#if auth.client_mode === 'confidential'}
-                  Вход продлевается автоматически в фоне, пока TTS запущен (в том числе в трее).
-                {:else}
-                  Вход продлевается автоматически в фоне, пока TTS запущен (в том числе в трее).
-                  Если не запускать приложение дольше 30 дней, для публичного приложения понадобится войти снова.
-                {/if}
+                Вход продлевается автоматически в фоне, пока TTS запущен (в том числе в трее).
+                Если не запускать приложение дольше 30 дней, понадобится войти снова.
               </p>
             </div>
             <button type="button" class="btn btn-danger btn-sm" onclick={() => app.logout()}>
@@ -1136,19 +1101,12 @@
             Подтверждайте только код, который показан в этой панели. Никому не сообщайте его и не вводите коды
             из чата или личных сообщений.
           </p>
-          {#if auth?.flow?.mode === 'public'}
-            <p class="mt-1.5 text-[11.5px] leading-relaxed text-amber-300/80">
-              Сейчас используется публичный Client ID: он не является секретом и не защищает от подмены кода.
-              Для максимальной защиты подключите своё конфиденциальное приложение в блоке ниже.
-            </p>
-          {/if}
         {:else}
           <div class="flex flex-wrap items-center gap-3">
             <div class="min-w-0 flex-1">
               <p class="text-[13px] font-medium text-zinc-100">Вход в Twitch не выполнен</p>
               <p class="text-[11.5px] text-zinc-500">
                 Нужны права <span class="mono">{requiredScopes.join(', ')}</span>
-                · {auth?.client_mode === 'confidential' ? 'конфиденциальный клиент' : 'публичное приложение'}
               </p>
             </div>
             <button type="button" class="btn btn-primary btn-sm" onclick={() => app.startAuth()}>
@@ -1158,94 +1116,8 @@
           {#if flowFailed && auth?.flow?.message}
             <p class="mt-2.5 text-[11.5px] leading-relaxed text-rose-300/90">{auth.flow.message}</p>
           {/if}
-          {#if tokenNeedsRelogin}
-            <p class="mt-2 text-[11.5px] leading-relaxed text-amber-300/90">
-              {auth?.tokens.client_mismatch
-                ? 'Сохранённый токен выдан для другого приложения Twitch и больше не используется — войдите заново.'
-                : 'Сохранённый токен от старой версии не привязан к приложению — войдите заново, чтобы получить только нужные права.'}
-            </p>
-          {/if}
         {/if}
       </div>
-
-      <button
-        type="button"
-        class="mt-4 flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.04]"
-        onclick={() => (advancedOpen = !advancedOpen)}
-      >
-        <span class="text-[12.5px] font-medium text-zinc-300">Своё приложение (для разработчиков)</span>
-        <span class="text-[11px] text-zinc-500">
-          {effectiveMode === 'confidential' ? 'Конфиденциальный клиент' : usingCustomApp ? 'Свой публичный Client ID' : 'Приложение проекта'}
-          · {advancedOpen ? 'Скрыть' : 'Показать'}
-        </span>
-      </button>
-
-      {#if advancedOpen}
-        <div class="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label class="label mb-1.5 block" for="set-client-id">Client ID</label>
-              <input
-                id="set-client-id"
-                class="input mono"
-                bind:value={draft.twitch_client_id}
-                placeholder={defaultClientId || 'Client ID приложения Twitch'}
-                autocomplete="off"
-                spellcheck="false"
-              />
-            </div>
-            <div>
-              <label class="label mb-1.5 block" for="set-client-secret">Client Secret (необязательно)</label>
-              <div class="flex gap-2">
-                <input
-                  id="set-client-secret"
-                  class="input mono"
-                  type={showSecret ? 'text' : 'password'}
-                  bind:value={draft.twitch_client_secret}
-                  placeholder={savedSecretExists ? 'Секрет сохранён (скрыт) — введите новый, чтобы заменить' : 'Оставьте пустым для публичного клиента'}
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <button type="button" class="btn btn-outline btn-sm" onclick={() => (showSecret = !showSecret)}>
-                  {showSecret ? 'Скрыть' : 'Показать'}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="mt-3 flex flex-wrap items-center gap-2">
-            <button type="button" class="btn btn-outline btn-sm" onclick={useDefaultApp}>
-              Использовать приложение проекта
-            </button>
-            {#if savedSecretExists}
-              <button type="button" class="btn btn-ghost btn-sm text-rose-300" onclick={removeStoredSecret}>
-                Удалить сохранённый секрет
-              </button>
-            {:else if clearClientSecret && draft.twitch_client_secret_set}
-              <button type="button" class="btn btn-ghost btn-sm" onclick={undoRemoveSecret}>
-                Вернуть сохранённый секрет
-              </button>
-            {/if}
-          </div>
-
-          <p class="mt-3 text-[11.5px] leading-relaxed text-zinc-500">
-            Режим входа: <span class="text-zinc-300">{effectiveMode === 'confidential' ? 'конфиденциальный клиент (с Client Secret)' : 'публичный клиент (без Client Secret)'}</span>.
-            {#if clearClientSecret && draft.twitch_client_secret_set}
-              Сохранённый секрет будет удалён после нажатия «Сохранить».
-            {/if}
-          </p>
-          <p class="mt-1.5 text-[11.5px] leading-relaxed text-zinc-500">
-            По умолчанию используется публичное приложение проекта
-            {#if defaultClientId}<span class="mono text-zinc-400">{defaultClientId}</span>{/if}.
-            Device Code Flow не использует Redirect URL. Для конфиденциального режима создайте своё приложение
-            на dev.twitch.tv/console/apps с типом «Конфиденциально» и укажите здесь его Client ID и Client Secret:
-            тогда обмен кода и обновление токена идут с секретом, и подтверждённый чужой код не сработает.
-            Секрет хранится в config.json в зашифрованном виде (Windows DPAPI), не возвращается в API и логи.
-            Оставьте поле пустым, чтобы не менять сохранённый секрет. Сохранение Client ID / Secret сбрасывает
-            текущее ожидание входа и перезапускает подключение бота.
-          </p>
-        </div>
-      {/if}
     </section>
 
     <ChannelPointsSettings />

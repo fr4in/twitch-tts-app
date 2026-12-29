@@ -13,7 +13,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import paths
-from .secrets import decrypt_secret, encrypt_secret, is_encrypted
 from .voice_aliases import normalize_voice_alias
 
 DEFAULT_TWITCH_CLIENT_ID = "ygcckbrf7xfdmd12gwh2uxcyrn7r1h"
@@ -178,8 +177,6 @@ class Config(BaseModel):
 
     server_port: int = 52741
 
-    twitch_client_id: str = DEFAULT_TWITCH_CLIENT_ID
-    twitch_client_secret: str = ""
     auto_start: bool = True
 
     allow_roles: AllowRoles = Field(default_factory=AllowRoles)
@@ -242,16 +239,6 @@ class Config(BaseModel):
                 raise ValueError("supertonic speed must be between 0.75 and 1.25")
             cleaned[key] = round(number, 2)
         return cleaned
-
-    @field_validator("twitch_client_id")
-    @classmethod
-    def _clean_client_id(cls, value: str) -> str:
-        return str(value or "").strip() or DEFAULT_TWITCH_CLIENT_ID
-
-    @field_validator("twitch_client_secret")
-    @classmethod
-    def _clean_client_secret(cls, value: str) -> str:
-        return str(value or "").strip()
 
     @field_validator("server_port")
     @classmethod
@@ -342,23 +329,6 @@ def migrate_legacy_config(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _config_disk_payload(cfg: "Config") -> dict[str, Any]:
-    payload = cfg.model_dump(mode="json")
-    secret = payload.get("twitch_client_secret")
-    if secret:
-        payload["twitch_client_secret"] = encrypt_secret(str(secret))
-    return payload
-
-
-def public_config_dict(cfg: "Config") -> dict[str, Any]:
-    """Конфиг для API/SSE: Twitch Client Secret никогда не возвращается."""
-    payload = cfg.model_dump(mode="json")
-    secret = str(payload.get("twitch_client_secret") or "")
-    payload["twitch_client_secret"] = ""
-    payload["twitch_client_secret_set"] = bool(secret)
-    return payload
-
-
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -385,17 +355,12 @@ class ConfigStore:
         if not isinstance(raw, dict):
             raw = {}
         migrated = raw.get("version") != 2
+        has_unknown = any(key not in Config.model_fields for key in raw)
         if migrated:
             raw = migrate_legacy_config(raw)
-        secret_raw = raw.get("twitch_client_secret")
-        if isinstance(secret_raw, str) and secret_raw:
-            raw["twitch_client_secret"] = decrypt_secret(secret_raw)
         cfg = Config.model_validate(raw)
-        plaintext_secret = (
-            isinstance(secret_raw, str) and bool(secret_raw) and not is_encrypted(secret_raw)
-        )
-        if migrated or cfg.version != 2 or plaintext_secret:
-            _atomic_write_json(self.path, _config_disk_payload(cfg))
+        if migrated or cfg.version != 2 or has_unknown:
+            _atomic_write_json(self.path, cfg.model_dump(mode="json"))
         return cfg
 
     def get(self) -> Config:
@@ -405,7 +370,7 @@ class ConfigStore:
     def save(self, cfg: Config) -> Config:
         with self._lock:
             clean = Config.model_validate(cfg.model_dump(mode="json"))
-            _atomic_write_json(self.path, _config_disk_payload(clean))
+            _atomic_write_json(self.path, clean.model_dump(mode="json"))
             self._cfg = clean
             return clean.model_copy(deep=True)
 

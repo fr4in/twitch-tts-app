@@ -453,9 +453,6 @@ def test_deferred_autostart_waits_for_update_decision(tmp_path: Path, monkeypatc
             "expires_at": None,
             "refresh_issued_at": None,
             "has_tokens": True,
-            "client_bound": True,
-            "client_mismatch": False,
-            "client_missing": False,
         },
     )
 
@@ -510,9 +507,6 @@ def test_deferred_autostart_waits_for_update_decision(tmp_path: Path, monkeypatc
             "expires_at": None,
             "refresh_issued_at": None,
             "has_tokens": True,
-            "client_bound": True,
-            "client_mismatch": False,
-            "client_missing": False,
         },
     )
 

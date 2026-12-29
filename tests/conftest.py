@@ -27,12 +27,7 @@ def tmp_config(tmp_path: Path) -> ConfigStore:
 def service(tmp_path: Path) -> TTSService:
     store = ConfigStore(tmp_path / "config.json")
     store.save(
-        Config(
-            auto_start=False,
-            channel="testchan",
-            twitch_client_id="cid",
-            twitch_client_secret="secret",
-        )
+        Config(auto_start=False, channel="testchan")
     )
     svc = TTSService(
         config_path=tmp_path / "config.json",
